@@ -716,8 +716,8 @@ class PreflightChecks(unittest.TestCase):
                 finally:
                     shutil.rmtree(stray)
 
-    def test_p1_2_default_hermes_source_order_bundled_lt_user_lt_profile_reports_profile_winner(self):
-        """P1-2: Between bundled 0.3.2 and profile 0.3.6, Hermes loads profile (0.3.6) as winner."""
+    def test_p1_2_default_hermes_source_order_bundled_lt_user_reports_user_winner(self):
+        """P1-2 / Round 3 C: Between bundled 0.3.2 and user ($HERMES_HOME/plugins) 0.3.6 (same dir), user wins."""
         hermes_root = self.root / "hermes-p1-2"
         bundled = hermes_root / "hermes-agent/plugins"
         profile = hermes_root / "profiles/libetech"
@@ -741,8 +741,9 @@ class PreflightChecks(unittest.TestCase):
         self.assertEqual(code, 1, f"stdout={out} stderr={err}")
         self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data["errors"]})
         dup = data["checks"]["plugins"]["duplicates"][0]
+        self.assertTrue(dup["winner_determined"])
         self.assertEqual(dup["winner"]["version"], "0.3.6")
-        self.assertEqual(dup["winner"]["source"], "profile")
+        self.assertEqual(dup["winner"]["source"], "user")
 
     def test_strict_bridge_rule_catches_noncanonical_single_copy_and_grouped_bridge_duplicate(self):
         """Strict rule for libetech-ai-os-bridge: any copy outside canonical location or grouped duplicate fails."""
@@ -761,12 +762,14 @@ class PreflightChecks(unittest.TestCase):
         self.assertIn("PREFLIGHT-BRIDGE-NONCANONICAL", {e["code"] for e in data2["errors"]})
 
     def test_p2_1_does_not_descend_into_already_manifested_plugin_dir(self):
-        """P2-1: Nested manifest inside <plugin>/vendor/old/plugin.yaml is never loaded by Hermes and must not fail."""
-        vendor_copy = self.scan_dir / "libetech-ai-os-bridge/vendor/old"
-        write_plugin(vendor_copy, version="0.3.2")
+        """P2-1 / Round 3 E: Nested manifest at depth 2 (<bridge>/old) must be skipped because parent has a manifest."""
+        nested_copy = self.scan_dir / "libetech-ai-os-bridge/old"
+        write_plugin(nested_copy, version="0.3.2")
         code, data, out, err = run_preflight(self.base_upgrade_args(), self.base_db_env())
         self.assertEqual(code, 0, f"expected green (Hermes does not recurse into manifested plugin): stdout={out} stderr={err}")
         self.assertTrue(data["ok"])
+        discovered_paths = [p["path"] for p in data["checks"]["plugins"]["discovered"]]
+        self.assertFalse(any(p.endswith("/old") for p in discovered_paths))
 
     def test_p2_2_unreadable_or_explicit_missing_unit_dir_fails_closed(self):
         """P2-2: chmod 000 unit dir (hiding a root unit) must fail closed, never silently report 0 units."""
@@ -850,6 +853,164 @@ class PreflightChecks(unittest.TestCase):
         r_ok = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("CONTINUED", r_ok.stdout)
+
+    # --- Round 3 (Claude Code A, C, D, E + Codex P1, P2) ---
+
+    def test_round3_a_non_plain_yaml_name_and_version_fail_closed(self):
+        """Round 3 A: YAML folded (>-, |), anchors (&n), tags (!!str), multiline, and escapes must fail closed."""
+        cases = {
+            "folded-block-name": 'name: >-\n  libetech-ai-os-bridge\nversion: "0.3.2"\n',
+            "literal-block-name": 'name: |\n  libetech-ai-os-bridge\nversion: "0.3.2"\n',
+            "anchor-name": 'name: &n libetech-ai-os-bridge\nversion: "0.3.2"\n',
+            "tag-name": 'name: !!str libetech-ai-os-bridge\nversion: "0.3.2"\n',
+            "empty-multiline-name": 'name:\n  libetech-ai-os-bridge\nversion: "0.3.2"\n',
+            "plain-continuation-name": 'name: libetech-ai-os-\n  bridge\nversion: "0.3.2"\n',
+            "double-quoted-escape-name": 'name: "libetech-ai-os-\\x62ridge"\nversion: "0.3.2"\n',
+            "tag-version": 'name: helper-plugin\nversion: !!str 0.3.2\n',
+            "anchor-version": 'name: helper-plugin\nversion: &v 0.3.2\n',
+            "folded-version": 'name: helper-plugin\nversion: >-\n  0.3.2\n',
+        }
+        for label, raw_yaml in cases.items():
+            with self.subTest(case=label):
+                stray = self.scan_dir / "zz-bridge-032"
+                stray.mkdir(parents=True, exist_ok=True)
+                (stray / "plugin.yaml").write_text(raw_yaml)
+                try:
+                    code, data, out, err = run_preflight(self.base_upgrade_args(), self.base_db_env())
+                    self.assertEqual(code, 1, f"{label}: expected red, got stdout={out} stderr={err}")
+                    self.assertIn("PREFLIGHT-PLUGIN-MANIFEST-INVALID", {e["code"] for e in data["errors"]})
+                finally:
+                    shutil.rmtree(stray)
+
+    def test_round3_c_hermes_root_plugins_not_general_layer_but_stray_bridge_caught(self):
+        """Round 3 C: ~/.hermes/plugins is not a layer under $HERMES_HOME/plugins; unrelated plugins there pass, stray bridge fails."""
+        hermes_root = self.root / "hermes-r3-c"
+        profile = hermes_root / "profiles/libetech"
+        # Same unrelated plugin in both ~/.hermes/plugins and <profile>/plugins, plus non-Hermes JSON in ~/.hermes/plugins
+        write_plugin(hermes_root / "plugins/disk-tool", name="disk-tool", version="1.0", init_version=None)
+        (hermes_root / "plugins/unrelated-non-hermes").mkdir(parents=True)
+        (hermes_root / "plugins/unrelated-non-hermes/plugin.json").write_text('{"label": "not-hermes"}\n')
+        write_plugin(profile / "plugins/disk-tool", name="disk-tool", version="1.0", init_version=None)
+        write_plugin(profile / "plugins/libetech-ai-os-bridge", version="0.3.6")
+
+        args = [
+            "--mode", "upgrade",
+            "--bundle", str(self.bundle),
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+            "--release-env", str(self.release_env),
+            "--backup-dir", str(self.backup_dir),
+            "--system-unit-dir", str(self.system_units),
+            "--user-unit-dir", str(self.user_units),
+            "--user-unit-owner", "iptech",
+            "--expected-web-user", "iptech",
+            "--psql-bin", str(self.fake_psql),
+        ]
+        code, data, out, err = run_preflight(args, self.base_db_env())
+        self.assertEqual(code, 0, f"expected green for unrelated plugin in ~/.hermes/plugins: stdout={out} stderr={err}")
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["checks"]["plugins"]["duplicates"], [])
+
+        # Now drop a stray libetech-ai-os-bridge into ~/.hermes/plugins -> must be blocked!
+        write_plugin(hermes_root / "plugins/libetech-ai-os-bridge", version="0.3.2")
+        code2, data2, out2, err2 = run_preflight(args, self.base_db_env())
+        self.assertEqual(code2, 1, f"expected red for stray bridge in ~/.hermes/plugins: stdout={out2} stderr={err2}")
+        self.assertIn("PREFLIGHT-BRIDGE-NONCANONICAL", {e["code"] for e in data2["errors"]})
+
+    def test_round3_c_cross_source_different_dir_names_marks_winner_undetermined(self):
+        """Round 3 C / Codex P1: bundled/kanban vs user/other-dir (same key, different dir names) blocks and marks winner undetermined."""
+        hermes_root = self.root / "hermes-r3-winner"
+        bundled = hermes_root / "hermes-agent/plugins"
+        profile = hermes_root / "profiles/libetech"
+        write_plugin(bundled / "kanban", name="kanban", version="1.0.0", init_version=None)
+        write_plugin(profile / "plugins/other-dir", name="kanban", version="1.1.0", init_version=None)
+        write_plugin(profile / "plugins/libetech-ai-os-bridge", version="0.3.6")
+
+        args = [
+            "--mode", "upgrade",
+            "--bundle", str(self.bundle),
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+            "--release-env", str(self.release_env),
+            "--backup-dir", str(self.backup_dir),
+            "--system-unit-dir", str(self.system_units),
+            "--user-unit-dir", str(self.user_units),
+            "--user-unit-owner", "iptech",
+            "--expected-web-user", "iptech",
+            "--psql-bin", str(self.fake_psql),
+        ]
+        code, data, out, err = run_preflight(args, self.base_db_env())
+        self.assertEqual(code, 1, f"stdout={out} stderr={err}")
+        self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data["errors"]})
+        dups = [d for d in data["checks"]["plugins"]["duplicates"] if d["key"] == "kanban"]
+        self.assertEqual(len(dups), 1)
+        self.assertFalse(dups[0]["winner_determined"])
+        self.assertIsNone(dups[0]["winner"])
+        self.assertTrue(dups[0]["winner_note"])
+
+    def test_round3_d_release_env_errors_never_echo_input_values(self):
+        """Round 3 D / Codex P2: LIBETECH_PLUGIN_VERSION and other release.env errors name only keys, never input values."""
+        bad_env = write_release_env(
+            self.root / "config/bad-secret-values.env",
+            [
+                "LIBETECH_BUILD_DIGEST=SENTINEL_DIGEST_VAL_111",
+                "LIBETECH_RELEASE_VERSION=SENTINEL_RELEASE_VAL_222",
+                "LIBETECH_PLUGIN_VERSION=SENTINEL_PLUGIN_VAL_333",
+                "SOURCE_SHA=SENTINEL_SOURCE_VAL_444",
+                "LIBETECH_ARCHIVE_SHA256=SENTINEL_ARCHIVE_VAL_555",
+            ],
+        )
+        args = [str(bad_env) if a == str(self.release_env) else a for a in self.base_upgrade_args()]
+        code, data, out, err = run_preflight(args, self.base_db_env())
+        self.assertEqual(code, 1)
+        codes = {e["code"] for e in data["errors"]}
+        self.assertIn("PREFLIGHT-RELEASE-PLUGIN-VERSION-MISMATCH", codes)
+        plugin_err = next(e for e in data["errors"] if e["code"] == "PREFLIGHT-RELEASE-PLUGIN-VERSION-MISMATCH")
+        self.assertIn("LIBETECH_PLUGIN_VERSION", plugin_err["message"])
+        combined = out + "\n" + err
+        for sentinel in (
+            "SENTINEL_DIGEST_VAL_111",
+            "SENTINEL_RELEASE_VAL_222",
+            "SENTINEL_PLUGIN_VAL_333",
+            "SENTINEL_SOURCE_VAL_444",
+            "SENTINEL_ARCHIVE_VAL_555",
+        ):
+            self.assertNotIn(sentinel, combined, f"release.env value {sentinel} leaked to output!")
+
+    def test_round3_nonsudo_install_runbook_command_passes_clean_and_blocks_stray_bridge(self):
+        """Round 3 RUNBOOK §4.2: non-sudo install command (--archive + --user-unit-owner iptech) works verbatim."""
+        hermes_root = self.root / "hermes-nonsudo"
+        profile = hermes_root / "profiles/libetech"
+        (profile / "plugins").mkdir(parents=True)
+        empty_sys = self.root / "nonsudo-sys"
+        empty_usr = self.root / "nonsudo-usr"
+        empty_sys.mkdir()
+        empty_usr.mkdir()
+        archive = self.root / "pilot.dump"
+        archive.write_bytes(b"PGDMP-test-payload\n")
+        archive_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+        cmd_args = [
+            "--mode", "install",
+            "--bundle", str(self.bundle),
+            "--expected-digest", self.manifest["treeSha256"],
+            "--archive", str(archive),
+            "--backup-dir", str(self.backup_dir),
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+            "--system-unit-dir", str(empty_sys),
+            "--user-unit-dir", str(empty_usr),
+            "--user-unit-owner", "iptech",
+        ]
+        code, data, out, err = run_preflight(cmd_args, {"LIBETECH_ARCHIVE_SHA256": archive_sha})
+        self.assertEqual(code, 0, f"expected green for RUNBOOK §4.2 command: stdout={out} stderr={err}")
+        self.assertTrue(data["ok"])
+
+        # Stray bridge in ~/.hermes/plugins blocks non-sudo initial install too.
+        write_plugin(hermes_root / "plugins/libetech-ai-os-bridge", version="0.3.2")
+        code2, data2, out2, err2 = run_preflight(cmd_args, {"LIBETECH_ARCHIVE_SHA256": archive_sha})
+        self.assertEqual(code2, 1, f"expected red with stray bridge in ~/.hermes/plugins: stdout={out2} stderr={err2}")
+        self.assertIn("PREFLIGHT-PLUGIN-ALREADY-EXISTS", {e["code"] for e in data2["errors"]})
 
 
 if __name__ == "__main__":

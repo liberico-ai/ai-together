@@ -52,6 +52,9 @@ BACKUP_FILE_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 MANIFEST_FILENAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
+STRICT_YAML_KEYS = frozenset({"name", "version"})
+PLAIN_YAML_SCALAR_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/@+-]*$")
+YAML_FORBIDDEN_PLAIN_LITERALS = frozenset({"~", "null", "true", "false"})
 
 # Strict non-secret allowlist for release.env. Unlisted keys (e.g., DATABASE_URL,
 # tokens, passwords) are ignored and never stored or echoed.
@@ -85,7 +88,10 @@ def sha256_file(path: Path) -> str:
 def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
     """Parse top-level (0-indent) key: scalar pairs from plugin.yaml without PyYAML.
 
-    Strictly validates `name` and `version`; tolerates multi-line/flow values on
+    Strictly validates `name` and `version` fail-closed: rejects block scalars
+    (`>`, `|`), anchors/aliases (`&`, `*`), explicit tags (`!!str`), multiline
+    continuations, backslash escapes in double-quoted strict values, and
+    unsupported top-level YAML syntax. Tolerates multi-line/flow values on
     unrelated metadata keys (such as `description`) so valid third-party Hermes
     plugins never block preflight.
     """
@@ -93,12 +99,30 @@ def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
     problems: list[str] = []
     if text.startswith("\ufeff"):
         text = text[1:]
+    prev_strict_key: str | None = None
     for lineno, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
-        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+        if not stripped or stripped.startswith("#"):
             continue
-        if raw[0] in (" ", "\t", "-"):
-            # Nested mapping, block scalar continuation, or sequence item
+        if stripped in ("---", "..."):
+            prev_strict_key = None
+            continue
+        if raw[0] in (" ", "\t"):
+            if prev_strict_key is not None:
+                problems.append(f"line {lineno}: unexpected indented continuation after '{prev_strict_key}'")
+                prev_strict_key = None
+            # Nested mapping or block scalar continuation for non-strict key
+            continue
+        if raw[0] == "-":
+            prev_strict_key = None
+            continue
+
+        prev_strict_key = None
+        if raw.startswith(("<<:", "<< ", "? ")) or raw == "?" or raw[0] in ("&", "!", "*", "{", "["):
+            problems.append(f"line {lineno}: unsupported top-level YAML syntax")
+            continue
+        if re.match(r"""^(?:"(?:name|version)"|'(?:name|version)')\s*:""", raw):
+            problems.append(f"line {lineno}: quoted top-level key not allowed for name/version")
             continue
         if ":" not in raw:
             continue
@@ -107,23 +131,32 @@ def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
             continue
         val = rest.strip()
+        if key in STRICT_YAML_KEYS:
+            prev_strict_key = key
+            if not val or val.startswith("#"):
+                problems.append(f"line {lineno}: missing or non-plain scalar for '{key}'")
+                continue
+            parsed = _unquote_yaml_scalar(val, strict=True)
+            if parsed is None or not parsed.strip():
+                problems.append(f"line {lineno}: non-plain or unsupported YAML scalar for '{key}'")
+                continue
+            if key in values:
+                problems.append(f"line {lineno}: duplicate top-level key '{key}'")
+                continue
+            values[key] = parsed
+            continue
+
         if not val:
             # Block value starts on subsequent indented lines (e.g., provides_tools:)
             continue
-        parsed = _unquote_yaml_scalar(val)
-        if parsed is None:
-            if key in ("name", "version"):
-                problems.append(f"line {lineno}: invalid scalar for '{key}'")
-            continue
-        if key in values:
-            if key in ("name", "version"):
-                problems.append(f"line {lineno}: duplicate top-level key '{key}'")
+        parsed = _unquote_yaml_scalar(val, strict=False)
+        if parsed is None or key in values:
             continue
         values[key] = parsed
     return values, problems
 
 
-def _unquote_yaml_scalar(val: str) -> str | None:
+def _unquote_yaml_scalar(val: str, *, strict: bool = False) -> str | None:
     if val[0] == '"':
         out: list[str] = []
         i = 1
@@ -134,12 +167,18 @@ def _unquote_yaml_scalar(val: str) -> str | None:
                 out.append(ch)
                 escaped = False
             elif ch == "\\":
+                if strict:
+                    # Reject escape sequences (e.g., \x62, \u0062) in strict plugin name/version.
+                    return None
                 escaped = True
             elif ch == '"':
                 trailing = val[i + 1 :].strip()
                 if trailing and not trailing.startswith("#"):
                     return None
-                return "".join(out)
+                res = "".join(out)
+                if strict and (not res or any(ord(c) < 32 or ord(c) == 127 for c in res)):
+                    return None
+                return res
             else:
                 out.append(ch)
             i += 1
@@ -157,7 +196,10 @@ def _unquote_yaml_scalar(val: str) -> str | None:
                 trailing = val[i + 1 :].strip()
                 if trailing and not trailing.startswith("#"):
                     return None
-                return "".join(out)
+                res = "".join(out)
+                if strict and (not res or any(ord(c) < 32 or ord(c) == 127 for c in res)):
+                    return None
+                return res
             out.append(ch)
             i += 1
         return None
@@ -165,6 +207,11 @@ def _unquote_yaml_scalar(val: str) -> str | None:
     m = re.search(r"\s+#", val)
     if m:
         val = val[: m.start()].rstrip()
+    if strict:
+        if not val or val.lower() in YAML_FORBIDDEN_PLAIN_LITERALS:
+            return None
+        if not PLAIN_YAML_SCALAR_RE.fullmatch(val):
+            return None
     return val
 
 
@@ -417,7 +464,7 @@ def check_bundle_and_release(
                 errors,
                 "PREFLIGHT-RELEASE-PLUGIN-VERSION-MISMATCH",
                 "release",
-                f"release.env LIBETECH_PLUGIN_VERSION ({rel_plugin_ver}) does not match bundle bot-plugin version ({info['bundle_plugin_version']}).",
+                "release.env LIBETECH_PLUGIN_VERSION does not match bundle bot-plugin version.",
             )
 
         src_sha = env_vals.get("SOURCE_SHA")
@@ -455,7 +502,10 @@ def resolve_scan_dirs(
 ) -> list[tuple[Path, bool, str]]:
     """Return ordered list of (scan_dir, required, source) in Hermes load order (lowest -> highest precedence).
 
-    Hermes resolves winners as bundled < user < profile < project (later source wins).
+    Hermes scans bundled (<hermes_root>/hermes-agent/plugins) < user ($HERMES_HOME/plugins)
+    < project (--project-plugin-dir). `~/.hermes/plugins` is NOT scanned by Hermes when
+    HERMES_HOME points to a separate profile directory; stray copies of the LibeTech bridge
+    there are checked separately.
     Deduplicates identical canonical paths while preserving the higher-precedence position and required flag.
     """
     raw: list[tuple[Path, bool, str]]
@@ -464,8 +514,7 @@ def resolve_scan_dirs(
     else:
         raw = [
             (hermes_root / "hermes-agent/plugins", False, "bundled"),
-            (hermes_root / "plugins", False, "user"),
-            (hermes_profile / "plugins", mode == "upgrade", "profile"),
+            (hermes_profile / "plugins", mode == "upgrade", "user"),
         ]
     if project_dirs:
         raw.extend((Path(d), True, "project") for d in project_dirs)
@@ -490,6 +539,95 @@ def _normalize_scan_spec(spec: tuple) -> tuple[Path, bool, str]:
     return Path(spec[0]), bool(spec[1]), str(spec[2])
 
 
+def _resolve_duplicate_winner(copies: list[dict], precedence: str) -> tuple[dict | None, bool, str | None]:
+    """Resolve which duplicate copy wins under the precedence model, or report undetermined.
+
+    Within a single source or when cross-source copies share the same directory basename,
+    winner resolution follows `precedence` (last-wins by default).
+    When copies span different sources with different directory names (or carry distinct
+    Hermes keys under bridge-name matching), winner resolution is marked undetermined
+    because Hermes `resolve_manifest_winners` may retain the bundled entry or load both.
+    """
+    keys = {c["key"] for c in copies}
+    if len(keys) > 1:
+        return (
+            None,
+            False,
+            "Copies have different Hermes keys (e.g., depth-1 vs depth-2); Hermes may load multiple copies simultaneously.",
+        )
+    sources = {c["source"] for c in copies}
+    dir_names = {Path(c["path"]).name for c in copies}
+    if len(sources) > 1 and len(dir_names) > 1:
+        return (
+            None,
+            False,
+            "Duplicate copies span different sources with different directory names; Hermes may retain the bundled copy instead of applying last-wins.",
+        )
+    winner = copies[-1] if precedence == "last-wins" else copies[0]
+    return winner, True, None
+
+
+def _find_stray_bridge_in_dir(root_plugins: Path, bundle_plugin_name: str) -> list[dict]:
+    """Scan ~/.hermes/plugins strictly for stray copies of `bundle_plugin_name` without flagging unrelated plugins."""
+    found: list[dict] = []
+    try:
+        root_stat = os.stat(root_plugins)
+    except OSError:
+        return found
+    root_id = (root_stat.st_dev, root_stat.st_ino)
+    bridge_prefixes = (
+        bundle_plugin_name + ".",
+        bundle_plugin_name + "-",
+        bundle_plugin_name + "_",
+    )
+
+    def _walk(current: Path, depth: int, ancestors: frozenset[tuple[int, int]]) -> None:
+        if depth >= MAX_PLUGIN_SCAN_DEPTH:
+            return
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for child in children:
+            if child.name == "__pycache__":
+                continue
+            try:
+                st = os.stat(child)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            node_id = (st.st_dev, st.st_ino)
+            if node_id in ancestors:
+                continue
+            manifests = _find_manifests_in_dir(child)
+            if manifests:
+                matched_ver: str | None = None
+                is_bridge = child.name == bundle_plugin_name or child.name.startswith(bridge_prefixes)
+                for mpath in manifests:
+                    parsed, _ = _parse_manifest_file(mpath)
+                    if parsed.get("name") == bundle_plugin_name:
+                        is_bridge = True
+                        matched_ver = parsed.get("version")
+                        break
+                if is_bridge:
+                    found.append({
+                        "name": bundle_plugin_name,
+                        "version": matched_ver,
+                        "path": str(child),
+                        "realpath": os.path.realpath(child),
+                        "scan_dir": str(root_plugins),
+                        "source": "hermes-root-plugins",
+                        "depth": depth + 1,
+                    })
+                continue
+            if depth + 1 < MAX_PLUGIN_SCAN_DEPTH:
+                _walk(child, depth + 1, ancestors | {node_id})
+
+    _walk(root_plugins, 0, frozenset({root_id}))
+    return found
+
+
 def check_plugins_and_backups(
     scan_specs: list[tuple],
     *,
@@ -507,6 +645,7 @@ def check_plugins_and_backups(
         "scan_dirs": [],
         "discovered": [],
         "duplicates": [],
+        "stray_root_bridge_copies": [],
     }
     backup_info: dict = {
         "backup_dirs": [],
@@ -516,12 +655,12 @@ def check_plugins_and_backups(
     canonical_scan_roots: list[Path] = []
     discovered: list[dict] = []
     artifacts_in_scan: list[dict] = []
-    has_profile_source = False
+    has_user_source = False
 
     for raw_spec in scan_specs:
         scan_path, required, source = _normalize_scan_spec(raw_spec)
-        if source == "profile":
-            has_profile_source = True
+        if source == "user":
+            has_user_source = True
         scan_real = Path(os.path.realpath(scan_path))
         canonical_scan_roots.append(scan_real)
         exists = scan_path.exists() and scan_path.is_dir()
@@ -570,27 +709,29 @@ def check_plugins_and_backups(
     for key in sorted(by_key.keys()):
         copies = by_key[key]
         if len(copies) > 1:
-            winner = copies[-1] if precedence == "last-wins" else copies[0]
-            shadowed = [c for c in copies if c is not winner]
+            winner, winner_determined, winner_note = _resolve_duplicate_winner(copies, precedence)
+            shadowed = [c for c in copies if c is not winner] if winner is not None else []
+            dup_name = winner["name"] if winner is not None else copies[0]["name"]
             dup_entry = {
                 "key": key,
-                "name": winner["name"],
+                "name": dup_name,
                 "match_kind": "hermes-key",
                 "count": len(copies),
                 "precedence": precedence,
+                "winner_determined": winner_determined,
                 "winner": winner,
+                "winner_note": winner_note,
                 "shadowed": shadowed,
                 "copies": copies,
             }
             duplicates.append(dup_entry)
-            if bundle_plugin_name and winner["name"] == bundle_plugin_name:
+            if bundle_plugin_name and any(c["name"] == bundle_plugin_name for c in copies):
                 reported_bridge_paths.update(c["path"] for c in copies)
-            add_error(
-                errors,
-                "PREFLIGHT-PLUGIN-DUPLICATE",
-                "plugins",
-                f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']}).",
-            )
+            if winner is not None:
+                msg = f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']})."
+            else:
+                msg = f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner undetermined ({winner_note})."
+            add_error(errors, "PREFLIGHT-PLUGIN-DUPLICATE", "plugins", msg)
 
     # 2. Strict rule for the LibeTech bridge plugin (libetech-ai-os-bridge):
     #    any copy anywhere carrying name == bundle_plugin_name outside the single canonical install is an error.
@@ -609,34 +750,52 @@ def check_plugins_and_backups(
             if len(bridge_copies) > 1:
                 all_paths = {c["path"] for c in bridge_copies}
                 if not all_paths.issubset(reported_bridge_paths):
-                    winner = bridge_copies[-1] if precedence == "last-wins" else bridge_copies[0]
-                    shadowed = [c for c in bridge_copies if c is not winner]
+                    winner, winner_determined, winner_note = _resolve_duplicate_winner(bridge_copies, precedence)
+                    shadowed = [c for c in bridge_copies if c is not winner] if winner is not None else []
                     duplicates.append({
                         "key": bundle_plugin_name,
                         "name": bundle_plugin_name,
                         "match_kind": "bridge-name",
                         "count": len(bridge_copies),
                         "precedence": precedence,
+                        "winner_determined": winner_determined,
                         "winner": winner,
+                        "winner_note": winner_note,
                         "shadowed": shadowed,
                         "copies": bridge_copies,
                     })
-                    add_error(
-                        errors,
-                        "PREFLIGHT-PLUGIN-DUPLICATE",
-                        "plugins",
-                        f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']}).",
-                    )
+                    if winner is not None:
+                        msg = f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']})."
+                    else:
+                        msg = f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner undetermined ({winner_note})."
+                    add_error(errors, "PREFLIGHT-PLUGIN-DUPLICATE", "plugins", msg)
             elif len(bridge_copies) == 1:
                 only = bridge_copies[0]
                 dir_name = Path(only["path"]).name
-                bad_source = only["source"] == "bundled" or (has_profile_source and only["source"] != "profile")
+                bad_source = only["source"] == "bundled" or (has_user_source and only["source"] != "user")
                 if only["depth"] != 1 or dir_name != bundle_plugin_name or bad_source:
                     add_error(
                         errors,
                         "PREFLIGHT-BRIDGE-NONCANONICAL",
                         "plugins",
-                        f"Bridge plugin '{bundle_plugin_name}' is installed outside its canonical location (<profile>/plugins/{bundle_plugin_name}): {only['path']} (source={only['source']}, depth={only['depth']}).",
+                        f"Bridge plugin '{bundle_plugin_name}' is installed outside its canonical location ($HERMES_HOME/plugins/{bundle_plugin_name}): {only['path']} (source={only['source']}, depth={only['depth']}).",
+                    )
+
+        # Separate bridge-only scan of ~/.hermes/plugins when HERMES_HOME is a distinct profile directory.
+        # Unrelated plugins in ~/.hermes/plugins are ignored because Hermes does not load them for that profile.
+        root_plugins = hermes_root / "plugins"
+        if has_user_source and root_plugins.is_dir():
+            root_plugins_real = Path(os.path.realpath(root_plugins))
+            if root_plugins_real not in canonical_scan_roots:
+                stray_root_bridges = _find_stray_bridge_in_dir(root_plugins, bundle_plugin_name)
+                plugin_info["stray_root_bridge_copies"] = stray_root_bridges
+                for stray in stray_root_bridges:
+                    err_code = "PREFLIGHT-PLUGIN-ALREADY-EXISTS" if mode == "install" else "PREFLIGHT-BRIDGE-NONCANONICAL"
+                    add_error(
+                        errors,
+                        err_code,
+                        "plugins",
+                        f"Stray copy of bridge plugin '{bundle_plugin_name}' found in {root_plugins} (outside profile $HERMES_HOME/plugins): {stray['path']}",
                     )
 
     plugin_info["duplicates"] = duplicates
