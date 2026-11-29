@@ -660,6 +660,197 @@ class PreflightChecks(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("PREFLIGHT-UNIT-UNREADABLE", {e["code"] for e in data["errors"]})
 
+    # --- Round 2 (Claude Code #59 findings: P0-1, P1-1, P1-2, P2-1..P2-5) ---
+
+    def test_p0_1_hermes_grouped_plugins_with_same_name_different_key_pass_green(self):
+        """P0-1: Hermes bundled image_gen/fal and video_gen/fal have distinct Hermes keys and must NOT fail."""
+        hermes_root = self.root / "hermes-p0"
+        bundled = hermes_root / "hermes-agent/plugins"
+        profile = hermes_root / "profiles/libetech"
+        for group in ("image_gen", "video_gen"):
+            for name in ("deepinfra", "fal", "openrouter", "xai"):
+                write_plugin(bundled / group / name, name=name, version="1.0.0", init_version=None)
+        # Also include a YAML document marker '---', multi-line quoted description, and a bundled plugin VERSION mismatch (warn only)
+        (bundled / "image_gen/fal/plugin.yaml").write_text('---\nname: fal\nversion: 1.0\ndescription: "multi-line\n  description"\n...\n')
+        write_plugin(profile / "plugins/libetech-ai-os-bridge", version="0.3.6")
+
+        args = [
+            "--mode", "upgrade",
+            "--bundle", str(self.bundle),
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+            "--release-env", str(self.release_env),
+            "--backup-dir", str(self.backup_dir),
+            "--system-unit-dir", str(self.system_units),
+            "--user-unit-dir", str(self.user_units),
+            "--user-unit-owner", "iptech",
+            "--expected-web-user", "iptech",
+            "--psql-bin", str(self.fake_psql),
+        ]
+        code, data, out, err = run_preflight(args, self.base_db_env())
+        self.assertEqual(code, 0, f"expected green on standard Hermes bundled plugins: stdout={out} stderr={err}")
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["checks"]["plugins"]["duplicates"], [])
+        keys = {p["key"] for p in data["checks"]["plugins"]["discovered"]}
+        self.assertIn("image_gen/fal", keys)
+        self.assertIn("video_gen/fal", keys)
+        self.assertIn("libetech-ai-os-bridge", keys)
+
+    def test_p1_1_plugin_yml_and_plugin_json_duplicates_are_detected(self):
+        """P1-1: Old 0.3.2 bridge using plugin.yml or plugin.json in a non-backup dir must fail red."""
+        for fname, content in (
+            ("plugin.yml", 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n'),
+            ("plugin.json", json.dumps({"name": "libetech-ai-os-bridge", "version": "0.3.2"})),
+        ):
+            with self.subTest(manifest=fname):
+                stray = self.scan_dir / "zz-bridge-032"
+                stray.mkdir(parents=True, exist_ok=True)
+                (stray / fname).write_text(content)
+                try:
+                    code, data, out, err = run_preflight(self.base_upgrade_args(), self.base_db_env())
+                    self.assertEqual(code, 1, f"expected red for {fname}: stdout={out} stderr={err}")
+                    self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data["errors"]})
+                    dup = data["checks"]["plugins"]["duplicates"][0]
+                    self.assertEqual(dup["winner"]["version"], "0.3.2")
+                    self.assertTrue(dup["winner"]["path"].endswith("zz-bridge-032"))
+                finally:
+                    shutil.rmtree(stray)
+
+    def test_p1_2_default_hermes_source_order_bundled_lt_user_lt_profile_reports_profile_winner(self):
+        """P1-2: Between bundled 0.3.2 and profile 0.3.6, Hermes loads profile (0.3.6) as winner."""
+        hermes_root = self.root / "hermes-p1-2"
+        bundled = hermes_root / "hermes-agent/plugins"
+        profile = hermes_root / "profiles/libetech"
+        write_plugin(bundled / "libetech-ai-os-bridge", version="0.3.2")
+        write_plugin(profile / "plugins/libetech-ai-os-bridge", version="0.3.6")
+
+        args = [
+            "--mode", "upgrade",
+            "--bundle", str(self.bundle),
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+            "--release-env", str(self.release_env),
+            "--backup-dir", str(self.backup_dir),
+            "--system-unit-dir", str(self.system_units),
+            "--user-unit-dir", str(self.user_units),
+            "--user-unit-owner", "iptech",
+            "--expected-web-user", "iptech",
+            "--psql-bin", str(self.fake_psql),
+        ]
+        code, data, out, err = run_preflight(args, self.base_db_env())
+        self.assertEqual(code, 1, f"stdout={out} stderr={err}")
+        self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data["errors"]})
+        dup = data["checks"]["plugins"]["duplicates"][0]
+        self.assertEqual(dup["winner"]["version"], "0.3.6")
+        self.assertEqual(dup["winner"]["source"], "profile")
+
+    def test_strict_bridge_rule_catches_noncanonical_single_copy_and_grouped_bridge_duplicate(self):
+        """Strict rule for libetech-ai-os-bridge: any copy outside canonical location or grouped duplicate fails."""
+        # Grouped duplicate under archive/libetech-ai-os-bridge (different Hermes key, same bridge name)
+        grouped = write_plugin(self.scan_dir / "group_x/libetech-ai-os-bridge", version="0.3.2")
+        code, data, _, _ = run_preflight(self.base_upgrade_args(), self.base_db_env())
+        self.assertEqual(code, 1)
+        self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data["errors"]})
+        shutil.rmtree(grouped.parent)
+
+        # Single copy installed under wrong folder name (zz-bridge-032) instead of libetech-ai-os-bridge
+        shutil.rmtree(self.scan_dir / "libetech-ai-os-bridge")
+        write_plugin(self.scan_dir / "zz-bridge-032", version="0.3.6")
+        code2, data2, _, _ = run_preflight(self.base_upgrade_args(), self.base_db_env())
+        self.assertEqual(code2, 1)
+        self.assertIn("PREFLIGHT-BRIDGE-NONCANONICAL", {e["code"] for e in data2["errors"]})
+
+    def test_p2_1_does_not_descend_into_already_manifested_plugin_dir(self):
+        """P2-1: Nested manifest inside <plugin>/vendor/old/plugin.yaml is never loaded by Hermes and must not fail."""
+        vendor_copy = self.scan_dir / "libetech-ai-os-bridge/vendor/old"
+        write_plugin(vendor_copy, version="0.3.2")
+        code, data, out, err = run_preflight(self.base_upgrade_args(), self.base_db_env())
+        self.assertEqual(code, 0, f"expected green (Hermes does not recurse into manifested plugin): stdout={out} stderr={err}")
+        self.assertTrue(data["ok"])
+
+    def test_p2_2_unreadable_or_explicit_missing_unit_dir_fails_closed(self):
+        """P2-2: chmod 000 unit dir (hiding a root unit) must fail closed, never silently report 0 units."""
+        locked = self.root / "locked-sys-units"
+        locked.mkdir()
+        (locked / "libetech-hidden.service").write_text("[Service]\nExecStart=/bin/true\n")
+        locked.chmod(0o000)
+        try:
+            args = [str(locked) if a == str(self.system_units) else a for a in self.base_upgrade_args()]
+            code, data, _, _ = run_preflight(args, self.base_db_env())
+            self.assertEqual(code, 1)
+            self.assertIn("PREFLIGHT-UNIT-DIR-UNREADABLE", {e["code"] for e in data["errors"]})
+        finally:
+            locked.chmod(0o700)
+
+        missing = self.root / "missing-sys-units"
+        args2 = [str(missing) if a == str(self.system_units) else a for a in self.base_upgrade_args()]
+        code2, data2, _, _ = run_preflight(args2, self.base_db_env())
+        self.assertEqual(code2, 1)
+        self.assertIn("PREFLIGHT-UNIT-DIR-MISSING", {e["code"] for e in data2["errors"]})
+
+    def test_p2_3_systemd_prefix_and_type_dropins_are_evaluated(self):
+        """P2-3: service.d/*.conf and libetech-.service.d/*.conf overriding User=root must fail."""
+        (self.system_units / "libetech-extra.service").write_text(
+            "[Service]\nUser=libetech-os\nExecStart=/bin/true\n"
+        )
+        # Prefix drop-in libetech-.service.d/
+        prefix_d = self.system_units / "libetech-.service.d"
+        prefix_d.mkdir()
+        (prefix_d / "10-root.conf").write_text("[Service]\nUser=root\n")
+        code, data, _, _ = run_preflight(self.base_upgrade_args(), self.base_db_env())
+        self.assertEqual(code, 1)
+        self.assertIn("PREFLIGHT-UNIT-RUNS-AS-ROOT", {e["code"] for e in data["errors"]})
+        shutil.rmtree(prefix_d)
+
+        # Top-level service.d/ override (cleared when unit sets User=libetech-os? No, drop-ins apply AFTER unit file!)
+        svc_d = self.system_units / "service.d"
+        svc_d.mkdir()
+        (svc_d / "10-root.conf").write_text("[Service]\nUser=\n")
+        code2, data2, _, _ = run_preflight(self.base_upgrade_args(), self.base_db_env())
+        self.assertEqual(code2, 1)
+        self.assertIn("PREFLIGHT-UNIT-RUNS-AS-ROOT", {e["code"] for e in data2["errors"]})
+
+    def test_p2_4_db_url_query_port_is_passed_to_psql(self):
+        """P2-4: postgresql://u@/db?host=/tmp/sock&port=6000 must pass PGPORT=6000 and PGHOST=/tmp/sock."""
+        code, data, out, err = run_preflight(
+            self.base_upgrade_args(),
+            {"PREFLIGHT_DATABASE_URL": "postgresql://ops_user@/libetech_ai_os?host=/tmp/pgsock&port=6000"},
+        )
+        self.assertEqual(code, 0, f"stdout={out} stderr={err}")
+        calls = [json.loads(line) for line in self.capture.read_text().splitlines()]
+        self.assertTrue(calls)
+        self.assertEqual(calls[0]["pg_env"].get("PGHOST"), "/tmp/pgsock")
+        self.assertEqual(calls[0]["pg_env"].get("PGPORT"), "6000")
+
+    def test_p2_5_install_d1_sh_preflight_block_actually_halts_on_failure(self):
+        """P2-5: Execute the real preflight block extracted from install-d1.sh; non-zero exit must stop install."""
+        text = (DEPLOY / "install-d1.sh").read_text()
+        start = text.index("preflight_args=(")
+        end = text.index("\n# Group IDs live on the server", start)
+        block = text[start:end]
+
+        fake_snap = self.root / "fake-snap"
+        (fake_snap / "deploy").mkdir(parents=True)
+        # Failing preflight.py -> bash block must exit 1 and NOT continue
+        (fake_snap / "deploy/preflight.py").write_text("import sys\nsys.exit(1)\n")
+        script = (
+            "set -euo pipefail\n"
+            f'snap={str(fake_snap)!r}\n'
+            f'release_sha={"a" * 64!r}\n'
+            + block
+            + "\necho CONTINUED\n"
+        )
+        r_fail = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(r_fail.returncode, 1)
+        self.assertNotIn("CONTINUED", r_fail.stdout)
+        self.assertIn("Operational preflight failed; nothing was installed.", r_fail.stderr)
+
+        # Passing preflight.py -> bash block must exit 0 and continue
+        (fake_snap / "deploy/preflight.py").write_text("import sys\nsys.exit(0)\n")
+        r_ok = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("CONTINUED", r_ok.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

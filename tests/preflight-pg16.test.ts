@@ -135,15 +135,22 @@ describe.skipIf(!native)('V1 deploy/preflight.py against PostgreSQL 16',()=>{
     await mkdir(path.join(scanDir,'libetech-ai-os-bridge'),{recursive:true});
     await writeFile(path.join(scanDir,'libetech-ai-os-bridge/plugin.yaml'),'name: libetech-ai-os-bridge\nversion: "0.3.6"\n');
     await writeFile(path.join(scanDir,'libetech-ai-os-bridge/__init__.py'),'VERSION = "0.3.6"\n');
-    // Duplicate 0.3.2 backup copy inside scan dir
-    const dup=path.join(scanDir,'libetech-ai-os-bridge.bak-0.3.2');
+    // Standard Hermes bundled sibling groups with same name but distinct Hermes keys (P0-1)
+    const bundledDir=path.join(caseDir,'hermes/hermes-agent/plugins');
+    for(const grp of ['image_gen','video_gen']){
+      await mkdir(path.join(bundledDir,grp,'fal'),{recursive:true});
+      await writeFile(path.join(bundledDir,grp,'fal/plugin.yaml'),'name: fal\nversion: "1.0.0"\n');
+    }
+    // Duplicate 0.3.2 copy using plugin.yml in non-backup dir (P1-1)
+    const dup=path.join(scanDir,'zz-bridge-032');
     await mkdir(dup,{recursive:true});
-    await writeFile(path.join(dup,'plugin.yaml'),'name: libetech-ai-os-bridge\nversion: "0.3.2"\n');
+    await writeFile(path.join(dup,'plugin.yml'),'name: libetech-ai-os-bridge\nversion: "0.3.2"\n');
     await writeFile(path.join(dup,'__init__.py'),'VERSION = "0.3.2"\n');
 
     const args=[
       '-I',PREFLIGHT,'--mode','upgrade','--bundle',bundleDir,
-      '--plugin-scan-dir',scanDir,'--release-env',relEnv,'--backup-dir',backupDir,
+      '--hermes-root',path.join(caseDir,'hermes'),'--hermes-profile',path.join(caseDir,'hermes/profiles/libetech'),
+      '--release-env',relEnv,'--backup-dir',backupDir,
       '--system-unit-dir',sysUnits,'--user-unit-dir',usrUnits,'--user-unit-owner','iptech','--expected-web-user','iptech',
       '--psql-bin',psqlBin!,'--expected-schema-max','031',
     ];
@@ -156,8 +163,8 @@ describe.skipIf(!native)('V1 deploy/preflight.py against PostgreSQL 16',()=>{
     expect(redJson.errors.map((e:{code:string})=>e.code)).toContain('PREFLIGHT-PLUGIN-DUPLICATE');
     expect(redJson.checks.plugins.duplicates[0].winner.version).toBe('0.3.2');
 
-    // Move backup copy outside scan dir -> GREEN
-    await rename(dup,path.join(backupDir,'libetech-ai-os-bridge.bak-0.3.2'));
+    // Move duplicate copy outside scan dir -> GREEN (even with image_gen/fal + video_gen/fal present)
+    await rename(dup,path.join(backupDir,'zz-bridge-032'));
     const green=await exec('python3',args,env);
     expect(green.code,green.stdout+green.stderr).toBe(0);
     const greenJson=JSON.parse(green.stdout);

@@ -47,6 +47,11 @@ BACKUP_ARTIFACT_RE = re.compile(
     r"(?:^|[._-])(?:bak|backup|backups|old|orig|prev|disabled|rollback)(?:$|[._-].*)|~$|\.(?:tar|tar\.gz|tgz|zip)$",
     re.IGNORECASE,
 )
+BACKUP_FILE_EXT_RE = re.compile(
+    r"(?:\.(?:bak|old|orig|prev|tar|tar\.gz|tgz|zip)|~)$",
+    re.IGNORECASE,
+)
+MANIFEST_FILENAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
 
 # Strict non-secret allowlist for release.env. Unlisted keys (e.g., DATABASE_URL,
 # tokens, passwords) are ignored and never stored or echoed.
@@ -60,7 +65,9 @@ RELEASE_ENV_ALLOWLIST = frozenset({
     "SOURCE_SHA",
 })
 
-MAX_PLUGIN_SCAN_DEPTH = 8
+# Hermes scans only <root>/<name> (depth 1) or <root>/<group>/<name> (depth 2)
+# and never descends into a directory that already holds a manifest.
+MAX_PLUGIN_SCAN_DEPTH = 2
 
 
 def add_error(errors: list[dict], code: str, check: str, message: str) -> None:
@@ -76,25 +83,28 @@ def sha256_file(path: Path) -> str:
 
 
 def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
-    """Parse top-level (0-indent) key: scalar pairs from plugin.yaml without PyYAML."""
+    """Parse top-level (0-indent) key: scalar pairs from plugin.yaml without PyYAML.
+
+    Strictly validates `name` and `version`; tolerates multi-line/flow values on
+    unrelated metadata keys (such as `description`) so valid third-party Hermes
+    plugins never block preflight.
+    """
     values: dict[str, str] = {}
     problems: list[str] = []
     if text.startswith("\ufeff"):
         text = text[1:]
     for lineno, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
             continue
         if raw[0] in (" ", "\t", "-"):
-            # Nested mapping or sequence item (e.g., provides_tools list)
+            # Nested mapping, block scalar continuation, or sequence item
             continue
         if ":" not in raw:
-            problems.append(f"line {lineno}: missing ':'")
             continue
         key, rest = raw.split(":", 1)
         key = key.strip()
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
-            problems.append(f"line {lineno}: invalid key")
             continue
         val = rest.strip()
         if not val:
@@ -102,10 +112,12 @@ def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
             continue
         parsed = _unquote_yaml_scalar(val)
         if parsed is None:
-            problems.append(f"line {lineno}: unterminated quote")
+            if key in ("name", "version"):
+                problems.append(f"line {lineno}: invalid scalar for '{key}'")
             continue
         if key in values:
-            problems.append(f"line {lineno}: duplicate top-level key '{key}'")
+            if key in ("name", "version"):
+                problems.append(f"line {lineno}: duplicate top-level key '{key}'")
             continue
         values[key] = parsed
     return values, problems
@@ -439,30 +451,47 @@ def resolve_scan_dirs(
     hermes_root: Path,
     hermes_profile: Path,
     mode: str,
-) -> list[tuple[Path, bool]]:
-    """Return ordered list of (scan_dir, required) deduplicated by canonical realpath."""
-    raw: list[tuple[Path, bool]]
+    project_dirs: list[str] | None = None,
+) -> list[tuple[Path, bool, str]]:
+    """Return ordered list of (scan_dir, required, source) in Hermes load order (lowest -> highest precedence).
+
+    Hermes resolves winners as bundled < user < profile < project (later source wins).
+    Deduplicates identical canonical paths while preserving the higher-precedence position and required flag.
+    """
+    raw: list[tuple[Path, bool, str]]
     if explicit_dirs:
-        raw = [(Path(d), True) for d in explicit_dirs]
+        raw = [(Path(d), True, "custom") for d in explicit_dirs]
     else:
         raw = [
-            (hermes_profile / "plugins", mode == "upgrade"),
-            (hermes_root / "plugins", False),
-            (hermes_root / "hermes-agent/plugins", False),
+            (hermes_root / "hermes-agent/plugins", False, "bundled"),
+            (hermes_root / "plugins", False, "user"),
+            (hermes_profile / "plugins", mode == "upgrade", "profile"),
         ]
-    seen: set[Path] = set()
-    out: list[tuple[Path, bool]] = []
-    for path, required in raw:
+    if project_dirs:
+        raw.extend((Path(d), True, "project") for d in project_dirs)
+
+    by_canon: dict[Path, tuple[Path, bool, str]] = {}
+    order: list[Path] = []
+    for path, required, source in raw:
         canon = Path(os.path.realpath(path))
-        if canon in seen:
-            continue
-        seen.add(canon)
-        out.append((path, required))
-    return out
+        if canon in by_canon:
+            prev_path, prev_req, _ = by_canon[canon]
+            order.remove(canon)
+            by_canon[canon] = (path if source != "custom" else prev_path, prev_req or required, source)
+        else:
+            by_canon[canon] = (path, required, source)
+        order.append(canon)
+    return [by_canon[c] for c in order]
+
+
+def _normalize_scan_spec(spec: tuple) -> tuple[Path, bool, str]:
+    if len(spec) == 2:
+        return Path(spec[0]), bool(spec[1]), "custom"
+    return Path(spec[0]), bool(spec[1]), str(spec[2])
 
 
 def check_plugins_and_backups(
-    scan_specs: list[tuple[Path, bool]],
+    scan_specs: list[tuple],
     *,
     mode: str,
     precedence: str,
@@ -472,7 +501,7 @@ def check_plugins_and_backups(
     errors: list[dict],
     warnings: list[dict],
 ) -> tuple[dict, dict]:
-    """Checks (a) duplicate Hermes plugins + winner and (e) backup dir outside scan paths."""
+    """Checks (a) duplicate Hermes plugins (by Hermes key + strict bridge rule) and (e) backup dir outside scan paths."""
     plugin_info: dict = {
         "precedence_model": precedence,
         "scan_dirs": [],
@@ -487,14 +516,19 @@ def check_plugins_and_backups(
     canonical_scan_roots: list[Path] = []
     discovered: list[dict] = []
     artifacts_in_scan: list[dict] = []
+    has_profile_source = False
 
-    for scan_path, required in scan_specs:
+    for raw_spec in scan_specs:
+        scan_path, required, source = _normalize_scan_spec(raw_spec)
+        if source == "profile":
+            has_profile_source = True
         scan_real = Path(os.path.realpath(scan_path))
         canonical_scan_roots.append(scan_real)
         exists = scan_path.exists() and scan_path.is_dir()
         plugin_info["scan_dirs"].append({
             "path": str(scan_path),
             "realpath": str(scan_real),
+            "source": source,
             "exists": exists,
             "required": required,
         })
@@ -512,9 +546,11 @@ def check_plugins_and_backups(
 
         _walk_plugin_scan_dir(
             scan_root=scan_path,
+            source=source,
             current=scan_path,
             depth=0,
-            inside_plugin=False,
+            prefix="",
+            bundle_plugin_name=bundle_plugin_name,
             ancestors=frozenset({root_id}),
             discovered=discovered,
             artifacts=artifacts_in_scan,
@@ -523,18 +559,23 @@ def check_plugins_and_backups(
         )
 
     plugin_info["discovered"] = discovered
-    by_name: dict[str, list[dict]] = {}
+
+    # 1. General Hermes duplicate check: keyed by Hermes manifest key (prefix/dir or name).
+    by_key: dict[str, list[dict]] = {}
     for entry in discovered:
-        by_name.setdefault(entry["name"], []).append(entry)
+        by_key.setdefault(entry["key"], []).append(entry)
 
     duplicates: list[dict] = []
-    for name in sorted(by_name.keys()):
-        copies = by_name[name]
+    reported_bridge_paths: set[str] = set()
+    for key in sorted(by_key.keys()):
+        copies = by_key[key]
         if len(copies) > 1:
             winner = copies[-1] if precedence == "last-wins" else copies[0]
             shadowed = [c for c in copies if c is not winner]
             dup_entry = {
-                "name": name,
+                "key": key,
+                "name": winner["name"],
+                "match_kind": "hermes-key",
                 "count": len(copies),
                 "precedence": precedence,
                 "winner": winner,
@@ -542,22 +583,63 @@ def check_plugins_and_backups(
                 "copies": copies,
             }
             duplicates.append(dup_entry)
+            if bundle_plugin_name and winner["name"] == bundle_plugin_name:
+                reported_bridge_paths.update(c["path"] for c in copies)
             add_error(
                 errors,
                 "PREFLIGHT-PLUGIN-DUPLICATE",
                 "plugins",
-                f"Duplicate plugin '{name}' found ({len(copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']}).",
+                f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']}).",
             )
-    plugin_info["duplicates"] = duplicates
 
-    if mode == "install" and bundle_plugin_name and bundle_plugin_name in by_name:
-        paths = ", ".join(e["path"] for e in by_name[bundle_plugin_name])
-        add_error(
-            errors,
-            "PREFLIGHT-PLUGIN-ALREADY-EXISTS",
-            "plugins",
-            f"Plugin '{bundle_plugin_name}' already exists in Hermes scan path(s): {paths}",
-        )
+    # 2. Strict rule for the LibeTech bridge plugin (libetech-ai-os-bridge):
+    #    any copy anywhere carrying name == bundle_plugin_name outside the single canonical install is an error.
+    if bundle_plugin_name:
+        bridge_copies = [e for e in discovered if e["name"] == bundle_plugin_name]
+        if mode == "install":
+            if bridge_copies:
+                paths = ", ".join(e["path"] for e in bridge_copies)
+                add_error(
+                    errors,
+                    "PREFLIGHT-PLUGIN-ALREADY-EXISTS",
+                    "plugins",
+                    f"Plugin '{bundle_plugin_name}' already exists in Hermes scan path(s): {paths}",
+                )
+        else:
+            if len(bridge_copies) > 1:
+                all_paths = {c["path"] for c in bridge_copies}
+                if not all_paths.issubset(reported_bridge_paths):
+                    winner = bridge_copies[-1] if precedence == "last-wins" else bridge_copies[0]
+                    shadowed = [c for c in bridge_copies if c is not winner]
+                    duplicates.append({
+                        "key": bundle_plugin_name,
+                        "name": bundle_plugin_name,
+                        "match_kind": "bridge-name",
+                        "count": len(bridge_copies),
+                        "precedence": precedence,
+                        "winner": winner,
+                        "shadowed": shadowed,
+                        "copies": bridge_copies,
+                    })
+                    add_error(
+                        errors,
+                        "PREFLIGHT-PLUGIN-DUPLICATE",
+                        "plugins",
+                        f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']}).",
+                    )
+            elif len(bridge_copies) == 1:
+                only = bridge_copies[0]
+                dir_name = Path(only["path"]).name
+                bad_source = only["source"] == "bundled" or (has_profile_source and only["source"] != "profile")
+                if only["depth"] != 1 or dir_name != bundle_plugin_name or bad_source:
+                    add_error(
+                        errors,
+                        "PREFLIGHT-BRIDGE-NONCANONICAL",
+                        "plugins",
+                        f"Bridge plugin '{bundle_plugin_name}' is installed outside its canonical location (<profile>/plugins/{bundle_plugin_name}): {only['path']} (source={only['source']}, depth={only['depth']}).",
+                    )
+
+    plugin_info["duplicates"] = duplicates
 
     # Check (e): backup directories strictly outside scan roots + no backup artifacts in scan dirs.
     backup_info["artifacts_in_scan_dirs"] = artifacts_in_scan
@@ -607,24 +689,60 @@ def check_plugins_and_backups(
     return plugin_info, backup_info
 
 
+def _find_manifests_in_dir(plugin_dir: Path) -> list[Path]:
+    found: list[Path] = []
+    for fname in MANIFEST_FILENAMES:
+        candidate = plugin_dir / fname
+        if candidate.is_file():
+            found.append(candidate)
+    return found
+
+
+def _parse_manifest_file(manifest_path: Path) -> tuple[dict[str, str | None], list[str]]:
+    try:
+        text = manifest_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}, ["unreadable manifest file"]
+    if manifest_path.name == "plugin.json":
+        try:
+            raw = json.loads(text)
+        except ValueError:
+            return {}, ["invalid JSON in plugin.json"]
+        if not isinstance(raw, dict):
+            return {}, ["plugin.json must be a JSON object"]
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return {}, ["missing or non-string 'name' in plugin.json"]
+        ver_raw = raw.get("version")
+        if ver_raw is None:
+            ver: str | None = None
+        elif isinstance(ver_raw, str):
+            ver = ver_raw.strip() or None
+        elif isinstance(ver_raw, (int, float)) and not isinstance(ver_raw, bool):
+            ver = str(ver_raw)
+        else:
+            return {}, ["invalid 'version' type in plugin.json"]
+        return {"name": name.strip(), "version": ver}, []
+    scalars, problems = parse_simple_yaml_scalars(text)
+    return {"name": scalars.get("name", "").strip() or None, "version": scalars.get("version")}, problems
+
+
 def _walk_plugin_scan_dir(
     *,
     scan_root: Path,
+    source: str,
     current: Path,
     depth: int,
-    inside_plugin: bool,
+    prefix: str,
+    bundle_plugin_name: str | None,
     ancestors: frozenset[tuple[int, int]],
     discovered: list[dict],
     artifacts: list[dict],
     errors: list[dict],
     warnings: list[dict],
 ) -> None:
+    """Walk at most 2 levels (<root>/<name> or <root>/<group>/<name>), never descending into manifested plugins."""
     if depth >= MAX_PLUGIN_SCAN_DEPTH:
-        warnings.append({
-            "code": "PREFLIGHT-SCAN-DEPTH-LIMIT",
-            "check": "plugins",
-            "message": f"Stopped scanning deeper than {MAX_PLUGIN_SCAN_DEPTH} levels under {current}.",
-        })
         return
 
     try:
@@ -639,12 +757,11 @@ def _walk_plugin_scan_dir(
             continue
         is_symlink = child.is_symlink()
 
-        if not inside_plugin and depth <= 3 and BACKUP_ARTIFACT_RE.search(name):
-            artifacts.append({"path": str(child), "scan_dir": str(scan_root), "name": name})
-
         try:
             st = os.stat(child)
         except OSError:
+            if BACKUP_ARTIFACT_RE.search(name):
+                artifacts.append({"path": str(child), "scan_dir": str(scan_root), "name": name})
             warnings.append({
                 "code": "PREFLIGHT-BROKEN-SYMLINK",
                 "check": "plugins",
@@ -652,7 +769,14 @@ def _walk_plugin_scan_dir(
             })
             continue
 
-        if not stat.S_ISDIR(st.st_mode):
+        is_dir = stat.S_ISDIR(st.st_mode)
+        if is_dir or is_symlink:
+            if BACKUP_ARTIFACT_RE.search(name):
+                artifacts.append({"path": str(child), "scan_dir": str(scan_root), "name": name})
+        elif BACKUP_FILE_EXT_RE.search(name):
+            artifacts.append({"path": str(child), "scan_dir": str(scan_root), "name": name})
+
+        if not is_dir:
             continue
 
         node_id = (st.st_dev, st.st_ino)
@@ -664,76 +788,110 @@ def _walk_plugin_scan_dir(
             })
             continue
 
-        manifest_path = child / "plugin.yaml"
-        child_has_manifest = manifest_path.exists()
-        if child_has_manifest:
+        manifests = _find_manifests_in_dir(child)
+        if manifests:
             _record_plugin_manifest(
                 scan_root=scan_root,
+                source=source,
                 plugin_dir=child,
-                manifest_path=manifest_path,
+                manifests=manifests,
+                prefix=prefix,
                 depth=depth + 1,
                 is_symlink=is_symlink,
+                bundle_plugin_name=bundle_plugin_name,
                 discovered=discovered,
                 errors=errors,
+                warnings=warnings,
             )
+            # Hermes does not descend into directories that already contain a manifest.
+            continue
 
-        _walk_plugin_scan_dir(
-            scan_root=scan_root,
-            current=child,
-            depth=depth + 1,
-            inside_plugin=inside_plugin or child_has_manifest,
-            ancestors=ancestors | {node_id},
-            discovered=discovered,
-            artifacts=artifacts,
-            errors=errors,
-            warnings=warnings,
-        )
+        if depth + 1 < MAX_PLUGIN_SCAN_DEPTH:
+            _walk_plugin_scan_dir(
+                scan_root=scan_root,
+                source=source,
+                current=child,
+                depth=depth + 1,
+                prefix=name,
+                bundle_plugin_name=bundle_plugin_name,
+                ancestors=ancestors | {node_id},
+                discovered=discovered,
+                artifacts=artifacts,
+                errors=errors,
+                warnings=warnings,
+            )
 
 
 def _record_plugin_manifest(
     *,
     scan_root: Path,
+    source: str,
     plugin_dir: Path,
-    manifest_path: Path,
+    manifests: list[Path],
+    prefix: str,
     depth: int,
     is_symlink: bool,
+    bundle_plugin_name: str | None,
     discovered: list[dict],
     errors: list[dict],
+    warnings: list[dict],
 ) -> None:
-    try:
-        text = manifest_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        add_error(errors, "PREFLIGHT-PLUGIN-MANIFEST-INVALID", "plugins", f"Cannot read plugin manifest: {manifest_path}")
-        return
+    manifest_names = {m.name for m in manifests}
+    if "plugin.yaml" in manifest_names and "plugin.yml" in manifest_names:
+        add_error(
+            errors,
+            "PREFLIGHT-PLUGIN-MANIFEST-AMBIGUOUS",
+            "plugins",
+            f"Plugin directory {plugin_dir} contains both plugin.yaml and plugin.yml.",
+        )
 
-    scalars, problems = parse_simple_yaml_scalars(text)
-    plugin_name = scalars.get("name", "").strip()
+    primary = manifests[0]
+    parsed, problems = _parse_manifest_file(primary)
+    plugin_name = (parsed.get("name") or "").strip()
     if problems or not plugin_name:
         detail = "; ".join(problems) if problems else "missing top-level 'name'"
-        add_error(errors, "PREFLIGHT-PLUGIN-MANIFEST-INVALID", "plugins", f"Invalid plugin manifest {manifest_path}: {detail}")
+        add_error(errors, "PREFLIGHT-PLUGIN-MANIFEST-INVALID", "plugins", f"Invalid plugin manifest {primary}: {detail}")
         return
 
-    manifest_ver = scalars.get("version")
+    manifest_ver = parsed.get("version")
+    for extra in manifests[1:]:
+        extra_parsed, extra_probs = _parse_manifest_file(extra)
+        if extra_probs:
+            add_error(errors, "PREFLIGHT-PLUGIN-MANIFEST-INVALID", "plugins", f"Invalid secondary plugin manifest {extra}: {'; '.join(extra_probs)}")
+        elif extra_parsed.get("name") != plugin_name or (extra_parsed.get("version") and manifest_ver and extra_parsed.get("version") != manifest_ver):
+            add_error(
+                errors,
+                "PREFLIGHT-PLUGIN-MANIFEST-AMBIGUOUS",
+                "plugins",
+                f"Conflicting manifests in {plugin_dir}: {primary.name} vs {extra.name}.",
+            )
+
     init_path = plugin_dir / "__init__.py"
     code_ver = read_init_version(init_path)
     if manifest_ver and code_ver and manifest_ver != code_ver:
-        add_error(
-            errors,
-            "PREFLIGHT-PLUGIN-VERSION-MISMATCH",
-            "plugins",
-            f"Plugin '{plugin_name}' at {plugin_dir}: plugin.yaml version ({manifest_ver}) disagrees with __init__.py VERSION ({code_ver}).",
-        )
+        msg = f"Plugin '{plugin_name}' at {plugin_dir}: {primary.name} version ({manifest_ver}) disagrees with __init__.py VERSION ({code_ver})."
+        if bundle_plugin_name is None or plugin_name == bundle_plugin_name:
+            add_error(errors, "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "plugins", msg)
+        else:
+            warnings.append({"code": "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "check": "plugins", "message": msg})
+
+    # Hermes manifest key rule: f"{prefix}/{dir}" for grouped depth-2 plugins, else manifest name.
+    hermes_key = f"{prefix}/{plugin_dir.name}" if prefix else plugin_name
 
     discovered.append({
+        "key": hermes_key,
         "name": plugin_name,
+        "prefix": prefix or None,
+        "manifest_file": primary.name,
         "version": manifest_ver,
         "code_version": code_ver,
         "path": str(plugin_dir),
         "realpath": os.path.realpath(plugin_dir),
         "is_symlink": is_symlink,
         "scan_dir": str(scan_root),
+        "source": source,
         "depth": depth,
-        "sha256_manifest": sha256_file(manifest_path),
+        "sha256_manifest": sha256_file(primary),
         "sha256_init": sha256_file(init_path) if init_path.is_file() else None,
     })
 
@@ -756,6 +914,17 @@ def _parse_db_url_to_env(url: str) -> dict[str, str]:
     qs = parse_qs(parsed.query)
     if "host" in qs and qs["host"]:
         env["PGHOST"] = qs["host"][0]
+    if "port" in qs and qs["port"]:
+        qport = qs["port"][0].strip()
+        if not re.fullmatch(r"\d+", qport) or not (1 <= int(qport) <= 65535):
+            raise ValueError("invalid port query parameter")
+        env["PGPORT"] = qport
+    if "user" in qs and qs["user"]:
+        env["PGUSER"] = qs["user"][0]
+    if "password" in qs and qs["password"]:
+        env["PGPASSWORD"] = qs["password"][0]
+    if "dbname" in qs and qs["dbname"]:
+        env["PGDATABASE"] = qs["dbname"][0]
     if "sslmode" in qs and qs["sslmode"]:
         env["PGSSLMODE"] = qs["sslmode"][0]
     return env
@@ -1062,22 +1231,45 @@ def check_migration_ledger(
     return info
 
 
+def _systemd_dropin_dirs(unit_path: Path) -> list[Path]:
+    """Return applicable systemd drop-in directories from least-specific to most-specific (systemd.unit(5))."""
+    parent = unit_path.parent
+    name = unit_path.name
+    dirs: list[Path] = []
+    if name.endswith(".service"):
+        dirs.append(parent / "service.d")
+        stem = name[: -len(".service")]
+        parts = stem.split("-")
+        for i in range(1, len(parts)):
+            prefix = "-".join(parts[:i]) + "-"
+            dirs.append(parent / f"{prefix}.service.d")
+        if "@" in stem and not stem.endswith("@"):
+            dirs.append(parent / f"{stem.split('@', 1)[0]}@.service.d")
+    dirs.append(Path(str(unit_path) + ".d"))
+    return dirs
+
+
 def _parse_systemd_service(unit_path: Path) -> dict:
-    """Parse [Service] User=/Group= including .d/*.conf drop-ins. Fails closed on unreadable files."""
+    """Parse [Service] User=/Group= including type, prefix, and unit .d/*.conf drop-ins. Fails closed on unreadable files."""
     if unit_path.is_symlink() and os.path.realpath(unit_path) == "/dev/null":
         return {"masked": True, "unreadable": False, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
 
-    files = [unit_path]
-    dropin_dir = Path(str(unit_path) + ".d")
-    dropin_names: list[str] = []
-    if dropin_dir.is_dir():
+    conf_by_name: dict[str, Path] = {}
+    for dropin_dir in _systemd_dropin_dirs(unit_path):
+        if not os.path.lexists(dropin_dir):
+            continue
+        if not dropin_dir.is_dir():
+            return {"masked": False, "unreadable": True, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
         try:
-            confs = sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name)
+            entries = sorted(os.listdir(dropin_dir))
         except OSError:
             return {"masked": False, "unreadable": True, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
-        for conf in confs:
-            files.append(conf)
-            dropin_names.append(conf.name)
+        for fname in entries:
+            if fname.endswith(".conf"):
+                conf_by_name[fname] = dropin_dir / fname
+
+    dropin_names = sorted(conf_by_name.keys())
+    files = [unit_path] + [conf_by_name[k] for k in dropin_names]
 
     declared_user: str | None = None
     declared_group: str | None = None
@@ -1120,6 +1312,23 @@ def _parse_systemd_service(unit_path: Path) -> dict:
     }
 
 
+def _list_unit_dir(unit_dir: Path, *, explicit: bool, scope: str, errors: list[dict]) -> list[Path]:
+    """List libetech-*.service files fail-closed: unreadable or explicitly missing directories raise errors."""
+    if not os.path.lexists(unit_dir):
+        if explicit:
+            add_error(errors, "PREFLIGHT-UNIT-DIR-MISSING", "units", f"Explicit {scope} unit directory does not exist: {unit_dir}")
+        return []
+    if not unit_dir.is_dir():
+        add_error(errors, "PREFLIGHT-UNIT-DIR-UNREADABLE", "units", f"Unit path is not a directory ({scope}): {unit_dir}")
+        return []
+    try:
+        entries = sorted(os.listdir(unit_dir))
+    except OSError:
+        add_error(errors, "PREFLIGHT-UNIT-DIR-UNREADABLE", "units", f"Cannot list {scope} unit directory: {unit_dir}")
+        return []
+    return [unit_dir / n for n in entries if n.startswith("libetech-") and n.endswith(".service")]
+
+
 def check_systemd_units(
     bundle: Path,
     *,
@@ -1130,8 +1339,10 @@ def check_systemd_units(
     expected_web_user: str | None,
     expected_unit_users: dict[str, str],
     errors: list[dict],
+    system_unit_dir_explicit: bool = False,
+    user_unit_dir_explicit: bool = False,
 ) -> dict:
-    """Check (d): which user each systemd unit runs as; block root system units & dual-scope collisions."""
+    """Check (d): which user each systemd unit runs as; block root system units, unreadable dirs & dual-scope collisions."""
     info: dict = {
         "system_unit_dir": str(system_unit_dir),
         "user_unit_dir": str(user_unit_dir),
@@ -1142,86 +1353,84 @@ def check_systemd_units(
     system_found: dict[str, dict] = {}
     user_found: dict[str, dict] = {}
 
-    if system_unit_dir.is_dir():
-        for unit in sorted(system_unit_dir.glob("libetech-*.service"), key=lambda p: p.name):
-            parsed = _parse_systemd_service(unit)
-            if parsed["masked"]:
-                rec = {"unit": unit.name, "scope": "system", "path": str(unit), "masked": True, "effective_user": None, "status": "masked"}
-                system_found[unit.name] = rec
-                info["units"].append(rec)
-                continue
-            if parsed["unreadable"]:
-                add_error(errors, "PREFLIGHT-UNIT-UNREADABLE", "units", f"Cannot read system unit or its drop-in(s): {unit}")
-                rec = {"unit": unit.name, "scope": "system", "path": str(unit), "effective_user": None, "status": "fail"}
-                system_found[unit.name] = rec
-                info["units"].append(rec)
-                continue
-            eff = parsed["declared_user"] or "root"
-            status = "ok"
-            if eff in ("root", "0"):
-                status = "fail"
-                add_error(
-                    errors,
-                    "PREFLIGHT-UNIT-RUNS-AS-ROOT",
-                    "units",
-                    f"System unit {unit.name} runs as '{eff}' (missing or root User= directive).",
-                )
-            rec = {
-                "unit": unit.name,
-                "scope": "system",
-                "path": str(unit),
-                "declared_user": parsed["declared_user"],
-                "declared_group": parsed["declared_group"],
-                "effective_user": eff,
-                "dropins": parsed["dropins"],
-                "status": status,
-            }
+    for unit in _list_unit_dir(system_unit_dir, explicit=system_unit_dir_explicit, scope="system", errors=errors):
+        parsed = _parse_systemd_service(unit)
+        if parsed["masked"]:
+            rec = {"unit": unit.name, "scope": "system", "path": str(unit), "masked": True, "effective_user": None, "status": "masked"}
             system_found[unit.name] = rec
             info["units"].append(rec)
+            continue
+        if parsed["unreadable"]:
+            add_error(errors, "PREFLIGHT-UNIT-UNREADABLE", "units", f"Cannot read system unit or its drop-in(s): {unit}")
+            rec = {"unit": unit.name, "scope": "system", "path": str(unit), "effective_user": None, "status": "fail"}
+            system_found[unit.name] = rec
+            info["units"].append(rec)
+            continue
+        eff = parsed["declared_user"] or "root"
+        status = "ok"
+        if eff in ("root", "0"):
+            status = "fail"
+            add_error(
+                errors,
+                "PREFLIGHT-UNIT-RUNS-AS-ROOT",
+                "units",
+                f"System unit {unit.name} runs as '{eff}' (missing or root User= directive).",
+            )
+        rec = {
+            "unit": unit.name,
+            "scope": "system",
+            "path": str(unit),
+            "declared_user": parsed["declared_user"],
+            "declared_group": parsed["declared_group"],
+            "effective_user": eff,
+            "dropins": parsed["dropins"],
+            "status": status,
+        }
+        system_found[unit.name] = rec
+        info["units"].append(rec)
 
-    if user_unit_dir.is_dir():
-        for unit in sorted(user_unit_dir.glob("libetech-*.service"), key=lambda p: p.name):
-            parsed = _parse_systemd_service(unit)
-            if parsed["masked"]:
-                rec = {"unit": unit.name, "scope": "user", "path": str(unit), "masked": True, "effective_user": None, "status": "masked"}
-                user_found[unit.name] = rec
-                info["units"].append(rec)
-                continue
-            if parsed["unreadable"]:
-                add_error(errors, "PREFLIGHT-UNIT-UNREADABLE", "units", f"Cannot read user unit or its drop-in(s): {unit}")
-                rec = {"unit": unit.name, "scope": "user", "path": str(unit), "effective_user": None, "status": "fail"}
-                user_found[unit.name] = rec
-                info["units"].append(rec)
-                continue
-            status = "ok"
-            if parsed["user_directive_seen"] or parsed["group_directive_seen"]:
-                status = "fail"
-                add_error(
-                    errors,
-                    "PREFLIGHT-USER-UNIT-INVALID-DIRECTIVE",
-                    "units",
-                    f"systemd --user unit {unit.name} must not set User= or Group=.",
-                )
-            if user_unit_owner in ("root", "0"):
-                status = "fail"
-                add_error(
-                    errors,
-                    "PREFLIGHT-UNIT-RUNS-AS-ROOT",
-                    "units",
-                    f"User unit {unit.name} cannot run under root owner.",
-                )
-            rec = {
-                "unit": unit.name,
-                "scope": "user",
-                "path": str(unit),
-                "declared_user": parsed["declared_user"],
-                "declared_group": parsed["declared_group"],
-                "effective_user": user_unit_owner,
-                "dropins": parsed["dropins"],
-                "status": status,
-            }
+    for unit in _list_unit_dir(user_unit_dir, explicit=user_unit_dir_explicit, scope="user", errors=errors):
+        parsed = _parse_systemd_service(unit)
+        if parsed["masked"]:
+            rec = {"unit": unit.name, "scope": "user", "path": str(unit), "masked": True, "effective_user": None, "status": "masked"}
             user_found[unit.name] = rec
             info["units"].append(rec)
+            continue
+        if parsed["unreadable"]:
+            add_error(errors, "PREFLIGHT-UNIT-UNREADABLE", "units", f"Cannot read user unit or its drop-in(s): {unit}")
+            rec = {"unit": unit.name, "scope": "user", "path": str(unit), "effective_user": None, "status": "fail"}
+            user_found[unit.name] = rec
+            info["units"].append(rec)
+            continue
+        status = "ok"
+        if parsed["user_directive_seen"] or parsed["group_directive_seen"]:
+            status = "fail"
+            add_error(
+                errors,
+                "PREFLIGHT-USER-UNIT-INVALID-DIRECTIVE",
+                "units",
+                f"systemd --user unit {unit.name} must not set User= or Group=.",
+            )
+        if user_unit_owner in ("root", "0"):
+            status = "fail"
+            add_error(
+                errors,
+                "PREFLIGHT-UNIT-RUNS-AS-ROOT",
+                "units",
+                f"User unit {unit.name} cannot run under root owner.",
+            )
+        rec = {
+            "unit": unit.name,
+            "scope": "user",
+            "path": str(unit),
+            "declared_user": parsed["declared_user"],
+            "declared_group": parsed["declared_group"],
+            "effective_user": user_unit_owner,
+            "dropins": parsed["dropins"],
+            "status": status,
+        }
+        user_found[unit.name] = rec
+        info["units"].append(rec)
 
     # Reject same unit name installed in both system and user scopes.
     for dup_name in sorted(set(system_found.keys()) & set(user_found.keys())):
@@ -1295,6 +1504,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("install", "upgrade"), default="upgrade")
     parser.add_argument("--bundle", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--plugin-scan-dir", action="append", dest="plugin_scan_dirs", default=[])
+    parser.add_argument("--project-plugin-dir", action="append", dest="project_plugin_dirs", default=[])
     parser.add_argument("--hermes-root", type=Path, default=DEFAULT_HERMES_ROOT)
     parser.add_argument("--hermes-profile", type=Path, default=None)
     parser.add_argument("--precedence", choices=("last-wins", "first-wins"), default="last-wins")
@@ -1304,8 +1514,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--archive", type=Path, default=None)
     parser.add_argument("--skip-bundle-file-hashes", action="store_true")
     parser.add_argument("--backup-dir", action="append", dest="backup_dirs", default=[])
-    parser.add_argument("--system-unit-dir", type=Path, default=DEFAULT_SYSTEM_UNIT_DIR)
-    parser.add_argument("--user-unit-dir", type=Path, default=DEFAULT_USER_UNIT_DIR)
+    parser.add_argument("--system-unit-dir", type=Path, default=None)
+    parser.add_argument("--user-unit-dir", type=Path, default=None)
     parser.add_argument("--user-unit-owner", default=DEFAULT_USER_UNIT_OWNER)
     parser.add_argument("--expected-web-user", default=None)
     parser.add_argument("--expected-unit-user", action="append", dest="expected_unit_users", default=[])
@@ -1355,7 +1565,13 @@ def main(argv: list[str] | None = None) -> int:
         errors=errors,
     )
 
-    scan_specs = resolve_scan_dirs(args.plugin_scan_dirs or None, args.hermes_root, hermes_profile, args.mode)
+    scan_specs = resolve_scan_dirs(
+        args.plugin_scan_dirs or None,
+        args.hermes_root,
+        hermes_profile,
+        args.mode,
+        project_dirs=args.project_plugin_dirs or None,
+    )
     plugin_info, backup_info = check_plugins_and_backups(
         scan_specs,
         mode=args.mode,
@@ -1382,15 +1598,19 @@ def main(argv: list[str] | None = None) -> int:
         errors=errors,
     )
 
+    system_unit_dir = args.system_unit_dir if args.system_unit_dir is not None else DEFAULT_SYSTEM_UNIT_DIR
+    user_unit_dir = args.user_unit_dir if args.user_unit_dir is not None else DEFAULT_USER_UNIT_DIR
     unit_info = check_systemd_units(
         args.bundle,
         mode=args.mode,
-        system_unit_dir=args.system_unit_dir,
-        user_unit_dir=args.user_unit_dir,
+        system_unit_dir=system_unit_dir,
+        user_unit_dir=user_unit_dir,
         user_unit_owner=args.user_unit_owner,
         expected_web_user=args.expected_web_user,
         expected_unit_users=expected_unit_users,
         errors=errors,
+        system_unit_dir_explicit=args.system_unit_dir is not None,
+        user_unit_dir_explicit=args.user_unit_dir is not None,
     )
 
     report = {
