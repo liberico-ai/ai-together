@@ -1012,6 +1012,108 @@ class PreflightChecks(unittest.TestCase):
         self.assertEqual(code2, 1, f"expected red with stray bridge in ~/.hermes/plugins: stdout={out2} stderr={err2}")
         self.assertIn("PREFLIGHT-PLUGIN-ALREADY-EXISTS", {e["code"] for e in data2["errors"]})
 
+    # --- Follow-up PR (Codex P1 on --plugin-scan-dir winner certainty) ---
+
+    def test_plugin_scan_dir_cross_dir_different_names_matches_default_undetermined_winner(self):
+        """P1: default config AND explicit --plugin-scan-dir <bundled> --plugin-scan-dir <user> both block with winner=null."""
+        hermes_root = self.root / "hermes-p1-scandir"
+        bundled = hermes_root / "hermes-agent/plugins"
+        profile = hermes_root / "profiles/libetech"
+        user_plugins = profile / "plugins"
+        write_plugin(bundled / "kanban", name="kanban", version="1.0.0", init_version=None)
+        write_plugin(user_plugins / "other-dir", name="kanban", version="1.1.0", init_version=None)
+        write_plugin(user_plugins / "libetech-ai-os-bridge", version="0.3.6")
+
+        common = [
+            "--mode", "upgrade",
+            "--bundle", str(self.bundle),
+            "--release-env", str(self.release_env),
+            "--backup-dir", str(self.backup_dir),
+            "--system-unit-dir", str(self.system_units),
+            "--user-unit-dir", str(self.user_units),
+            "--user-unit-owner", "iptech",
+            "--expected-web-user", "iptech",
+            "--psql-bin", str(self.fake_psql),
+        ]
+
+        # 1. Default layout (--hermes-root + --hermes-profile, no --plugin-scan-dir)
+        cmd_default = common + [
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+        ]
+        # 2. Explicit --plugin-scan-dir (bundled then user) with --hermes-root + --hermes-profile
+        cmd_explicit_known = cmd_default + [
+            "--plugin-scan-dir", str(bundled),
+            "--plugin-scan-dir", str(user_plugins),
+        ]
+        # 3. Explicit --plugin-scan-dir with arbitrary paths (neither matches default hermes_root/profile)
+        arb_bundled = self.root / "arb-bundled"
+        arb_user = self.root / "arb-user"
+        write_plugin(arb_bundled / "kanban", name="kanban", version="1.0.0", init_version=None)
+        write_plugin(arb_user / "other-dir", name="kanban", version="1.1.0", init_version=None)
+        write_plugin(arb_user / "libetech-ai-os-bridge", version="0.3.6")
+        cmd_explicit_arbitrary = common + [
+            "--plugin-scan-dir", str(arb_bundled),
+            "--plugin-scan-dir", str(arb_user),
+        ]
+
+        for label, cmd, expect_sources in (
+            ("default", cmd_default, {"bundled", "user"}),
+            ("explicit-known-hermes-dirs", cmd_explicit_known, {"bundled", "user"}),
+            ("explicit-arbitrary-dirs", cmd_explicit_arbitrary, {"custom"}),
+        ):
+            with self.subTest(config=label):
+                code, data, out, err = run_preflight(cmd, self.base_db_env())
+                self.assertEqual(code, 1, f"{label}: stdout={out} stderr={err}")
+                self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data["errors"]})
+                dups = [d for d in data["checks"]["plugins"]["duplicates"] if d["key"] == "kanban"]
+                self.assertEqual(len(dups), 1)
+                self.assertFalse(dups[0]["winner_determined"], f"{label} falsely claimed winner={dups[0]['winner']}")
+                self.assertIsNone(dups[0]["winner"])
+                self.assertTrue(dups[0]["winner_note"])
+                self.assertEqual({c["source"] for c in dups[0]["copies"]}, expect_sources)
+
+    def test_plugin_scan_dir_keeps_standard_bundled_green_and_catches_stale_032_bridge(self):
+        """With explicit --plugin-scan-dir <bundled> --plugin-scan-dir <user>: standard bundled plugins pass, stale 0.3.2 bridge fails."""
+        hermes_root = self.root / "hermes-p1-std"
+        bundled = hermes_root / "hermes-agent/plugins"
+        profile = hermes_root / "profiles/libetech"
+        user_plugins = profile / "plugins"
+        for group in ("image_gen", "video_gen"):
+            for name in ("deepinfra", "fal", "openrouter", "xai"):
+                write_plugin(bundled / group / name, name=name, version="1.0.0", init_version=None)
+        write_plugin(user_plugins / "libetech-ai-os-bridge", version="0.3.6")
+
+        cmd = [
+            "--mode", "upgrade",
+            "--bundle", str(self.bundle),
+            "--hermes-root", str(hermes_root),
+            "--hermes-profile", str(profile),
+            "--plugin-scan-dir", str(bundled),
+            "--plugin-scan-dir", str(user_plugins),
+            "--release-env", str(self.release_env),
+            "--backup-dir", str(self.backup_dir),
+            "--system-unit-dir", str(self.system_units),
+            "--user-unit-dir", str(self.user_units),
+            "--user-unit-owner", "iptech",
+            "--expected-web-user", "iptech",
+            "--psql-bin", str(self.fake_psql),
+        ]
+        code, data, out, err = run_preflight(cmd, self.base_db_env())
+        self.assertEqual(code, 0, f"expected green on standard bundled plugins via --plugin-scan-dir: stdout={out} stderr={err}")
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["checks"]["plugins"]["duplicates"], [])
+
+        # Adding a stale 0.3.2 bridge copy inside user_plugins must still fail red and identify 0.3.2 as winner.
+        stale = write_plugin(user_plugins / "zz-bridge-032", version="0.3.2")
+        code2, data2, out2, err2 = run_preflight(cmd, self.base_db_env())
+        self.assertEqual(code2, 1, f"expected red with stale 0.3.2 bridge: stdout={out2} stderr={err2}")
+        self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data2["errors"]})
+        dup = data2["checks"]["plugins"]["duplicates"][0]
+        self.assertTrue(dup["winner_determined"])
+        self.assertEqual(dup["winner"]["version"], "0.3.2")
+        self.assertEqual(dup["winner"]["path"], str(stale))
+
 
 if __name__ == "__main__":
     unittest.main()

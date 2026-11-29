@@ -510,7 +510,19 @@ def resolve_scan_dirs(
     """
     raw: list[tuple[Path, bool, str]]
     if explicit_dirs:
-        raw = [(Path(d), True, "custom") for d in explicit_dirs]
+        bundled_canon = Path(os.path.realpath(hermes_root / "hermes-agent/plugins"))
+        user_canon = Path(os.path.realpath(hermes_profile / "plugins"))
+        raw = []
+        for d in explicit_dirs:
+            p = Path(d)
+            p_canon = Path(os.path.realpath(p))
+            if p_canon == user_canon:
+                src = "user"
+            elif p_canon == bundled_canon:
+                src = "bundled"
+            else:
+                src = "custom"
+            raw.append((p, True, src))
     else:
         raw = [
             (hermes_root / "hermes-agent/plugins", False, "bundled"),
@@ -542,11 +554,13 @@ def _normalize_scan_spec(spec: tuple) -> tuple[Path, bool, str]:
 def _resolve_duplicate_winner(copies: list[dict], precedence: str) -> tuple[dict | None, bool, str | None]:
     """Resolve which duplicate copy wins under the precedence model, or report undetermined.
 
-    Within a single source or when cross-source copies share the same directory basename,
-    winner resolution follows `precedence` (last-wins by default).
-    When copies span different sources with different directory names (or carry distinct
-    Hermes keys under bridge-name matching), winner resolution is marked undetermined
-    because Hermes `resolve_manifest_winners` may retain the bundled entry or load both.
+    Within a single scan directory (and single source), or when copies across scan
+    directories/sources share the same directory basename, winner resolution follows
+    `precedence` (last-wins by default).
+    When copies span different scan directories or sources with different directory names
+    (including explicit `--plugin-scan-dir` overrides), or carry distinct Hermes keys
+    under bridge-name matching, winner resolution is marked undetermined because Hermes
+    `resolve_manifest_winners` may retain the bundled entry or load both.
     """
     keys = {c["key"] for c in copies}
     if len(keys) > 1:
@@ -556,12 +570,13 @@ def _resolve_duplicate_winner(copies: list[dict], precedence: str) -> tuple[dict
             "Copies have different Hermes keys (e.g., depth-1 vs depth-2); Hermes may load multiple copies simultaneously.",
         )
     sources = {c["source"] for c in copies}
+    scan_roots = {os.path.realpath(c["scan_dir"]) for c in copies}
     dir_names = {Path(c["path"]).name for c in copies}
-    if len(sources) > 1 and len(dir_names) > 1:
+    if (len(sources) > 1 or len(scan_roots) > 1) and len(dir_names) > 1:
         return (
             None,
             False,
-            "Duplicate copies span different sources with different directory names; Hermes may retain the bundled copy instead of applying last-wins.",
+            "Duplicate copies span different scan directories/sources with different directory names; Hermes may retain the bundled copy instead of applying last-wins.",
         )
     winner = copies[-1] if precedence == "last-wins" else copies[0]
     return winner, True, None
