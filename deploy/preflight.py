@@ -19,6 +19,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -53,8 +54,18 @@ BACKUP_FILE_EXT_RE = re.compile(
 )
 MANIFEST_FILENAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
 STRICT_YAML_KEYS = frozenset({"name", "version"})
-PLAIN_YAML_SCALAR_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/@+-]*$")
-YAML_FORBIDDEN_PLAIN_LITERALS = frozenset({"~", "null", "true", "false"})
+YAML_LEADING_INDICATORS = frozenset(">&*![]{},#%@`|")
+YAML_NULL_LITERALS = frozenset({"~", "null"})
+YAML_BOOL_LITERALS = frozenset({"true", "false"})
+YAML_TRUE_LITERALS = frozenset({"true", "True", "TRUE"})
+YAML_FALSE_LITERALS = frozenset({"false", "False", "FALSE"})
+BRIDGE_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z._+-]*$")
+HERMES_SOURCE_RANK = {
+    "bundled": 0,
+    "user": 1,
+    "project": 2,
+}
+_YAML_INVALID = object()
 
 # Strict non-secret allowlist for release.env. Unlisted keys (e.g., DATABASE_URL,
 # tokens, passwords) are ignored and never stored or echoed.
@@ -85,17 +96,19 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
+def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str | None], list[str]]:
     """Parse top-level (0-indent) key: scalar pairs from plugin.yaml without PyYAML.
 
-    Strictly validates `name` and `version` fail-closed: rejects block scalars
-    (`>`, `|`), anchors/aliases (`&`, `*`), explicit tags (`!!str`), multiline
-    continuations, backslash escapes in double-quoted strict values, and
-    unsupported top-level YAML syntax. Tolerates multi-line/flow values on
-    unrelated metadata keys (such as `description`) so valid third-party Hermes
-    plugins never block preflight.
+    Validates `name` and `version` fail-closed for non-plain YAML constructs:
+    rejects block scalars (`>`, `|`), anchors/aliases (`&`, `*`), explicit tags
+    (`!!str`), multiline continuations, backslash escapes in double-quoted strict
+    values, and unsupported top-level YAML syntax.
+    Accepts Hermes-compatible plain scalars (including spaces/non-ASCII in `name`
+    and `2.0 (beta)` in `version`), as well as empty / `""` / `null` `version`
+    (normalized to `None`). Tolerates multi-line/flow values on unrelated keys.
     """
-    values: dict[str, str] = {}
+    values: dict[str, str | None] = {}
+    seen_strict_keys: set[str] = set()
     problems: list[str] = []
     if text.startswith("\ufeff"):
         text = text[1:]
@@ -121,42 +134,51 @@ def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str], list[str]]:
         if raw.startswith(("<<:", "<< ", "? ")) or raw == "?" or raw[0] in ("&", "!", "*", "{", "["):
             problems.append(f"line {lineno}: unsupported top-level YAML syntax")
             continue
-        if re.match(r"""^(?:"(?:name|version)"|'(?:name|version)')\s*:""", raw):
-            problems.append(f"line {lineno}: quoted top-level key not allowed for name/version")
+        if re.match(r'^"[^"]*\\[^"]*"\s*:', raw):
+            problems.append(f"line {lineno}: escaped double-quoted top-level key not allowed")
             continue
-        if ":" not in raw:
-            continue
-        key, rest = raw.split(":", 1)
-        key = key.strip()
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
-            continue
+        quoted_key_m = re.match(r"""^(?:"(name|version)"|'(name|version)')\s*:(.*)$""", raw)
+        if quoted_key_m:
+            key = quoted_key_m.group(1) or quoted_key_m.group(2)
+            rest = quoted_key_m.group(3)
+        else:
+            if ":" not in raw:
+                continue
+            key, rest = raw.split(":", 1)
+            key = key.strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+                continue
         val = rest.strip()
         if key in STRICT_YAML_KEYS:
             prev_strict_key = key
-            if not val or val.startswith("#"):
-                problems.append(f"line {lineno}: missing or non-plain scalar for '{key}'")
-                continue
-            parsed = _unquote_yaml_scalar(val, strict=True)
-            if parsed is None or not parsed.strip():
-                problems.append(f"line {lineno}: non-plain or unsupported YAML scalar for '{key}'")
-                continue
-            if key in values:
+            if key in seen_strict_keys:
                 problems.append(f"line {lineno}: duplicate top-level key '{key}'")
                 continue
-            values[key] = parsed
+            seen_strict_keys.add(key)
+            if not val or val.startswith("#"):
+                if key == "version":
+                    values["version"] = None
+                    continue
+                problems.append(f"line {lineno}: missing or non-plain scalar for '{key}'")
+                continue
+            parsed = _unquote_yaml_scalar(val, strict_key=key)
+            if parsed is _YAML_INVALID:
+                problems.append(f"line {lineno}: non-plain or unsupported YAML scalar for '{key}'")
+                continue
+            values[key] = parsed  # type: ignore[assignment]
             continue
 
         if not val:
             # Block value starts on subsequent indented lines (e.g., provides_tools:)
             continue
-        parsed = _unquote_yaml_scalar(val, strict=False)
-        if parsed is None or key in values:
+        parsed = _unquote_yaml_scalar(val, strict_key=None)
+        if parsed is _YAML_INVALID or parsed is None or key in values:
             continue
-        values[key] = parsed
+        values[key] = parsed  # type: ignore[assignment]
     return values, problems
 
 
-def _unquote_yaml_scalar(val: str, *, strict: bool = False) -> str | None:
+def _unquote_yaml_scalar(val: str, *, strict_key: str | None = None) -> str | None | object:
     if val[0] == '"':
         out: list[str] = []
         i = 1
@@ -167,22 +189,27 @@ def _unquote_yaml_scalar(val: str, *, strict: bool = False) -> str | None:
                 out.append(ch)
                 escaped = False
             elif ch == "\\":
-                if strict:
+                if strict_key is not None:
                     # Reject escape sequences (e.g., \x62, \u0062) in strict plugin name/version.
-                    return None
+                    return _YAML_INVALID
                 escaped = True
             elif ch == '"':
                 trailing = val[i + 1 :].strip()
                 if trailing and not trailing.startswith("#"):
-                    return None
+                    return _YAML_INVALID
                 res = "".join(out)
-                if strict and (not res or any(ord(c) < 32 or ord(c) == 127 for c in res)):
-                    return None
+                if strict_key is not None:
+                    if any(ord(c) < 32 or ord(c) == 127 for c in res):
+                        return _YAML_INVALID
+                    if strict_key == "version":
+                        return None if res == "" else res
+                    if not res.strip():
+                        return _YAML_INVALID
                 return res
             else:
                 out.append(ch)
             i += 1
-        return None
+        return _YAML_INVALID
     if val[0] == "'":
         out = []
         i = 1
@@ -195,23 +222,44 @@ def _unquote_yaml_scalar(val: str, *, strict: bool = False) -> str | None:
                     continue
                 trailing = val[i + 1 :].strip()
                 if trailing and not trailing.startswith("#"):
-                    return None
+                    return _YAML_INVALID
                 res = "".join(out)
-                if strict and (not res or any(ord(c) < 32 or ord(c) == 127 for c in res)):
-                    return None
+                if strict_key is not None:
+                    if any(ord(c) < 32 or ord(c) == 127 for c in res):
+                        return _YAML_INVALID
+                    if strict_key == "version":
+                        return None if res == "" else res
+                    if not res.strip():
+                        return _YAML_INVALID
                 return res
             out.append(ch)
             i += 1
-        return None
+        return _YAML_INVALID
     # Unquoted scalar: strip inline comment preceded by whitespace.
     m = re.search(r"\s+#", val)
     if m:
         val = val[: m.start()].rstrip()
-    if strict:
-        if not val or val.lower() in YAML_FORBIDDEN_PLAIN_LITERALS:
-            return None
-        if not PLAIN_YAML_SCALAR_RE.fullmatch(val):
-            return None
+    if strict_key is not None:
+        if not val:
+            return _YAML_INVALID
+        if val[0] in YAML_LEADING_INDICATORS:
+            return _YAML_INVALID
+        if val in ("-", "?", ":") or val.startswith(("- ", "-\t", "? ", "?\t", ": ", ":\t")):
+            return _YAML_INVALID
+        if ": " in val or ":\t" in val or val.endswith(":"):
+            return _YAML_INVALID
+        if any(ord(c) < 32 or ord(c) == 127 for c in val):
+            return _YAML_INVALID
+        low = val.lower()
+        if low in YAML_NULL_LITERALS:
+            return None if strict_key == "version" else _YAML_INVALID
+        if strict_key == "version":
+            if val in YAML_TRUE_LITERALS:
+                return "True"
+            if val in YAML_FALSE_LITERALS:
+                return "False"
+        elif low in YAML_BOOL_LITERALS:
+            return _YAML_INVALID
     return val
 
 
@@ -385,11 +433,13 @@ def check_bundle_and_release(
     bp_init = bundle_real / "bot-plugin/__init__.py"
     if bp_yaml.is_file() and not bp_yaml.is_symlink():
         scalars, yprobs = parse_simple_yaml_scalars(bp_yaml.read_text(encoding="utf-8", errors="replace"))
-        if yprobs or not scalars.get("name"):
-            add_error(errors, "PREFLIGHT-BUNDLE-INVALID", "release", "Bundle bot-plugin/plugin.yaml is invalid or missing name.")
+        bp_name = scalars.get("name")
+        bp_ver = scalars.get("version")
+        if yprobs or not bp_name or not bp_ver or not BRIDGE_VERSION_RE.fullmatch(bp_ver):
+            add_error(errors, "PREFLIGHT-BUNDLE-INVALID", "release", "Bundle bot-plugin/plugin.yaml is invalid or missing plain name/version.")
         else:
-            info["bundle_plugin_name"] = scalars.get("name")
-            info["bundle_plugin_version"] = scalars.get("version")
+            info["bundle_plugin_name"] = bp_name
+            info["bundle_plugin_version"] = bp_ver
             info["bundle_plugin_init_version"] = read_init_version(bp_init)
             if info["bundle_plugin_version"] and info["bundle_plugin_init_version"] and info["bundle_plugin_version"] != info["bundle_plugin_init_version"]:
                 add_error(
@@ -536,13 +586,21 @@ def resolve_scan_dirs(
     for path, required, source in raw:
         canon = Path(os.path.realpath(path))
         if canon in by_canon:
-            prev_path, prev_req, _ = by_canon[canon]
+            prev_path, prev_req, prev_src = by_canon[canon]
+            prev_rank = HERMES_SOURCE_RANK.get(prev_src, -1)
+            new_rank = HERMES_SOURCE_RANK.get(source, -1)
+            chosen_src = source if new_rank >= prev_rank else prev_src
+            chosen_path = path if chosen_src == source and source != "custom" else prev_path
             order.remove(canon)
-            by_canon[canon] = (path if source != "custom" else prev_path, prev_req or required, source)
+            by_canon[canon] = (chosen_path, prev_req or required, chosen_src)
         else:
             by_canon[canon] = (path, required, source)
         order.append(canon)
-    return [by_canon[c] for c in order]
+    resolved = [by_canon[c] for c in order]
+    # Rank known Hermes tiers (bundled < user < project) regardless of CLI argument order;
+    # custom directories keep their relative order after known Hermes tiers.
+    resolved.sort(key=lambda item: HERMES_SOURCE_RANK.get(item[2], len(HERMES_SOURCE_RANK)))
+    return resolved
 
 
 def _normalize_scan_spec(spec: tuple) -> tuple[Path, bool, str]:
@@ -552,16 +610,24 @@ def _normalize_scan_spec(spec: tuple) -> tuple[Path, bool, str]:
 
 
 def _resolve_duplicate_winner(copies: list[dict], precedence: str) -> tuple[dict | None, bool, str | None]:
-    """Resolve which duplicate copy wins under the precedence model, or report undetermined.
+    """Resolve which duplicate copy wins under Hermes's precedence model, or report undetermined.
 
-    Within a single scan directory (and single source), or when copies across scan
-    directories/sources share the same directory basename, winner resolution follows
-    `precedence` (last-wins by default).
-    When copies span different scan directories or sources with different directory names
-    (including explicit `--plugin-scan-dir` overrides), or carry distinct Hermes keys
-    under bridge-name matching, winner resolution is marked undetermined because Hermes
-    `resolve_manifest_winners` may retain the bundled entry or load both.
+    - `--precedence first-wins` is not supported by Hermes (later sources win), so any
+      duplicate under `first-wins` is marked undetermined (`winner_determined=False`).
+    - Copies carrying different Hermes keys (depth-1 vs depth-2) are marked undetermined.
+    - Copies spanning different scan roots that include a `custom` override path are marked
+      undetermined (Hermes has no `custom` tier).
+    - Copies spanning different scan roots/sources with different directory names are marked
+      undetermined; the bundled-retention caveat is included only when a bundled copy is present.
+    - Known Hermes tiers (`bundled < user < project`) are ranked by Hermes order regardless
+      of CLI argument order; within a single scan root, sorted last entry wins.
     """
+    if precedence == "first-wins":
+        return (
+            None,
+            False,
+            "Hermes has no 'first-wins' precedence rule (later sources win on key collision); winner is undetermined under --precedence first-wins.",
+        )
     keys = {c["key"] for c in copies}
     if len(keys) > 1:
         return (
@@ -572,22 +638,46 @@ def _resolve_duplicate_winner(copies: list[dict], precedence: str) -> tuple[dict
     sources = {c["source"] for c in copies}
     scan_roots = {os.path.realpath(c["scan_dir"]) for c in copies}
     dir_names = {Path(c["path"]).name for c in copies}
+    has_bundled = "bundled" in sources
+    if "custom" in sources and len(scan_roots) > 1:
+        if has_bundled:
+            note = "Duplicate copies span different scan directories including custom override path(s) and a bundled directory; Hermes may retain the bundled copy and has no 'custom' source tier."
+        else:
+            note = "Duplicate copies span different scan directories including custom override path(s) outside standard Hermes source tiers; winner cannot be determined reliably."
+        return None, False, note
     if (len(sources) > 1 or len(scan_roots) > 1) and len(dir_names) > 1:
-        return (
-            None,
-            False,
-            "Duplicate copies span different scan directories/sources with different directory names; Hermes may retain the bundled copy instead of applying last-wins.",
-        )
-    winner = copies[-1] if precedence == "last-wins" else copies[0]
-    return winner, True, None
+        if has_bundled:
+            note = "Duplicate copies span different scan directories/sources with different directory names; Hermes may retain the bundled copy instead of applying last-wins."
+        else:
+            note = "Duplicate copies span different scan directories with different directory names; winner is not assumed without live Hermes resolution."
+        return None, False, note
+    if all(c["source"] in HERMES_SOURCE_RANK for c in copies):
+        ordered = sorted(copies, key=lambda c: HERMES_SOURCE_RANK[c["source"]])
+    else:
+        ordered = copies
+    return ordered[-1], True, None
 
 
-def _find_stray_bridge_in_dir(root_plugins: Path, bundle_plugin_name: str) -> list[dict]:
-    """Scan ~/.hermes/plugins strictly for stray copies of `bundle_plugin_name` without flagging unrelated plugins."""
+def _find_stray_bridge_in_dir(
+    root_plugins: Path,
+    bundle_plugin_name: str,
+    *,
+    errors: list[dict],
+) -> list[dict]:
+    """Scan ~/.hermes/plugins fail-closed for stray copies of `bundle_plugin_name`.
+
+    Valid unrelated manifests with a readable plain `name` are ignored. Unreadable
+    directories, unreadable manifests, and manifests whose `name` cannot be determined
+    fail closed without printing manifest contents.
+    """
     found: list[dict] = []
     try:
         root_stat = os.stat(root_plugins)
-    except OSError:
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot access directory inside plugin scan path: {root_plugins}")
+        return found
+    if not stat.S_ISDIR(root_stat.st_mode):
         return found
     root_id = (root_stat.st_dev, root_stat.st_ino)
     bridge_prefixes = (
@@ -602,29 +692,43 @@ def _find_stray_bridge_in_dir(root_plugins: Path, bundle_plugin_name: str) -> li
         try:
             children = sorted(current.iterdir(), key=lambda p: p.name)
         except OSError:
+            add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot list directory inside plugin scan path: {current}")
             return
         for child in children:
             if child.name == "__pycache__":
                 continue
             try:
                 st = os.stat(child)
-            except OSError:
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot access directory inside plugin scan path: {child}")
                 continue
             if not stat.S_ISDIR(st.st_mode):
                 continue
             node_id = (st.st_dev, st.st_ino)
             if node_id in ancestors:
                 continue
-            manifests = _find_manifests_in_dir(child)
+            manifests = _find_manifests_in_dir(child, errors)
+            if manifests is None:
+                # Directory could not be accessed; error already recorded.
+                continue
             if manifests:
                 matched_ver: str | None = None
                 is_bridge = child.name == bundle_plugin_name or child.name.startswith(bridge_prefixes)
                 for mpath in manifests:
-                    parsed, _ = _parse_manifest_file(mpath)
+                    parsed, problems, unreadable = _parse_manifest_file(mpath)
+                    if unreadable:
+                        add_error(errors, "PREFLIGHT-MANIFEST-UNREADABLE", "plugins", f"Cannot read plugin manifest: {mpath}")
+                        continue
+                    plugin_name = (parsed.get("name") or "").strip()
+                    if problems or not plugin_name:
+                        detail = "; ".join(problems) if problems else "missing top-level 'name'"
+                        add_error(errors, "PREFLIGHT-PLUGIN-MANIFEST-INVALID", "plugins", f"Invalid plugin manifest {mpath}: {detail}")
+                        continue
                     if parsed.get("name") == bundle_plugin_name:
                         is_bridge = True
-                        matched_ver = parsed.get("version")
-                        break
+                        if matched_ver is None:
+                            matched_ver = parsed.get("version")
                 if is_bridge:
                     found.append({
                         "name": bundle_plugin_name,
@@ -667,6 +771,13 @@ def check_plugins_and_backups(
         "artifacts_in_scan_dirs": [],
     }
 
+    if precedence == "first-wins":
+        warnings.append({
+            "code": "PREFLIGHT-PRECEDENCE-UNSUPPORTED",
+            "check": "plugins",
+            "message": "Hermes has no 'first-wins' plugin precedence rule (later sources win on key collision); duplicate winners are reported as undetermined.",
+        })
+
     canonical_scan_roots: list[Path] = []
     discovered: list[dict] = []
     artifacts_in_scan: list[dict] = []
@@ -678,7 +789,14 @@ def check_plugins_and_backups(
             has_user_source = True
         scan_real = Path(os.path.realpath(scan_path))
         canonical_scan_roots.append(scan_real)
-        exists = scan_path.exists() and scan_path.is_dir()
+        try:
+            root_stat = os.stat(scan_path)
+            exists = stat.S_ISDIR(root_stat.st_mode)
+            stat_err: OSError | None = None
+        except OSError as exc:
+            root_stat = None
+            exists = False
+            stat_err = exc
         plugin_info["scan_dirs"].append({
             "path": str(scan_path),
             "realpath": str(scan_real),
@@ -686,17 +804,18 @@ def check_plugins_and_backups(
             "exists": exists,
             "required": required,
         })
-        if not exists:
+        if stat_err is not None:
+            if stat_err.errno in (errno.EACCES, errno.EPERM):
+                add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot access directory inside plugin scan path: {scan_path}")
+            elif required:
+                add_error(errors, "PREFLIGHT-SCAN-DIR-MISSING", "plugins", f"Required Hermes plugin scan directory does not exist: {scan_path}")
+            continue
+        if not exists or root_stat is None:
             if required:
                 add_error(errors, "PREFLIGHT-SCAN-DIR-MISSING", "plugins", f"Required Hermes plugin scan directory does not exist: {scan_path}")
             continue
 
-        try:
-            root_stat = os.stat(scan_path)
-            root_id = (root_stat.st_dev, root_stat.st_ino)
-        except OSError:
-            add_error(errors, "PREFLIGHT-SCAN-DIR-MISSING", "plugins", f"Cannot stat Hermes plugin scan directory: {scan_path}")
-            continue
+        root_id = (root_stat.st_dev, root_stat.st_ino)
 
         _walk_plugin_scan_dir(
             scan_root=scan_path,
@@ -743,7 +862,8 @@ def check_plugins_and_backups(
             if bundle_plugin_name and any(c["name"] == bundle_plugin_name for c in copies):
                 reported_bridge_paths.update(c["path"] for c in copies)
             if winner is not None:
-                msg = f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']})."
+                ver_label = winner["version"] if winner["version"] is not None else "null"
+                msg = f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner under {precedence}: {winner['path']} (version={ver_label})."
             else:
                 msg = f"Duplicate plugin key '{key}' found ({len(copies)} copies); winner undetermined ({winner_note})."
             add_error(errors, "PREFLIGHT-PLUGIN-DUPLICATE", "plugins", msg)
@@ -780,7 +900,8 @@ def check_plugins_and_backups(
                         "copies": bridge_copies,
                     })
                     if winner is not None:
-                        msg = f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner under {precedence}: {winner['path']} (version={winner['version']})."
+                        ver_label = winner["version"] if winner["version"] is not None else "null"
+                        msg = f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner under {precedence}: {winner['path']} (version={ver_label})."
                     else:
                         msg = f"Multiple copies of bridge plugin '{bundle_plugin_name}' found ({len(bridge_copies)} copies); winner undetermined ({winner_note})."
                     add_error(errors, "PREFLIGHT-PLUGIN-DUPLICATE", "plugins", msg)
@@ -797,21 +918,28 @@ def check_plugins_and_backups(
                     )
 
         # Separate bridge-only scan of ~/.hermes/plugins when HERMES_HOME is a distinct profile directory.
-        # Unrelated plugins in ~/.hermes/plugins are ignored because Hermes does not load them for that profile.
+        # Valid unrelated plugins are ignored, while unreadable dirs/manifests and undetermined names fail closed.
         root_plugins = hermes_root / "plugins"
-        if has_user_source and root_plugins.is_dir():
-            root_plugins_real = Path(os.path.realpath(root_plugins))
-            if root_plugins_real not in canonical_scan_roots:
-                stray_root_bridges = _find_stray_bridge_in_dir(root_plugins, bundle_plugin_name)
-                plugin_info["stray_root_bridge_copies"] = stray_root_bridges
-                for stray in stray_root_bridges:
-                    err_code = "PREFLIGHT-PLUGIN-ALREADY-EXISTS" if mode == "install" else "PREFLIGHT-BRIDGE-NONCANONICAL"
-                    add_error(
-                        errors,
-                        err_code,
-                        "plugins",
-                        f"Stray copy of bridge plugin '{bundle_plugin_name}' found in {root_plugins} (outside profile $HERMES_HOME/plugins): {stray['path']}",
-                    )
+        if has_user_source and os.path.lexists(root_plugins):
+            try:
+                rp_stat = os.stat(root_plugins)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot access directory inside plugin scan path: {root_plugins}")
+                rp_stat = None
+            if rp_stat is not None and stat.S_ISDIR(rp_stat.st_mode):
+                root_plugins_real = Path(os.path.realpath(root_plugins))
+                if root_plugins_real not in canonical_scan_roots:
+                    stray_root_bridges = _find_stray_bridge_in_dir(root_plugins, bundle_plugin_name, errors=errors)
+                    plugin_info["stray_root_bridge_copies"] = stray_root_bridges
+                    for stray in stray_root_bridges:
+                        err_code = "PREFLIGHT-PLUGIN-ALREADY-EXISTS" if mode == "install" else "PREFLIGHT-BRIDGE-NONCANONICAL"
+                        add_error(
+                            errors,
+                            err_code,
+                            "plugins",
+                            f"Stray copy of bridge plugin '{bundle_plugin_name}' found in {root_plugins} (outside profile $HERMES_HOME/plugins): {stray['path']}",
+                        )
 
     plugin_info["duplicates"] = duplicates
 
@@ -863,30 +991,45 @@ def check_plugins_and_backups(
     return plugin_info, backup_info
 
 
-def _find_manifests_in_dir(plugin_dir: Path) -> list[Path]:
+def _find_manifests_in_dir(plugin_dir: Path, errors: list[dict]) -> list[Path] | None:
+    """Return manifest files in `plugin_dir`, or None if `plugin_dir` cannot be listed or accessed."""
+    try:
+        os.listdir(plugin_dir)
+    except OSError:
+        add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot list directory inside plugin scan path: {plugin_dir}")
+        return None
     found: list[Path] = []
     for fname in MANIFEST_FILENAMES:
         candidate = plugin_dir / fname
-        if candidate.is_file():
+        try:
+            st = os.stat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot access directory inside plugin scan path: {plugin_dir}")
+                return None
+            continue
+        if stat.S_ISREG(st.st_mode):
             found.append(candidate)
     return found
 
 
-def _parse_manifest_file(manifest_path: Path) -> tuple[dict[str, str | None], list[str]]:
+def _parse_manifest_file(manifest_path: Path) -> tuple[dict[str, str | None], list[str], bool]:
     try:
         text = manifest_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return {}, ["unreadable manifest file"]
+        return {}, ["unreadable manifest file"], True
     if manifest_path.name == "plugin.json":
         try:
             raw = json.loads(text)
         except ValueError:
-            return {}, ["invalid JSON in plugin.json"]
+            return {}, ["invalid JSON in plugin.json"], False
         if not isinstance(raw, dict):
-            return {}, ["plugin.json must be a JSON object"]
+            return {}, ["plugin.json must be a JSON object"], False
         name = raw.get("name")
         if not isinstance(name, str) or not name.strip():
-            return {}, ["missing or non-string 'name' in plugin.json"]
+            return {}, ["missing or non-string 'name' in plugin.json"], False
         ver_raw = raw.get("version")
         if ver_raw is None:
             ver: str | None = None
@@ -895,10 +1038,11 @@ def _parse_manifest_file(manifest_path: Path) -> tuple[dict[str, str | None], li
         elif isinstance(ver_raw, (int, float)) and not isinstance(ver_raw, bool):
             ver = str(ver_raw)
         else:
-            return {}, ["invalid 'version' type in plugin.json"]
-        return {"name": name.strip(), "version": ver}, []
+            return {}, ["invalid 'version' type in plugin.json"], False
+        return {"name": name.strip(), "version": ver}, [], False
     scalars, problems = parse_simple_yaml_scalars(text)
-    return {"name": scalars.get("name", "").strip() or None, "version": scalars.get("version")}, problems
+    raw_name = scalars.get("name")
+    return {"name": raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None, "version": scalars.get("version")}, problems, False
 
 
 def _walk_plugin_scan_dir(
@@ -933,14 +1077,17 @@ def _walk_plugin_scan_dir(
 
         try:
             st = os.stat(child)
-        except OSError:
+        except OSError as exc:
             if BACKUP_ARTIFACT_RE.search(name):
                 artifacts.append({"path": str(child), "scan_dir": str(scan_root), "name": name})
-            warnings.append({
-                "code": "PREFLIGHT-BROKEN-SYMLINK",
-                "check": "plugins",
-                "message": f"Unreadable entry or broken symlink in plugin scan dir: {child}",
-            })
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot access directory inside plugin scan path: {child}")
+            else:
+                warnings.append({
+                    "code": "PREFLIGHT-BROKEN-SYMLINK",
+                    "check": "plugins",
+                    "message": f"Unreadable entry or broken symlink in plugin scan dir: {child}",
+                })
             continue
 
         is_dir = stat.S_ISDIR(st.st_mode)
@@ -962,7 +1109,10 @@ def _walk_plugin_scan_dir(
             })
             continue
 
-        manifests = _find_manifests_in_dir(child)
+        manifests = _find_manifests_in_dir(child, errors)
+        if manifests is None:
+            # Directory could not be accessed; error already recorded.
+            continue
         if manifests:
             _record_plugin_manifest(
                 scan_root=scan_root,
@@ -1020,7 +1170,10 @@ def _record_plugin_manifest(
         )
 
     primary = manifests[0]
-    parsed, problems = _parse_manifest_file(primary)
+    parsed, problems, unreadable = _parse_manifest_file(primary)
+    if unreadable:
+        add_error(errors, "PREFLIGHT-MANIFEST-UNREADABLE", "plugins", f"Cannot read plugin manifest: {primary}")
+        return
     plugin_name = (parsed.get("name") or "").strip()
     if problems or not plugin_name:
         detail = "; ".join(problems) if problems else "missing top-level 'name'"
@@ -1029,8 +1182,10 @@ def _record_plugin_manifest(
 
     manifest_ver = parsed.get("version")
     for extra in manifests[1:]:
-        extra_parsed, extra_probs = _parse_manifest_file(extra)
-        if extra_probs:
+        extra_parsed, extra_probs, extra_unreadable = _parse_manifest_file(extra)
+        if extra_unreadable:
+            add_error(errors, "PREFLIGHT-MANIFEST-UNREADABLE", "plugins", f"Cannot read plugin manifest: {extra}")
+        elif extra_probs:
             add_error(errors, "PREFLIGHT-PLUGIN-MANIFEST-INVALID", "plugins", f"Invalid secondary plugin manifest {extra}: {'; '.join(extra_probs)}")
         elif extra_parsed.get("name") != plugin_name or (extra_parsed.get("version") and manifest_ver and extra_parsed.get("version") != manifest_ver):
             add_error(
@@ -1040,14 +1195,43 @@ def _record_plugin_manifest(
                 f"Conflicting manifests in {plugin_dir}: {primary.name} vs {extra.name}.",
             )
 
+    if bundle_plugin_name and plugin_name == bundle_plugin_name:
+        if not manifest_ver or not BRIDGE_VERSION_RE.fullmatch(manifest_ver):
+            add_error(
+                errors,
+                "PREFLIGHT-PLUGIN-MANIFEST-INVALID",
+                "plugins",
+                f"Bridge plugin '{plugin_name}' at {plugin_dir} must declare a plain non-empty version.",
+            )
+
     init_path = plugin_dir / "__init__.py"
-    code_ver = read_init_version(init_path)
+    code_ver: str | None = None
+    sha_init: str | None = None
+    if init_path.is_file():
+        try:
+            init_text = init_path.read_text(encoding="utf-8", errors="replace")
+            sha_init = sha256_file(init_path)
+        except OSError:
+            add_error(errors, "PREFLIGHT-PLUGIN-FILE-UNREADABLE", "plugins", f"Cannot read plugin file: {init_path}")
+        else:
+            for line in init_text.splitlines():
+                m = PLUGIN_INIT_VERSION_RE.match(line.strip())
+                if m:
+                    code_ver = m.group(2)
+                    break
+
     if manifest_ver and code_ver and manifest_ver != code_ver:
         msg = f"Plugin '{plugin_name}' at {plugin_dir}: {primary.name} version ({manifest_ver}) disagrees with __init__.py VERSION ({code_ver})."
         if bundle_plugin_name is None or plugin_name == bundle_plugin_name:
             add_error(errors, "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "plugins", msg)
         else:
             warnings.append({"code": "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "check": "plugins", "message": msg})
+
+    try:
+        sha_manifest: str | None = sha256_file(primary)
+    except OSError:
+        add_error(errors, "PREFLIGHT-MANIFEST-UNREADABLE", "plugins", f"Cannot read plugin manifest: {primary}")
+        return
 
     # Hermes manifest key rule: f"{prefix}/{dir}" for grouped depth-2 plugins, else manifest name.
     hermes_key = f"{prefix}/{plugin_dir.name}" if prefix else plugin_name
@@ -1065,8 +1249,8 @@ def _record_plugin_manifest(
         "scan_dir": str(scan_root),
         "source": source,
         "depth": depth,
-        "sha256_manifest": sha256_file(primary),
-        "sha256_init": sha256_file(init_path) if init_path.is_file() else None,
+        "sha256_manifest": sha_manifest,
+        "sha256_init": sha_init,
     })
 
 
