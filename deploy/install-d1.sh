@@ -60,7 +60,7 @@ tree=$(check_bundle "$snap") || { echo 'The bundle does not pass the checks of t
 [[ "$tree" == "$release_sha" ]] || { echo 'The bundle is not the release that LIBETECH_BUNDLE_TREE_SHA256 names; nothing was installed.' >&2; exit 1; }
 # V1 operational preflight: duplicate Hermes plugins, bundle/release.env digest & version, migration files/rollbacks, unit user, backup dir outside Hermes scan paths.
 hermes_user=iptech
-preflight_args=(--mode install --bundle "$snap" --expected-digest "$release_sha" --expected-web-user libetech-os --hermes-user "$hermes_user" --backup-dir "${LIBETECH_BACKUP_DIR:-/var/lib/libetech-ai-os/backups}" --skip-bundle-file-hashes)
+preflight_args=(--mode install --bundle "$snap" --expected-digest "$release_sha" --expected-web-user libetech-os --hermes-user="$hermes_user" --backup-dir "${LIBETECH_BACKUP_DIR:-/var/lib/libetech-ai-os/backups}" --skip-bundle-file-hashes)
 if [[ -n "${LIBETECH_RELEASE_ENV:-}" ]]; then
  preflight_args+=(--release-env "$LIBETECH_RELEASE_ENV")
 fi

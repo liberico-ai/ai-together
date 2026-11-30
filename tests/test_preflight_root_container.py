@@ -7,6 +7,9 @@ user on developer workstations.
 """
 from __future__ import annotations
 
+import grp
+import importlib.util
+import json
 import os
 from pathlib import Path
 import pwd
@@ -14,11 +17,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_preflight import make_bundle, run_preflight, write_fake_psql, write_plugin, write_release_env
+from test_preflight import PREFLIGHT, make_bundle, run_preflight, write_fake_psql, write_plugin, write_release_env
+
+
+def _load_preflight_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, PREFLIGHT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _resolve_test_hermes_account() -> tuple[str, int, int] | None:
@@ -37,6 +49,63 @@ def _resolve_test_hermes_account() -> tuple[str, int, int] | None:
     "requires Linux root (UID 0) container to verify privilege drop to non-root Hermes user",
 )
 class PreflightRootIdentityContainerTests(unittest.TestCase):
+    _created_uid0_alias: str | None = None
+    _created_extra_group: str | None = None
+    _uid0_alias: str | None = None
+    _extra_gid: int | None = None
+
+    @classmethod
+    def setUpClass(cls):
+        if os.geteuid() != 0:
+            return
+        acct = _resolve_test_hermes_account()
+        if acct is None:
+            return
+        h_user, _h_uid, h_gid = acct
+
+        # Find or create a supplementary non-zero group for the Hermes test account.
+        current_gids = [g for g in os.getgrouplist(h_user, h_gid) if g != h_gid and g != 0]
+        if current_gids:
+            cls._extra_gid = current_gids[0]
+        elif shutil.which("groupadd") and shutil.which("usermod"):
+            gname = "pfextragrp"
+            subprocess.run(["groupadd", gname], check=False, capture_output=True)
+            res = subprocess.run(["usermod", "-aG", gname, h_user], check=False, capture_output=True)
+            if res.returncode == 0:
+                try:
+                    cls._extra_gid = grp.getgrnam(gname).gr_gid
+                    cls._created_extra_group = gname
+                except KeyError:
+                    pass
+
+        # Find or create a uid-0 alias account (e.g., toor) for N_uid0 / paired N_97+N_uid0 tests.
+        existing_uid0 = [p.pw_name for p in pwd.getpwall() if p.pw_uid == 0 and p.pw_name != "root"]
+        if existing_uid0:
+            cls._uid0_alias = existing_uid0[0]
+        elif shutil.which("useradd"):
+            alias = "toor"
+            res = subprocess.run(
+                ["useradd", "-o", "-u", "0", "-g", "0", "-M", "-N", alias],
+                check=False,
+                capture_output=True,
+            )
+            if res.returncode == 0:
+                cls._uid0_alias = alias
+                cls._created_uid0_alias = alias
+
+    @classmethod
+    def tearDownClass(cls):
+        if os.geteuid() != 0:
+            return
+        if cls._created_uid0_alias and shutil.which("userdel"):
+            subprocess.run(["userdel", cls._created_uid0_alias], check=False, capture_output=True)
+        if cls._created_extra_group:
+            acct = _resolve_test_hermes_account()
+            if acct and shutil.which("gpasswd"):
+                subprocess.run(["gpasswd", "-d", acct[0], cls._created_extra_group], check=False, capture_output=True)
+            if shutil.which("groupdel"):
+                subprocess.run(["groupdel", cls._created_extra_group], check=False, capture_output=True)
+
     def setUp(self):
         acct = _resolve_test_hermes_account()
         if acct is None:
@@ -290,15 +359,313 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
         (prof / "plugins").mkdir(parents=True)
         self._chown_tree(hr)
 
-        for bad_user in ("nonexistent-hermes-user-xyz", "root", "0", ""):
+        for bad_user in ("nonexistent-hermes-user-xyz", "root", "0", "", "-iptech", f" {self.hermes_user} ", f"{self.hermes_user}\n"):
             with self.subTest(bad_user=bad_user):
                 args, env = self._args("install", hr, prof)
                 idx = args.index("--hermes-user")
                 args[idx + 1] = bad_user
                 code, data, out, err = run_preflight(args, env)
                 self.assertEqual(code, 1, f"bad_user={bad_user!r}: stdout={out} stderr={err}")
-                self.assertIsNotNone(data)
+                self.assertEqual(err, "", f"bad_user={bad_user!r}: unexpected stderr={err!r}")
+                self.assertIsNotNone(data, f"bad_user={bad_user!r}: expected JSON, got {out!r}")
                 self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in data["errors"]})
+                self.assertFalse(data["checks"]["plugins"]["identity"]["privilege_dropped"])
+
+    def test_root_uid0_alias_and_worker_97_fail_identity_unverified(self):
+        """V1c R2 P2-3: uid-0 alias ('toor') and direct euid==0 worker return 97 fail closed (kills N_97, N_uid0, and paired)."""
+        pf = _load_preflight_module("preflight_container_p23")
+        hr = self.root / "uid0-hermes"
+        prof = hr / "profiles/libetech"
+        grp_dir = prof / "plugins/grp"
+        write_plugin(grp_dir / "hidden", name="hidden", version="1.0", init_version=None)
+        self._chown_tree(hr)
+        os.chown(grp_dir, 0, 0)
+        os.chmod(grp_dir, 0o700)
+
+        # Direct call under real kernel UID 0 -> MUST return 97 (kills N_97 without mocks!)
+        rc97 = pf._run_plugin_worker({
+            "hermes_root": str(hr),
+            "mode": "install",
+            "precedence": "last-wins",
+            "bundle_plugin_name": "libetech-ai-os-bridge",
+            "use_resolve": False,
+            "scan_specs": [[str(prof / "plugins"), False, "user"]],
+        })
+        self.assertEqual(rc97, 97, "real UID 0 _run_plugin_worker must return 97")
+
+        # Direct + CLI check against real uid-0 alias ('toor')
+        self.assertIsNotNone(self._uid0_alias, "uid-0 alias account (e.g. 'toor') must exist in root container")
+        with self.assertRaises(RuntimeError):
+            pf._resolve_hermes_identity(self._uid0_alias)
+
+        args, env = self._args("install", hr, prof)
+        idx = args.index("--hermes-user")
+        args[idx + 1] = self._uid0_alias
+        code, data, out, err = run_preflight(args, env)
+        self.assertEqual(code, 1, f"toor must fail closed: stdout={out} stderr={err}")
+        self.assertEqual(err, "")
+        self.assertIsNotNone(data)
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in data["errors"]})
+        self.assertFalse(data["checks"]["plugins"]["identity"]["privilege_dropped"])
+
+    def test_root_group_and_extra_groups_0750_enforced(self):
+        """V1c R2 P2-4: root:root 0750 fails SCAN-DIR-UNREADABLE (kills N_group & N_xgroups); root:<extra_gid> 0750 succeeds (kills N_xgroups)."""
+        self.assertIsNotNone(self._extra_gid, "Hermes test account must have a non-zero supplementary group")
+
+        # 1. root:root 0750 inside scan dir -> RED PREFLIGHT-SCAN-DIR-UNREADABLE
+        hr1 = self.root / "grp-root-0750-hermes"
+        prof1 = hr1 / "profiles/libetech"
+        u1 = prof1 / "plugins"
+        locked_grp = u1 / "grp-root-0750"
+        write_plugin(locked_grp / "secret-tool", name="secret-tool", version="1.0", init_version=None)
+        self._chown_tree(hr1)
+        os.chown(locked_grp, 0, 0)
+        os.chmod(locked_grp, 0o750)
+        args1, env1 = self._args("install", hr1, prof1)
+        code1, data1, out1, err1 = run_preflight(args1, env1)
+        self.assertEqual(code1, 1, f"root:root 0750 must fail: stdout={out1} stderr={err1}")
+        self.assertIsNotNone(data1)
+        self.assertIn("PREFLIGHT-SCAN-DIR-UNREADABLE", {e["code"] for e in data1["errors"]})
+
+        # 2. root:<extra_gid> 0750 inside scan dir -> GREEN and plugin discovered
+        hr2 = self.root / "grp-extra-0750-hermes"
+        prof2 = hr2 / "profiles/libetech"
+        u2 = prof2 / "plugins"
+        extra_grp = u2 / "grp-extra-0750"
+        extra_plug = write_plugin(extra_grp / "shared-tool", name="shared-tool", version="1.0", init_version=None)
+        self._chown_tree(hr2)
+        for p in (extra_grp, extra_plug):
+            os.chown(p, 0, self._extra_gid)
+            os.chmod(p, 0o750)
+        for f in extra_plug.iterdir():
+            os.chown(f, 0, self._extra_gid)
+            os.chmod(f, 0o640)
+        args2, env2 = self._args("install", hr2, prof2)
+        code2, data2, out2, err2 = run_preflight(args2, env2)
+        self.assertEqual(code2, 0, f"root:<extra_gid> 0750 must pass: stdout={out2} stderr={err2}")
+        self.assertTrue(data2["ok"])
+        keys2 = {p["key"] for p in data2["checks"]["plugins"]["discovered"]}
+        self.assertIn("grp-extra-0750/shared-tool", keys2)
+        self.assertIn(self._extra_gid, data2["checks"]["plugins"]["identity"]["worker_groups"])
+
+    def test_root_worker_env_rc_timeout_and_schema_guards(self):
+        """V1c R2 P2-2 & P2-4: real dropped worker verifies N_env, N_rc, N_timeout, N_schema, and all 5 P2-2 malformed outputs."""
+        pf = _load_preflight_module("preflight_container_p24")
+        hr = self.root / "guards-hermes"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        write_plugin(u / "ok-tool", name="ok-tool", version="1.0", init_version=None)
+        self._chown_tree(hr)
+        scan_specs = pf.resolve_scan_dirs(None, hr, prof, "install")
+
+        # 1. N_env: parent has secret markers; real dropped child writes its actual os.environ -> zero markers!
+        env_dump = self.root / "worker-env.json"
+        env_dump.write_text("")
+        os.chown(env_dump, self.hermes_uid, self.hermes_gid)
+        os.chmod(env_dump, 0o600)
+        orig_bootstrap = pf._WORKER_BOOTSTRAP
+        env_bootstrap = (
+            f"import json, os, pathlib\n"
+            f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
+            + orig_bootstrap
+        )
+        secret_markers = {
+            "PREFLIGHT_DATABASE_URL": "postgresql://ops:MARKER_ENV_DB@127.0.0.1:5547/db",
+            "DATABASE_URL": "postgresql://ops:MARKER_ENV_DB2@127.0.0.1:5547/db",
+            "TELEGRAM_BOT_TOKEN": "MARKER_ENV_TG_SECRET",
+            "LIBETECH_ARCHIVE_SHA256": "MARKER_ENV_ARCH_SECRET",
+            "LIBETECH_PILOT_CHATS": "MARKER_ENV_CHAT_SECRET",
+        }
+        errs_env: list[dict] = []
+        with (
+            mock.patch.dict(os.environ, secret_markers),
+            mock.patch.object(pf, "_WORKER_BOOTSTRAP", env_bootstrap),
+        ):
+            pinfo_env, _ = pf.check_plugins_and_backups(
+                scan_specs,
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user=self.hermes_user,
+                errors=errs_env,
+                warnings=[],
+            )
+        self.assertEqual(errs_env, [], f"env check failed unexpectedly: {errs_env}")
+        self.assertTrue(pinfo_env["identity"]["privilege_dropped"])
+        child_env = json.loads(env_dump.read_text())
+        for k in secret_markers:
+            self.assertNotIn(k, child_env, f"secret env var {k} leaked to worker (N_env)")
+        self.assertNotIn("MARKER_ENV_", json.dumps(child_env))
+
+        # 2. N_rc: real dropped worker prints 100% valid JSON then exits 1 -> MUST fail IDENTITY-UNVERIFIED!
+        rc1_bootstrap = (
+            "import json, sys\n"
+            "ns = {'__name__': 'preflight_worker'}\n"
+            "exec(compile(sys.stdin.read(), '<preflight-worker>', 'exec'), ns)\n"
+            "ns['_run_plugin_worker'](json.loads(sys.argv[1]))\n"
+            "raise SystemExit(1)\n"
+        )
+        errs_rc: list[dict] = []
+        with mock.patch.object(pf, "_WORKER_BOOTSTRAP", rc1_bootstrap):
+            pinfo_rc, _ = pf.check_plugins_and_backups(
+                scan_specs,
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user=self.hermes_user,
+                errors=errs_rc,
+                warnings=[],
+            )
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_rc})
+        self.assertFalse(pinfo_rc["identity"]["privilege_dropped"])
+
+        # 3. N_timeout: real dropped worker sleeps 4s with WORKER_TIMEOUT_SECONDS=1 -> MUST fail in < 2.5s!
+        errs_to: list[dict] = []
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(pf, "WORKER_TIMEOUT_SECONDS", 1),
+            mock.patch.object(pf, "_WORKER_BOOTSTRAP", "import time\ntime.sleep(4)\n"),
+        ):
+            pinfo_to, _ = pf.check_plugins_and_backups(
+                scan_specs,
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user=self.hermes_user,
+                errors=errs_to,
+                warnings=[],
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.5, f"hanging worker was not timed out promptly (elapsed={elapsed:.2f}s, kills N_timeout)")
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_to})
+        self.assertFalse(pinfo_to["identity"]["privilege_dropped"])
+
+        # 4. P2-2 & N_schema: 5 malformed P2-2 payloads + plugin_info list + top-level list + uid 0 worker_identity
+        bad_payloads = [
+            ("empty-plugin-info", {"plugin_info": {}}),
+            ("errors-ints", {"plugin_info": {}, "errors": [1, 2]}),
+            ("errors-str", {"plugin_info": {}, "errors": "xyz"}),
+            ("canonical-str", {"plugin_info": {}, "canonical_scan_roots": str(self.backup_dir)}),
+            ("artifacts-missing-path", {"plugin_info": {}, "artifacts_in_scan": [{}]}),
+            ("plugin-info-list-N_schema", {"plugin_info": []}),
+            ("top-level-list-N_schema", []),
+            ("worker-claims-uid0", {
+                "worker_identity": {"resuid": [0, 0, 0], "resgid": [self.hermes_gid] * 3, "groups": [self.hermes_gid]},
+                "plugin_info": {"precedence_model": "last-wins", "scan_dirs": [], "discovered": [], "duplicates": [], "stray_root_bridge_copies": []},
+                "artifacts_in_scan": [],
+                "canonical_scan_roots": [str(u)],
+                "errors": [],
+                "warnings": [],
+            }),
+        ]
+        for label, bad_obj in bad_payloads:
+            with self.subTest(bad_worker_output=label):
+                bad_bootstrap = f"import json\nprint(json.dumps({bad_obj!r}))\n"
+                errs_bad: list[dict] = []
+                with mock.patch.object(pf, "_WORKER_BOOTSTRAP", bad_bootstrap):
+                    pinfo_bad, _ = pf.check_plugins_and_backups(
+                        scan_specs,
+                        mode="install",
+                        precedence="last-wins",
+                        bundle_plugin_name="libetech-ai-os-bridge",
+                        backup_dirs=[self.backup_dir],
+                        hermes_root=hr,
+                        hermes_user=self.hermes_user,
+                        errors=errs_bad,
+                        warnings=[],
+                    )
+                codes_bad = {e["code"] for e in errs_bad if isinstance(e, dict)}
+                self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes_bad, f"{label}: errs={errs_bad}")
+                self.assertNotIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", codes_bad)
+                self.assertFalse(pinfo_bad["identity"]["privilege_dropped"])
+
+    def test_root_relative_paths_from_root_only_0700_cwd(self):
+        """V1c R2 Codex P2: from root-only 0700 cwd, relative ../ paths to iptech-readable dirs match absolute; unreadable targets still fail red."""
+        hr = self.root / "codex-p2-hermes"
+        bundled = hr / "hermes-agent/plugins"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        proj = self.root / "codex-p2-proj"
+        locked_target = self.root / "codex-p2-locked"
+        inside_root_only = self.root_only_snap_parent / "inside-root-only-plugins"
+        sym_to_root_only = self.root / "codex-p2-sym-root-only"
+
+        write_plugin(bundled / "b-tool", name="b-tool", version="1.0", init_version=None)
+        write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+        write_plugin(proj / "p-tool", name="p-tool", version="1.0", init_version=None)
+        write_plugin(locked_target / "l-tool", name="l-tool", version="1.0", init_version=None)
+        write_plugin(inside_root_only / "r-tool", name="r-tool", version="1.0", init_version=None)
+        self._chown_tree(hr)
+        self._chown_tree(proj)
+        self._chown_tree(locked_target)
+        os.chmod(locked_target, 0o111)
+        sym_to_root_only.symlink_to(inside_root_only)
+
+        # Control: absolute paths in upgrade mode -> exit 0
+        args_abs, env_u = self._args(
+            "upgrade",
+            hr,
+            prof,
+            ["--plugin-scan-dir", str(bundled), "--plugin-scan-dir", str(u), "--project-plugin-dir", str(proj)],
+        )
+        code_abs, data_abs, out_abs, err_abs = run_preflight(args_abs, env_u)
+        self.assertEqual(code_abs, 0, f"absolute control failed: stdout={out_abs} stderr={err_abs}")
+
+        old_cwd = os.getcwd()
+        os.chdir(self.root_only_snap_parent)
+        try:
+            rel_hr = os.path.relpath(hr, self.root_only_snap_parent)
+            rel_prof = os.path.relpath(prof, self.root_only_snap_parent)
+            rel_bundled = os.path.relpath(bundled, self.root_only_snap_parent)
+            rel_u = os.path.relpath(u, self.root_only_snap_parent)
+            rel_proj = os.path.relpath(proj, self.root_only_snap_parent)
+            rel_bak = os.path.relpath(self.backup_dir, self.root_only_snap_parent)
+
+            # 1. Relative ../ paths from 0700 root:root cwd to iptech-readable dirs -> MUST pass (exit 0), matching absolute!
+            args_rel = [
+                "--mode", "upgrade",
+                "--bundle", str(self.bundle),
+                "--hermes-root", rel_hr,
+                "--hermes-profile", rel_prof,
+                "--hermes-user", self.hermes_user,
+                "--release-env", str(self.release_env),
+                "--backup-dir", rel_bak,
+                "--system-unit-dir", str(self.system_units),
+                "--user-unit-dir", str(self.user_units),
+                "--user-unit-owner", self.hermes_user,
+                "--expected-web-user", self.hermes_user,
+                "--psql-bin", str(self.fake_psql),
+                "--plugin-scan-dir", rel_bundled,
+                "--plugin-scan-dir", rel_u,
+                "--project-plugin-dir", rel_proj,
+            ]
+            code_rel, data_rel, out_rel, err_rel = run_preflight(args_rel, env_u)
+            self.assertEqual(code_rel, 0, f"relative ../ from 0700 cwd must match absolute: stdout={out_rel} stderr={err_rel}")
+            self.assertEqual(
+                {p["key"] for p in data_rel["checks"]["plugins"]["discovered"]},
+                {p["key"] for p in data_abs["checks"]["plugins"]["discovered"]},
+            )
+
+            # 2. Unreadable relative/symlink targets from 0700 root:root cwd MUST STILL FAIL RED!
+            for label, bad_rel in (
+                ("rel-locked-0111", os.path.relpath(locked_target, self.root_only_snap_parent)),
+                ("inside-root-only", "./inside-root-only-plugins"),
+                ("sym-to-root-only", os.path.relpath(sym_to_root_only, self.root_only_snap_parent)),
+            ):
+                with self.subTest(bad_rel=label):
+                    args_bad = list(args_rel) + ["--project-plugin-dir", bad_rel]
+                    c_b, d_b, out_b, err_b = run_preflight(args_bad, env_u)
+                    self.assertEqual(c_b, 1, f"{label}: must fail red, stdout={out_b} stderr={err_b}")
+                    self.assertIn("PREFLIGHT-SCAN-DIR-UNREADABLE", {e["code"] for e in d_b["errors"]})
+        finally:
+            os.chdir(old_cwd)
+            os.chmod(locked_target, 0o755)
 
 
 if __name__ == "__main__":

@@ -647,7 +647,7 @@ class PreflightChecks(unittest.TestCase):
         for mutation in ("apt-get", "useradd", "install -d", 'cp -a "$node_source"', "pg_createcluster", "pg_restore"):
             self.assertLess(preflight_line, at(mutation), mutation)
         self.assertIn('"deploy/preflight.py"', text, "check_bundle must require deploy/preflight.py in manifest")
-        self.assertIn('--hermes-user "$hermes_user"', text, "install-d1.sh must pass --hermes-user to preflight.py")
+        self.assertIn('--hermes-user="$hermes_user"', text, "install-d1.sh must pass --hermes-user=... to preflight.py")
         self.assertIn('runuser -u "$hermes_user"', text, "install-d1.sh must share hermes_user with Hermes install")
 
     def test_internal_plugin_file_named_backup_does_not_false_positive(self):
@@ -1999,6 +1999,315 @@ class PreflightChecks(unittest.TestCase):
             )
         self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_os})
         self.assertFalse(pinfo_os["identity"]["privilege_dropped"])
+
+    # --- V1c Round 2 (P2-1 is_skipped_plugin_dir, P2-2 schema+resuid, P2-3 N_97/N_uid0, P2-4 guards, nit-3, nit-4) ---
+
+    def test_v1c_r2_p2_1_is_skipped_plugin_dir_exact_hermes_rule(self):
+        """V1c R2 P2-1: match Hermes caafe538 exactly (no length gate on __...__); kills N_skip_len."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r2_skip", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        for skipped in ("__", "___", "____", "_____", "__pycache__", "__a__", ".claude-plugin", ".kimi-plugin"):
+            self.assertTrue(pf.is_skipped_plugin_dir(skipped), f"{skipped!r} must be skipped like Hermes caafe538")
+        for kept in ("_x_", "__x", "x__", "_", "claude-plugin", "real"):
+            self.assertFalse(pf.is_skipped_plugin_dir(kept), f"{kept!r} must NOT be skipped")
+
+        hr = self.root / "v1c-r2-skip"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        rp = hr / "plugins"
+        write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+
+        # Short dunder dirs (__, ___, ____, _____) carrying bridge manifests or mode 0111 MUST be ignored
+        locked: list[Path] = []
+        for idx, dname in enumerate(("__", "___", "____", "_____")):
+            write_plugin(u / dname, name="libetech-ai-os-bridge", version="0.3.2")
+            write_plugin(rp / dname, name="libetech-ai-os-bridge", version="0.3.2")
+            gdir = u / "grp" / dname
+            gdir.mkdir(parents=True, exist_ok=True)
+            os.chmod(gdir, 0o111)
+            locked.append(gdir)
+        # Non-skipped edge names MUST be discovered
+        for keep_name in ("_x_", "__x", "x__", "_"):
+            write_plugin(u / keep_name, name=f"plug-{keep_name}", version="1.0", init_version=None)
+
+        try:
+            code, data, out, err = run_preflight(self._hermes_upgrade_args(hr, prof), self.base_db_env())
+            self.assertEqual(code, 0, f"short dunder dirs must be skipped: stdout={out} stderr={err}")
+            discovered_keys = {p["key"] for p in data["checks"]["plugins"]["discovered"]}
+            for keep_name in ("_x_", "__x", "x__", "_"):
+                self.assertIn(f"plug-{keep_name}", discovered_keys)
+            # Bridge inside non-skipped _x_ MUST still be caught
+            write_plugin(u / "_x_", name="libetech-ai-os-bridge", version="0.3.2")
+            code2, data2, out2, err2 = run_preflight(self._hermes_upgrade_args(hr, prof), self.base_db_env())
+            self.assertEqual(code2, 1, f"bridge inside _x_ must fail: stdout={out2} stderr={err2}")
+            self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in data2["errors"]})
+        finally:
+            for d in locked:
+                os.chmod(d, 0o755)
+            shutil.rmtree(hr)
+
+    def test_v1c_r2_p2_2_worker_schema_and_credential_validation(self):
+        """V1c R2 P2-2: parent strictly validates worker output schema & reported resuid/resgid/groups; no traceback."""
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r2_schema", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        hr = self.root / "v1c-r2-schema"
+        prof = hr / "profiles/libetech"
+        (prof / "plugins").mkdir(parents=True)
+        fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+
+        def valid_payload(**overrides):
+            base = {
+                "worker_identity": {
+                    "resuid": [1000, 1000, 1000],
+                    "resgid": [1000, 1000, 1000],
+                    "groups": [1000, 2000],
+                },
+                "plugin_info": {
+                    "precedence_model": "last-wins",
+                    "scan_dirs": [],
+                    "discovered": [],
+                    "duplicates": [],
+                    "stray_root_bridge_copies": [],
+                },
+                "artifacts_in_scan": [],
+                "canonical_scan_roots": [str(prof / "plugins")],
+                "errors": [],
+                "warnings": [],
+            }
+            base.update(overrides)
+            return base
+
+        # Control: valid schema + matching credentials -> ok & privilege_dropped=True
+        errs_ok: list[dict] = []
+        fake_proc_ok = mock.MagicMock(returncode=0, stdout=json.dumps(valid_payload()), stderr="")
+        with (
+            mock.patch.object(pf.os, "geteuid", return_value=0),
+            mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(pf.os, "getgrouplist", return_value=[1000, 2000]),
+            mock.patch.object(pf.subprocess, "run", return_value=fake_proc_ok),
+        ):
+            pinfo_ok, _ = pf.check_plugins_and_backups(
+                pf.resolve_scan_dirs(None, hr, prof, "install"),
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user="iptech",
+                errors=errs_ok,
+                warnings=[],
+            )
+        self.assertEqual(errs_ok, [])
+        self.assertTrue(pinfo_ok["identity"]["privilege_dropped"])
+        self.assertEqual(pinfo_ok["identity"]["worker_resuid"], [1000, 1000, 1000])
+
+        bad_outputs = [
+            ("empty-plugin-info", {"plugin_info": {}}),
+            ("errors-ints", {"plugin_info": {}, "errors": [1, 2]}),
+            ("errors-str", {"plugin_info": {}, "errors": "xyz"}),
+            ("canonical-str", {"plugin_info": {}, "canonical_scan_roots": str(self.backup_dir)}),
+            ("artifacts-missing-path", {"plugin_info": {}, "artifacts_in_scan": [{}]}),
+            ("plugin-info-list-N_schema", {"plugin_info": []}),
+            ("top-level-list-N_schema", []),
+            ("missing-worker-identity", {k: v for k, v in valid_payload().items() if k != "worker_identity"}),
+            ("uid0-resuid", valid_payload(worker_identity={"resuid": [0, 0, 0], "resgid": [1000, 1000, 1000], "groups": [1000, 2000]})),
+            ("wrong-uid-resuid", valid_payload(worker_identity={"resuid": [1000, 999, 1000], "resgid": [1000, 1000, 1000], "groups": [1000, 2000]})),
+            ("root-resgid", valid_payload(worker_identity={"resuid": [1000, 1000, 1000], "resgid": [0, 0, 0], "groups": [1000, 2000]})),
+            ("wrong-groups", valid_payload(worker_identity={"resuid": [1000, 1000, 1000], "resgid": [1000, 1000, 1000], "groups": [0]})),
+            ("unknown-top-key", valid_payload(unexpected="boom")),
+            ("warnings-bad-item", valid_payload(warnings=[{"code": 123, "message": "x"}])),
+            ("plugin-info-missing-key", valid_payload(plugin_info={"precedence_model": "last-wins"})),
+        ]
+        for label, payload in bad_outputs:
+            with self.subTest(case=label):
+                errs: list[dict] = []
+                fake_proc = mock.MagicMock(returncode=0, stdout=json.dumps(payload), stderr="")
+                with (
+                    mock.patch.object(pf.os, "geteuid", return_value=0),
+                    mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+                    mock.patch.object(pf.os, "getgrouplist", return_value=[1000, 2000]),
+                    mock.patch.object(pf.subprocess, "run", return_value=fake_proc),
+                ):
+                    pinfo, _ = pf.check_plugins_and_backups(
+                        pf.resolve_scan_dirs(None, hr, prof, "install"),
+                        mode="install",
+                        precedence="last-wins",
+                        bundle_plugin_name="libetech-ai-os-bridge",
+                        backup_dirs=[self.backup_dir],
+                        hermes_root=hr,
+                        hermes_user="iptech",
+                        errors=errs,
+                        warnings=[],
+                    )
+                codes = {e["code"] for e in errs if isinstance(e, dict)}
+                self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes, f"{label}: errs={errs}")
+                self.assertNotIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", codes, f"{label}: fake backup error from unvalidated worker output")
+                self.assertFalse(pinfo["identity"]["privilege_dropped"])
+
+    def test_v1c_r2_p2_3_and_p2_4_worker_97_uid0_and_drop_guards_unit(self):
+        """V1c R2 P2-3 & P2-4 unit guards: kills N_97, N_uid0 (individually & paired), N_rc, N_timeout, N_env, N_group, N_xgroups."""
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r2_guards", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        hr = self.root / "v1c-r2-guards"
+        prof = hr / "profiles/libetech"
+        (prof / "plugins").mkdir(parents=True)
+
+        # 1. Kills N_97: direct call to _run_plugin_worker when os.geteuid() == 0 MUST return 97
+        worker_payload = {
+            "hermes_root": str(hr),
+            "mode": "install",
+            "precedence": "last-wins",
+            "bundle_plugin_name": "libetech-ai-os-bridge",
+            "use_resolve": False,
+            "scan_specs": [[str(prof / "plugins"), False, "user"]],
+        }
+        with mock.patch.object(pf.os, "geteuid", return_value=0):
+            rc97 = pf._run_plugin_worker(worker_payload)
+        self.assertEqual(rc97, 97, "_run_plugin_worker must return 97 when euid == 0 (kills N_97)")
+
+        # 2. Kills N_uid0: _resolve_hermes_identity rejects uid-0 alias ('toor')
+        fake_toor = mock.MagicMock(pw_name="toor", pw_uid=0, pw_gid=0, pw_dir="/root")
+        with mock.patch.object(pf.pwd, "getpwnam", return_value=fake_toor):
+            with self.assertRaises(RuntimeError):
+                pf._resolve_hermes_identity("toor")
+            errs_toor: list[dict] = []
+            with mock.patch.object(pf.os, "geteuid", return_value=0):
+                pinfo_toor, _ = pf.check_plugins_and_backups(
+                    pf.resolve_scan_dirs(None, hr, prof, "install"),
+                    mode="install",
+                    precedence="last-wins",
+                    bundle_plugin_name="libetech-ai-os-bridge",
+                    backup_dirs=[self.backup_dir],
+                    hermes_root=hr,
+                    hermes_user="toor",
+                    errors=errs_toor,
+                    warnings=[],
+                )
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_toor})
+        self.assertFalse(pinfo_toor["identity"]["privilege_dropped"])
+
+        # 3. Kills N_rc (exit 1 with valid JSON), N_env, N_group, N_xgroups, N_timeout (kwargs + TimeoutExpired)
+        fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+        valid_json = json.dumps({
+            "worker_identity": {"resuid": [1000, 1000, 1000], "resgid": [1000, 1000, 1000], "groups": [1000, 2000]},
+            "plugin_info": {
+                "precedence_model": "last-wins",
+                "scan_dirs": [],
+                "discovered": [],
+                "duplicates": [],
+                "stray_root_bridge_copies": [],
+            },
+            "artifacts_in_scan": [],
+            "canonical_scan_roots": [str(prof / "plugins")],
+            "errors": [],
+            "warnings": [],
+        })
+        captured_kwargs: dict = {}
+
+        def fake_run_rc1(*a, **kw):
+            captured_kwargs.update(kw)
+            return mock.MagicMock(returncode=1, stdout=valid_json, stderr="")
+
+        errs_rc: list[dict] = []
+        with (
+            mock.patch.dict(os.environ, {"PREFLIGHT_DATABASE_URL": "postgresql://u:SEC_M@127.0.0.1/db", "TELEGRAM_BOT_TOKEN": "TOK_M"}),
+            mock.patch.object(pf.os, "geteuid", return_value=0),
+            mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(pf.os, "getgrouplist", return_value=[1000, 2000]),
+            mock.patch.object(pf.subprocess, "run", side_effect=fake_run_rc1),
+        ):
+            pinfo_rc, _ = pf.check_plugins_and_backups(
+                pf.resolve_scan_dirs(None, hr, prof, "install"),
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user="iptech",
+                errors=errs_rc,
+                warnings=[],
+            )
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_rc})
+        self.assertFalse(pinfo_rc["identity"]["privilege_dropped"])
+        self.assertEqual(captured_kwargs.get("user"), 1000)
+        self.assertEqual(captured_kwargs.get("group"), 1000)
+        self.assertEqual(captured_kwargs.get("extra_groups"), [1000, 2000])
+        self.assertIsInstance(captured_kwargs.get("timeout"), (int, float))
+        self.assertGreater(captured_kwargs["timeout"], 0)
+        child_env = captured_kwargs.get("env")
+        self.assertIsInstance(child_env, dict)
+        self.assertNotIn("PREFLIGHT_DATABASE_URL", child_env)
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", child_env)
+
+        errs_to: list[dict] = []
+        with (
+            mock.patch.object(pf.os, "geteuid", return_value=0),
+            mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(pf.os, "getgrouplist", return_value=[1000, 2000]),
+            mock.patch.object(pf.subprocess, "run", side_effect=subprocess.TimeoutExpired(["python3"], 30)),
+        ):
+            pinfo_to, _ = pf.check_plugins_and_backups(
+                pf.resolve_scan_dirs(None, hr, prof, "install"),
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user="iptech",
+                errors=errs_to,
+                warnings=[],
+            )
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_to})
+        self.assertFalse(pinfo_to["identity"]["privilege_dropped"])
+
+    def test_v1c_r2_nit3_and_nit4_leading_dash_and_whitespace_hermes_user(self):
+        """V1c R2 nit-3 & nit-4: --hermes-user -iptech returns JSON IDENTITY-UNVERIFIED; whitespace/newline names are not stripped."""
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r2_nits", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        # nit-4: do not strip() account name
+        for bad_ws in (" iptech ", "iptech\n", "\tiptech", "ip tech", " "):
+            with self.subTest(ws_user=bad_ws):
+                with self.assertRaises(RuntimeError):
+                    pf._resolve_hermes_identity(bad_ws)
+
+        # nit-3: --hermes-user -iptech must NOT exit 2 from argparse; must emit valid JSON with IDENTITY-UNVERIFIED
+        hr = self.root / "v1c-r2-nit3"
+        prof = hr / "profiles/libetech"
+        (prof / "plugins").mkdir(parents=True)
+        argv = self._hermes_install_args(hr, prof, ["--hermes-user", "-iptech"])
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(pf.os, "geteuid", return_value=0),
+            redirect_stdout(out_buf),
+            redirect_stderr(err_buf),
+        ):
+            rc = pf.main(argv)
+        self.assertEqual(rc, 1, f"stdout={out_buf.getvalue()} stderr={err_buf.getvalue()}")
+        self.assertEqual(err_buf.getvalue(), "")
+        parsed = json.loads(out_buf.getvalue())
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in parsed["errors"]})
 
 
 if __name__ == "__main__":
