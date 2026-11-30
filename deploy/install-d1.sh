@@ -59,7 +59,8 @@ cp -a "$bundle/." "$snap/"
 tree=$(check_bundle "$snap") || { echo 'The bundle does not pass the checks of the installer (manifest, hashes, unlisted files, restore files); package the release again. Nothing was installed.' >&2; exit 1; }
 [[ "$tree" == "$release_sha" ]] || { echo 'The bundle is not the release that LIBETECH_BUNDLE_TREE_SHA256 names; nothing was installed.' >&2; exit 1; }
 # V1 operational preflight: duplicate Hermes plugins, bundle/release.env digest & version, migration files/rollbacks, unit user, backup dir outside Hermes scan paths.
-preflight_args=(--mode install --bundle "$snap" --expected-digest "$release_sha" --expected-web-user libetech-os --backup-dir "${LIBETECH_BACKUP_DIR:-/var/lib/libetech-ai-os/backups}" --skip-bundle-file-hashes)
+hermes_user=iptech
+preflight_args=(--mode install --bundle "$snap" --expected-digest "$release_sha" --expected-web-user libetech-os --hermes-user "$hermes_user" --backup-dir "${LIBETECH_BACKUP_DIR:-/var/lib/libetech-ai-os/backups}" --skip-bundle-file-hashes)
 if [[ -n "${LIBETECH_RELEASE_ENV:-}" ]]; then
  preflight_args+=(--release-env "$LIBETECH_RELEASE_ENV")
 fi
@@ -162,5 +163,5 @@ curl --fail --retry 10 --retry-delay 1 --retry-connrefused --silent http://127.0
 echo
 echo 'Backend is private on 127.0.0.1:3148. Existing gateway was not restarted.'
 echo 'Installing the independent bridge through the standard Hermes scanner; answer any scanner consent prompt yourself.'
-runuser -u iptech -- env HERMES_HOME=/home/iptech/.hermes/profiles/libetech /home/iptech/.local/bin/hermes plugins install /opt/libetech-ai-os/app/bot-plugin
+runuser -u "$hermes_user" -- env HERMES_HOME=/home/iptech/.hermes/profiles/libetech /home/iptech/.local/bin/hermes plugins install /opt/libetech-ai-os/app/bot-plugin
 echo 'Record the activation receipt. If it requests a shared gateway restart, stop for explicit approval.'

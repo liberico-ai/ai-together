@@ -647,6 +647,8 @@ class PreflightChecks(unittest.TestCase):
         for mutation in ("apt-get", "useradd", "install -d", 'cp -a "$node_source"', "pg_createcluster", "pg_restore"):
             self.assertLess(preflight_line, at(mutation), mutation)
         self.assertIn('"deploy/preflight.py"', text, "check_bundle must require deploy/preflight.py in manifest")
+        self.assertIn('--hermes-user "$hermes_user"', text, "install-d1.sh must pass --hermes-user to preflight.py")
+        self.assertIn('runuser -u "$hermes_user"', text, "install-d1.sh must share hermes_user with Hermes install")
 
     def test_internal_plugin_file_named_backup_does_not_false_positive(self):
         (self.scan_dir / "libetech-priority1/backup_helper.py").write_text("# legitimate helper\n")
@@ -834,7 +836,7 @@ class PreflightChecks(unittest.TestCase):
     def test_p2_5_install_d1_sh_preflight_block_actually_halts_on_failure(self):
         """P2-5: Execute the real preflight block extracted from install-d1.sh; non-zero exit must stop install."""
         text = (DEPLOY / "install-d1.sh").read_text()
-        start = text.index("preflight_args=(")
+        start = text.index("hermes_user=")
         end = text.index("\n# Group IDs live on the server", start)
         block = text[start:end]
 
@@ -1789,6 +1791,214 @@ class PreflightChecks(unittest.TestCase):
         self.assertIsNotNone(data21, f"V21: stdout={out21} stderr={err21}")
         self.assertEqual(len(data21["checks"]["plugins"]["scan_dirs"]), 1)
         self.assertEqual(data21["checks"]["plugins"]["scan_dirs"][0]["source"], "project")
+
+    # --- V1c (root Hermes identity drop, P2-1 skipped dirs, P2-2 V03, nit-2, nit-3 R2l/R2h) ---
+
+    def test_v1c_p2_1_hermes_skipped_plugin_dirs_are_ignored_everywhere(self):
+        """V1c P2-1: __x__ and external tool dirs (.claude-plugin etc.) are skipped at all depths in all walkers."""
+        for mode in ("install", "upgrade"):
+            with self.subTest(mode=mode):
+                hr = self.root / f"v1c-skip-{mode}"
+                bundled = hr / "hermes-agent/plugins"
+                prof = hr / "profiles/libetech"
+                u = prof / "plugins"
+                rp = hr / "plugins"
+                bundled.mkdir(parents=True)
+                if mode == "upgrade":
+                    write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+
+                # Real grouped plugin next to mode 0111 __cache__ and .claude-plugin + depth-1 mode 000 __locked__
+                write_plugin(u / "grp/real", name="real", version="1.0", init_version=None)
+                (u / "grp/__cache__").mkdir(parents=True)
+                (u / "grp/.claude-plugin").mkdir(parents=True)
+                (u / "__locked__").mkdir(parents=True)
+                # Dunder dir with duplicate manifest -> must NOT create a duplicate
+                write_plugin(u / "__vendor__", name="real", version="0.9", init_version=None)
+                write_plugin(bundled / "__vendor__", name="real", version="0.8", init_version=None)
+                # External tool plugin dirs carrying bridge name -> must NOT trigger bridge errors
+                for ext_dir in (".claude-plugin", ".codex-plugin", ".cursor-plugin", ".devin-plugin", ".kimi-plugin"):
+                    p = u / "tool" / ext_dir
+                    p.mkdir(parents=True, exist_ok=True)
+                    (p / "plugin.json").write_text('{"name": "libetech-ai-os-bridge", "version": "0.3.2"}\n')
+                # Same inside ~/.hermes/plugins (mode 0111 __cache__, mode 000 __locked__, and .claude-plugin with bridge manifest)
+                (rp / "grp/__cache__").mkdir(parents=True)
+                (rp / "grp/.claude-plugin").mkdir(parents=True)
+                (rp / "__locked__").mkdir(parents=True)
+                (rp / "tool/.claude-plugin").mkdir(parents=True)
+                (rp / "tool/.claude-plugin/plugin.json").write_text('{"name": "libetech-ai-os-bridge", "version": "0.3.2"}\n')
+
+                locked_0111 = [
+                    u / "grp/__cache__",
+                    u / "grp/.claude-plugin",
+                    rp / "grp/__cache__",
+                    rp / "grp/.claude-plugin",
+                ]
+                locked_000 = [
+                    u / "__locked__",
+                    rp / "__locked__",
+                ]
+                for d in locked_0111:
+                    os.chmod(d, 0o111)
+                for d in locked_000:
+                    os.chmod(d, 0)
+                try:
+                    args = self._hermes_install_args(hr, prof) if mode == "install" else self._hermes_upgrade_args(hr, prof)
+                    code, data, out, err = run_preflight(args, None if mode == "install" else self.base_db_env())
+                    self.assertEqual(code, 0, f"skipped dirs should not fail ({mode}): stdout={out} stderr={err}")
+                    self.assertTrue(data["ok"])
+                    keys = {p["key"] for p in data["checks"]["plugins"]["discovered"]}
+                    self.assertIn("grp/real", keys)
+                    self.assertEqual(data["checks"]["plugins"]["duplicates"], [])
+
+                    # Real bridge in normal dir MUST still be caught!
+                    write_plugin(u / "zz-real-bridge-copy", name="libetech-ai-os-bridge", version="0.3.2")
+                    code2, data2, out2, err2 = run_preflight(args, None if mode == "install" else self.base_db_env())
+                    self.assertEqual(code2, 1, f"real bridge copy must still fail ({mode}): stdout={out2} stderr={err2}")
+                    expected = "PREFLIGHT-PLUGIN-ALREADY-EXISTS" if mode == "install" else "PREFLIGHT-PLUGIN-DUPLICATE"
+                    self.assertIn(expected, {e["code"] for e in data2["errors"]})
+                finally:
+                    for d in locked_0111 + locked_000:
+                        os.chmod(d, 0o755)
+                    shutil.rmtree(hr)
+
+    def test_v1c_p2_2_v03_depth2_non_searchable_modes_fail_closed(self):
+        """V1c P2-2: grp/tool at mode 0444/0644/0400 in user, bundled, and ~/.hermes/plugins kills V03 in install & upgrade."""
+        for mode in ("install", "upgrade"):
+            for perm in (0o444, 0o644, 0o400):
+                for loc in ("user", "bundled", "root-plugins"):
+                    with self.subTest(mode=mode, perm=oct(perm), loc=loc):
+                        hr = self.root / f"v03-{mode}-{oct(perm)}-{loc}"
+                        bundled = hr / "hermes-agent/plugins"
+                        prof = hr / "profiles/libetech"
+                        u = prof / "plugins"
+                        rp = hr / "plugins"
+                        bundled.mkdir(parents=True)
+                        u.mkdir(parents=True)
+                        if mode == "upgrade":
+                            write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+                        base = {"user": u, "bundled": bundled, "root-plugins": rp}[loc]
+                        target = write_plugin(base / "grp/tool", name="tool", version="1.0", init_version=None)
+                        os.chmod(target, perm)
+                        try:
+                            args = self._hermes_install_args(hr, prof) if mode == "install" else self._hermes_upgrade_args(hr, prof)
+                            code, data, out, err = run_preflight(args, None if mode == "install" else self.base_db_env())
+                            self.assertEqual(code, 1, f"V03 {mode}/{oct(perm)}/{loc}: stdout={out} stderr={err}")
+                            self.assertIn("PREFLIGHT-SCAN-DIR-UNREADABLE", {e["code"] for e in data["errors"]})
+                        finally:
+                            os.chmod(target, 0o755)
+                            shutil.rmtree(hr)
+
+    def test_v1c_nit2_quoted_key_requires_whitespace_after_colon(self):
+        """V1c nit-2: '\"name\":tool' (no whitespace after ':') is rejected by Hermes and must fail PLUGIN-MANIFEST-INVALID."""
+        hr = self.root / "v1c-nit2"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+
+        # Control: single-quoted and double-quoted WITH space after ':' remain accepted
+        write_plugin(u / "ok-single", raw_yaml="'name': ok-single\n", init_version=None)
+        write_plugin(u / "ok-double", raw_yaml='"name": ok-double\n"version":\n', init_version=None)
+        args = self._hermes_upgrade_args(hr, prof)
+        code_ok, data_ok, out_ok, err_ok = run_preflight(args, self.base_db_env())
+        self.assertEqual(code_ok, 0, f"stdout={out_ok} stderr={err_ok}")
+
+        for label, bad_yaml in (
+            ("double-no-space", '"name":tool\n'),
+            ("single-no-space", "'name':tool\n"),
+            ("version-no-space", 'name: valid-tool\n"version":1.0\n'),
+            ("secondary-no-space", 'name: valid-tool\n"name":tool\n'),
+        ):
+            with self.subTest(case=label):
+                bad = u / f"bad-{label}"
+                bad.mkdir()
+                (bad / "plugin.yaml").write_text(bad_yaml)
+                try:
+                    c, d, out, err = run_preflight(args, self.base_db_env())
+                    self.assertEqual(c, 1, f"{label}: expected invalid, got stdout={out} stderr={err}")
+                    self.assertIn("PREFLIGHT-PLUGIN-MANIFEST-INVALID", {e["code"] for e in d["errors"]})
+                finally:
+                    shutil.rmtree(bad)
+
+    def test_v1c_nit3_pins_r2l_duplicate_key_and_r2h_manifest_only_plugin(self):
+        """V1c nit-3: pin R2l (duplicate name: bridge then decoy with valid version) and R2h (plugin without __init__.py)."""
+        hr = self.root / "v1c-nit3"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+
+        # R2h: plugin with ONLY plugin.yaml and NO __init__.py MUST pass green!
+        manifest_only = u / "manifest-only-plugin"
+        manifest_only.mkdir(parents=True)
+        (manifest_only / "plugin.yaml").write_text('name: manifest-only-plugin\nversion: "1.0.0"\n')
+        self.assertFalse((manifest_only / "__init__.py").exists())
+
+        args = self._hermes_upgrade_args(hr, prof)
+        code_ok, data_ok, out_ok, err_ok = run_preflight(args, self.base_db_env())
+        self.assertEqual(code_ok, 0, f"R2h manifest-only plugin must pass green: stdout={out_ok} stderr={err_ok}")
+        found = [p for p in data_ok["checks"]["plugins"]["discovered"] if p["key"] == "manifest-only-plugin"]
+        self.assertEqual(len(found), 1)
+        self.assertIsNone(found[0]["sha256_init"])
+
+        # R2l: duplicate 'name' with bridge FIRST and decoy SECOND + valid version MUST fail PLUGIN-MANIFEST-INVALID!
+        dup_r2l = u / "dup-r2l-plugin"
+        dup_r2l.mkdir(parents=True)
+        (dup_r2l / "plugin.yaml").write_text('name: libetech-ai-os-bridge\nname: decoy\nversion: "0.3.6"\n')
+        code_dup, data_dup, out_dup, err_dup = run_preflight(args, self.base_db_env())
+        self.assertEqual(code_dup, 1, f"R2l duplicate name must fail: stdout={out_dup} stderr={err_dup}")
+        self.assertIn("PREFLIGHT-PLUGIN-MANIFEST-INVALID", {e["code"] for e in data_dup["errors"]})
+
+    def test_v1c_root_identity_unverified_unit_guards(self):
+        """V1c #1 unit guards: when euid==0 cannot resolve/drop to a non-root Hermes user, fail PREFLIGHT-HERMES-IDENTITY-UNVERIFIED."""
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_id", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        hr = self.root / "v1c-root-unit"
+        prof = hr / "profiles/libetech"
+        (prof / "plugins").mkdir(parents=True)
+
+        for bad_user in ("", "root", "0", "nonexistent_hermes_user_xyz_999"):
+            with self.subTest(bad_user=bad_user):
+                errs: list[dict] = []
+                with mock.patch.object(pf.os, "geteuid", return_value=0):
+                    pinfo, _ = pf.check_plugins_and_backups(
+                        pf.resolve_scan_dirs(None, hr, prof, "install"),
+                        mode="install",
+                        precedence="last-wins",
+                        bundle_plugin_name="libetech-ai-os-bridge",
+                        backup_dirs=[self.backup_dir],
+                        hermes_root=hr,
+                        hermes_user=bad_user,
+                        errors=errs,
+                        warnings=[],
+                    )
+                self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs})
+                self.assertFalse(pinfo["identity"]["privilege_dropped"])
+
+        # Also simulate OSError during dropped-privilege worker execution (e.g., restricted container / cannot setuid)
+        errs_os: list[dict] = []
+        fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+        with (
+            mock.patch.object(pf.os, "geteuid", return_value=0),
+            mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(pf.subprocess, "run", side_effect=PermissionError("setuid blocked")),
+        ):
+            pinfo_os, _ = pf.check_plugins_and_backups(
+                pf.resolve_scan_dirs(None, hr, prof, "install"),
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user="iptech",
+                errors=errs_os,
+                warnings=[],
+            )
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_os})
+        self.assertFalse(pinfo_os["identity"]["privilege_dropped"])
 
 
 if __name__ == "__main__":

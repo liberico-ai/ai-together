@@ -25,6 +25,10 @@ import hmac
 import json
 import os
 from pathlib import Path
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    pwd = None  # type: ignore[assignment]
 import re
 import shutil
 import stat
@@ -36,6 +40,7 @@ DEFAULT_HERMES_ROOT = Path("/home/iptech/.hermes")
 DEFAULT_SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 DEFAULT_USER_UNIT_DIR = Path("/home/iptech/.config/systemd/user")
 DEFAULT_USER_UNIT_OWNER = "iptech"
+DEFAULT_HERMES_USER = DEFAULT_USER_UNIT_OWNER
 DEFAULT_USER_PSQL = Path("/home/iptech/.local/share/libetech-ai-os/pgroot/usr/lib/postgresql/16/bin/psql")
 DEFAULT_USER_PGLIB = Path("/home/iptech/.local/share/libetech-ai-os/pgroot/usr/lib/x86_64-linux-gnu")
 
@@ -53,6 +58,13 @@ BACKUP_FILE_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 MANIFEST_FILENAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
+SKIPPED_EXTERNAL_PLUGIN_DIRS = frozenset({
+    ".claude-plugin",
+    ".codex-plugin",
+    ".cursor-plugin",
+    ".devin-plugin",
+    ".kimi-plugin",
+})
 STRICT_YAML_KEYS = frozenset({"name", "version"})
 YAML_LEADING_INDICATORS = frozenset(">&*![]{},#%@`|")
 YAML_NULL_LITERALS = frozenset({"~", "null"})
@@ -86,6 +98,13 @@ MAX_PLUGIN_SCAN_DEPTH = 2
 
 def add_error(errors: list[dict], code: str, check: str, message: str) -> None:
     errors.append({"code": code, "check": check, "message": message})
+
+
+def is_skipped_plugin_dir(name: str) -> bool:
+    """Match Hermes `is_skipped_plugin_dir` (plugins_discovery.py): `__x__` and external tool plugin dirs."""
+    if name in SKIPPED_EXTERNAL_PLUGIN_DIRS:
+        return True
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
 
 
 def sha256_file(path: Path) -> str:
@@ -137,10 +156,13 @@ def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str | None], list[st
         if re.match(r'^"[^"]*\\[^"]*"\s*:', raw):
             problems.append(f"line {lineno}: escaped double-quoted top-level key not allowed")
             continue
-        quoted_key_m = re.match(r"""^(?:"(name|version)"|'(name|version)')\s*:(.*)$""", raw)
+        if re.match(r"""^(?:"(?:name|version)"|'(?:name|version)')\s*:[^ \t]""", raw):
+            problems.append(f"line {lineno}: quoted top-level key must be followed by whitespace after ':'")
+            continue
+        quoted_key_m = re.match(r"""^(?:"(name|version)"|'(name|version)')\s*:(?:[ \t]+(.*)|\s*)$""", raw)
         if quoted_key_m:
             key = quoted_key_m.group(1) or quoted_key_m.group(2)
-            rest = quoted_key_m.group(3)
+            rest = quoted_key_m.group(3) or ""
         else:
             if ":" not in raw:
                 continue
@@ -695,7 +717,7 @@ def _find_stray_bridge_in_dir(
             add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot list directory inside plugin scan path: {current}")
             return
         for child in children:
-            if child.name == "__pycache__":
+            if is_skipped_plugin_dir(child.name):
                 continue
             try:
                 st = os.stat(child)
@@ -747,28 +769,53 @@ def _find_stray_bridge_in_dir(
     return found
 
 
-def check_plugins_and_backups(
+_WORKER_BOOTSTRAP = (
+    "import json, sys\n"
+    "ns = {'__name__': 'preflight_worker'}\n"
+    "exec(compile(sys.stdin.read(), '<preflight-worker>', 'exec'), ns)\n"
+    "raise SystemExit(ns['_run_plugin_worker'](json.loads(sys.argv[1])))\n"
+)
+
+
+def _resolve_hermes_identity(hermes_user: str | None) -> tuple[str, int, int, str, list[int]]:
+    """Resolve non-root POSIX account (name, uid, gid, home, supplementary gids) for Hermes plugin checks."""
+    if not isinstance(hermes_user, str) or not hermes_user.strip():
+        raise RuntimeError("Hermes account name is missing or empty.")
+    name = hermes_user.strip()
+    if name in ("root", "0"):
+        raise RuntimeError(f"Hermes account '{name}' is root; cannot verify non-root plugin permissions.")
+    if pwd is None:
+        raise RuntimeError(f"POSIX account lookup is unavailable for Hermes account '{name}'.")
+    try:
+        pw = pwd.getpwnam(name)
+    except (KeyError, ValueError):
+        raise RuntimeError(f"Unknown Hermes account '{name}'.") from None
+    if pw.pw_uid == 0:
+        raise RuntimeError(f"Hermes account '{pw.pw_name}' resolves to uid 0 (root); cannot verify non-root plugin permissions.")
+    try:
+        extra_groups = list(os.getgrouplist(pw.pw_name, pw.pw_gid))
+    except (AttributeError, OSError):
+        extra_groups = [pw.pw_gid]
+    return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir or "/tmp", extra_groups
+
+
+def _check_plugins_local(
     scan_specs: list[tuple],
     *,
     mode: str,
     precedence: str,
     bundle_plugin_name: str | None,
-    backup_dirs: list[Path],
     hermes_root: Path,
     errors: list[dict],
     warnings: list[dict],
-) -> tuple[dict, dict]:
-    """Checks (a) duplicate Hermes plugins (by Hermes key + strict bridge rule) and (e) backup dir outside scan paths."""
+) -> tuple[dict, list[dict], list[Path]]:
+    """Run check (a) plugin scan in the current process identity."""
     plugin_info: dict = {
         "precedence_model": precedence,
         "scan_dirs": [],
         "discovered": [],
         "duplicates": [],
         "stray_root_bridge_copies": [],
-    }
-    backup_info: dict = {
-        "backup_dirs": [],
-        "artifacts_in_scan_dirs": [],
     }
 
     if precedence == "first-wins":
@@ -942,9 +989,216 @@ def check_plugins_and_backups(
                         )
 
     plugin_info["duplicates"] = duplicates
+    return plugin_info, artifacts_in_scan, canonical_scan_roots
 
-    # Check (e): backup directories strictly outside scan roots + no backup artifacts in scan dirs.
-    backup_info["artifacts_in_scan_dirs"] = artifacts_in_scan
+
+def _run_plugin_worker(payload: dict) -> int:
+    """Dropped-privilege worker entry point for plugin checks (must never execute as euid 0)."""
+    if os.geteuid() == 0:
+        return 97
+    hermes_root = Path(payload["hermes_root"])
+    mode = str(payload["mode"])
+    precedence = str(payload["precedence"])
+    bundle_plugin_name = payload.get("bundle_plugin_name")
+    if payload.get("use_resolve"):
+        hermes_profile = Path(payload["hermes_profile"])
+        scan_specs = resolve_scan_dirs(
+            payload.get("explicit_dirs"),
+            hermes_root,
+            hermes_profile,
+            mode,
+            project_dirs=payload.get("project_dirs"),
+        )
+    else:
+        scan_specs = [(Path(p), bool(req), str(src)) for p, req, src in payload["scan_specs"]]
+    w_errors: list[dict] = []
+    w_warnings: list[dict] = []
+    plugin_info, artifacts_in_scan, canonical_scan_roots = _check_plugins_local(
+        scan_specs,
+        mode=mode,
+        precedence=precedence,
+        bundle_plugin_name=bundle_plugin_name,
+        hermes_root=hermes_root,
+        errors=w_errors,
+        warnings=w_warnings,
+    )
+    print(json.dumps({
+        "plugin_info": plugin_info,
+        "artifacts_in_scan": artifacts_in_scan,
+        "canonical_scan_roots": [str(p) for p in canonical_scan_roots],
+        "errors": w_errors,
+        "warnings": w_warnings,
+    }))
+    return 0
+
+
+def _anchor_path(raw: Path | str) -> str:
+    """Anchor relative paths against the parent cwd before the worker switches to cwd='/'."""
+    s = str(raw)
+    return s if os.path.isabs(s) else os.path.join(os.getcwd(), s)
+
+
+def _run_plugins_dropped_to_hermes(
+    scan_specs: list[tuple],
+    *,
+    mode: str,
+    precedence: str,
+    bundle_plugin_name: str | None,
+    hermes_root: Path,
+    hermes_user: str | None,
+    explicit_dirs: list[str] | None,
+    project_dirs: list[str] | None,
+    hermes_profile: Path | None,
+    use_resolve_in_worker: bool,
+    errors: list[dict],
+    warnings: list[dict],
+) -> tuple[dict, list[dict], list[Path]]:
+    """Run plugin checks in an isolated child process under the non-root Hermes account.
+
+    Pipes this script's source via stdin (`cwd='/'`, minimal non-secret env) so root-only
+    bundle snapshots such as `/root/.libetech-restore.*` never need to be opened by the
+    Hermes account. Fails closed (`PREFLIGHT-HERMES-IDENTITY-UNVERIFIED`) if privileges
+    cannot be dropped.
+    """
+    if scan_specs:
+        fallback_roots = [Path(os.path.realpath(_normalize_scan_spec(s)[0])) for s in scan_specs]
+    else:
+        raw_fallback: list[Path] = []
+        if explicit_dirs:
+            raw_fallback.extend(Path(d) for d in explicit_dirs)
+        else:
+            raw_fallback.append(hermes_root / "hermes-agent/plugins")
+            if hermes_profile is not None:
+                raw_fallback.append(hermes_profile / "plugins")
+        if project_dirs:
+            raw_fallback.extend(Path(d) for d in project_dirs)
+        fallback_roots = [Path(os.path.realpath(p)) for p in raw_fallback]
+    empty_info: dict = {
+        "precedence_model": precedence,
+        "identity": {
+            "process_euid": 0,
+            "hermes_user": hermes_user,
+            "privilege_dropped": False,
+            "status": "unverified",
+        },
+        "scan_dirs": [],
+        "discovered": [],
+        "duplicates": [],
+        "stray_root_bridge_copies": [],
+    }
+    try:
+        pw_name, uid, gid, home_dir, extra_groups = _resolve_hermes_identity(hermes_user)
+    except RuntimeError as exc:
+        add_error(errors, "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", "plugins", str(exc))
+        return empty_info, [], fallback_roots
+
+    try:
+        source_text = Path(__file__).read_text(encoding="utf-8")
+    except OSError:
+        add_error(
+            errors,
+            "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
+            "plugins",
+            f"Cannot read preflight source to drop privileges to Hermes account '{pw_name}'.",
+        )
+        return empty_info, [], fallback_roots
+
+    worker_payload: dict = {
+        "hermes_root": _anchor_path(hermes_root),
+        "mode": mode,
+        "precedence": precedence,
+        "bundle_plugin_name": bundle_plugin_name,
+        "use_resolve": bool(use_resolve_in_worker and hermes_profile is not None),
+    }
+    if worker_payload["use_resolve"]:
+        worker_payload["hermes_profile"] = _anchor_path(hermes_profile)  # type: ignore[arg-type]
+        worker_payload["explicit_dirs"] = [_anchor_path(d) for d in explicit_dirs] if explicit_dirs else None
+        worker_payload["project_dirs"] = [_anchor_path(d) for d in project_dirs] if project_dirs else None
+    else:
+        worker_payload["scan_specs"] = [
+            [_anchor_path(p), bool(req), str(src)] for p, req, src in (_normalize_scan_spec(s) for s in scan_specs)
+        ]
+
+    child_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": home_dir,
+        "LANG": "C.UTF-8",
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _WORKER_BOOTSTRAP, json.dumps(worker_payload)],
+            input=source_text,
+            text=True,
+            capture_output=True,
+            cwd="/",
+            env=child_env,
+            user=uid,
+            group=gid,
+            extra_groups=extra_groups,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        add_error(
+            errors,
+            "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
+            "plugins",
+            f"Failed to drop privileges to Hermes account '{pw_name}' (uid={uid}) for plugin checks.",
+        )
+        return empty_info, [], fallback_roots
+
+    if proc.returncode != 0 or not proc.stdout.strip():
+        add_error(
+            errors,
+            "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
+            "plugins",
+            f"Dropped-privilege plugin check under Hermes account '{pw_name}' (uid={uid}) failed (exit {proc.returncode}).",
+        )
+        return empty_info, [], fallback_roots
+
+    try:
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict) or not isinstance(data.get("plugin_info"), dict):
+            raise ValueError("unexpected worker payload")
+    except ValueError:
+        add_error(
+            errors,
+            "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
+            "plugins",
+            f"Dropped-privilege plugin check under Hermes account '{pw_name}' returned malformed JSON.",
+        )
+        return empty_info, [], fallback_roots
+
+    plugin_info = data["plugin_info"]
+    plugin_info["identity"] = {
+        "process_euid": 0,
+        "hermes_user": pw_name,
+        "privilege_dropped": True,
+        "worker_uid": uid,
+        "worker_gid": gid,
+    }
+    errors.extend(data.get("errors", []))
+    warnings.extend(data.get("warnings", []))
+    artifacts_in_scan = data.get("artifacts_in_scan", [])
+    canonical_roots = [Path(p) for p in data.get("canonical_scan_roots", [])] or fallback_roots
+    return plugin_info, artifacts_in_scan, canonical_roots
+
+
+def _check_backup_dirs(
+    *,
+    mode: str,
+    backup_dirs: list[Path],
+    hermes_root: Path,
+    canonical_scan_roots: list[Path],
+    artifacts_in_scan: list[dict],
+    errors: list[dict],
+    warnings: list[dict],
+) -> dict:
+    """Check (e): backup directories strictly outside scan roots + no backup artifacts in scan dirs."""
+    backup_info: dict = {
+        "backup_dirs": [],
+        "artifacts_in_scan_dirs": artifacts_in_scan,
+    }
     for art in artifacts_in_scan:
         add_error(
             errors,
@@ -988,6 +1242,66 @@ def check_plugins_and_backups(
                 })
             backup_info["backup_dirs"].append(entry)
 
+    return backup_info
+
+
+def check_plugins_and_backups(
+    scan_specs: list[tuple],
+    *,
+    mode: str,
+    precedence: str,
+    bundle_plugin_name: str | None,
+    backup_dirs: list[Path],
+    hermes_root: Path,
+    errors: list[dict],
+    warnings: list[dict],
+    hermes_user: str | None = DEFAULT_HERMES_USER,
+    explicit_dirs: list[str] | None = None,
+    project_dirs: list[str] | None = None,
+    hermes_profile: Path | None = None,
+    use_resolve_in_worker: bool = False,
+) -> tuple[dict, dict]:
+    """Checks (a) duplicate Hermes plugins (under Hermes's non-root identity when euid==0) and (e) backup dir outside scan paths."""
+    if os.geteuid() == 0:
+        plugin_info, artifacts_in_scan, canonical_scan_roots = _run_plugins_dropped_to_hermes(
+            scan_specs,
+            mode=mode,
+            precedence=precedence,
+            bundle_plugin_name=bundle_plugin_name,
+            hermes_root=hermes_root,
+            hermes_user=hermes_user,
+            explicit_dirs=explicit_dirs,
+            project_dirs=project_dirs,
+            hermes_profile=hermes_profile,
+            use_resolve_in_worker=use_resolve_in_worker,
+            errors=errors,
+            warnings=warnings,
+        )
+    else:
+        plugin_info, artifacts_in_scan, canonical_scan_roots = _check_plugins_local(
+            scan_specs,
+            mode=mode,
+            precedence=precedence,
+            bundle_plugin_name=bundle_plugin_name,
+            hermes_root=hermes_root,
+            errors=errors,
+            warnings=warnings,
+        )
+        plugin_info["identity"] = {
+            "process_euid": os.geteuid(),
+            "hermes_user": hermes_user,
+            "privilege_dropped": False,
+        }
+
+    backup_info = _check_backup_dirs(
+        mode=mode,
+        backup_dirs=backup_dirs,
+        hermes_root=hermes_root,
+        canonical_scan_roots=canonical_scan_roots,
+        artifacts_in_scan=artifacts_in_scan,
+        errors=errors,
+        warnings=warnings,
+    )
     return plugin_info, backup_info
 
 
@@ -1071,7 +1385,7 @@ def _walk_plugin_scan_dir(
 
     for child in children:
         name = child.name
-        if name == "__pycache__":
+        if is_skipped_plugin_dir(name):
             continue
         is_symlink = child.is_symlink()
 
@@ -1865,6 +2179,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-plugin-dir", action="append", dest="project_plugin_dirs", default=[])
     parser.add_argument("--hermes-root", type=Path, default=DEFAULT_HERMES_ROOT)
     parser.add_argument("--hermes-profile", type=Path, default=None)
+    parser.add_argument("--hermes-user", default=None)
     parser.add_argument("--precedence", choices=("last-wins", "first-wins"), default="last-wins")
     parser.add_argument("--release-env", type=Path, default=None)
     parser.add_argument("--expected-digest", default=None)
@@ -1923,23 +2238,43 @@ def main(argv: list[str] | None = None) -> int:
         errors=errors,
     )
 
-    scan_specs = resolve_scan_dirs(
-        args.plugin_scan_dirs or None,
-        args.hermes_root,
-        hermes_profile,
-        args.mode,
-        project_dirs=args.project_plugin_dirs or None,
-    )
-    plugin_info, backup_info = check_plugins_and_backups(
-        scan_specs,
-        mode=args.mode,
-        precedence=args.precedence,
-        bundle_plugin_name=release_info.get("bundle_plugin_name"),
-        backup_dirs=backup_dirs,
-        hermes_root=args.hermes_root,
-        errors=errors,
-        warnings=warnings,
-    )
+    hermes_user = args.hermes_user if args.hermes_user is not None else args.user_unit_owner
+    if os.geteuid() == 0:
+        scan_specs: list[tuple] = []
+        plugin_info, backup_info = check_plugins_and_backups(
+            scan_specs,
+            mode=args.mode,
+            precedence=args.precedence,
+            bundle_plugin_name=release_info.get("bundle_plugin_name"),
+            backup_dirs=backup_dirs,
+            hermes_root=args.hermes_root,
+            errors=errors,
+            warnings=warnings,
+            hermes_user=hermes_user,
+            explicit_dirs=args.plugin_scan_dirs or None,
+            project_dirs=args.project_plugin_dirs or None,
+            hermes_profile=hermes_profile,
+            use_resolve_in_worker=True,
+        )
+    else:
+        scan_specs = resolve_scan_dirs(
+            args.plugin_scan_dirs or None,
+            args.hermes_root,
+            hermes_profile,
+            args.mode,
+            project_dirs=args.project_plugin_dirs or None,
+        )
+        plugin_info, backup_info = check_plugins_and_backups(
+            scan_specs,
+            mode=args.mode,
+            precedence=args.precedence,
+            bundle_plugin_name=release_info.get("bundle_plugin_name"),
+            backup_dirs=backup_dirs,
+            hermes_root=args.hermes_root,
+            errors=errors,
+            warnings=warnings,
+            hermes_user=hermes_user,
+        )
 
     ledger_info = check_migration_ledger(
         args.bundle,
