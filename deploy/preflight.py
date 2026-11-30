@@ -54,10 +54,12 @@ BACKUP_FILE_EXT_RE = re.compile(
 )
 MANIFEST_FILENAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
 STRICT_YAML_KEYS = frozenset({"name", "version"})
-YAML_LEADING_INDICATORS = frozenset(">&*![]{},#?%@`:|")
+YAML_LEADING_INDICATORS = frozenset(">&*![]{},#%@`|")
 YAML_NULL_LITERALS = frozenset({"~", "null"})
 YAML_BOOL_LITERALS = frozenset({"true", "false"})
-BRIDGE_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
+YAML_TRUE_LITERALS = frozenset({"true", "True", "TRUE"})
+YAML_FALSE_LITERALS = frozenset({"false", "False", "FALSE"})
+BRIDGE_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z._+-]*$")
 HERMES_SOURCE_RANK = {
     "bundled": 0,
     "user": 1,
@@ -132,15 +134,20 @@ def parse_simple_yaml_scalars(text: str) -> tuple[dict[str, str | None], list[st
         if raw.startswith(("<<:", "<< ", "? ")) or raw == "?" or raw[0] in ("&", "!", "*", "{", "["):
             problems.append(f"line {lineno}: unsupported top-level YAML syntax")
             continue
-        if re.match(r"""^(?:"(?:name|version)"|'(?:name|version)')\s*:""", raw):
-            problems.append(f"line {lineno}: quoted top-level key not allowed for name/version")
+        if re.match(r'^"[^"]*\\[^"]*"\s*:', raw):
+            problems.append(f"line {lineno}: escaped double-quoted top-level key not allowed")
             continue
-        if ":" not in raw:
-            continue
-        key, rest = raw.split(":", 1)
-        key = key.strip()
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
-            continue
+        quoted_key_m = re.match(r"""^(?:"(name|version)"|'(name|version)')\s*:(.*)$""", raw)
+        if quoted_key_m:
+            key = quoted_key_m.group(1) or quoted_key_m.group(2)
+            rest = quoted_key_m.group(3)
+        else:
+            if ":" not in raw:
+                continue
+            key, rest = raw.split(":", 1)
+            key = key.strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+                continue
         val = rest.strip()
         if key in STRICT_YAML_KEYS:
             prev_strict_key = key
@@ -194,9 +201,9 @@ def _unquote_yaml_scalar(val: str, *, strict_key: str | None = None) -> str | No
                 if strict_key is not None:
                     if any(ord(c) < 32 or ord(c) == 127 for c in res):
                         return _YAML_INVALID
+                    if strict_key == "version":
+                        return None if res == "" else res
                     if not res.strip():
-                        if strict_key == "version" and res == "":
-                            return None
                         return _YAML_INVALID
                 return res
             else:
@@ -220,9 +227,9 @@ def _unquote_yaml_scalar(val: str, *, strict_key: str | None = None) -> str | No
                 if strict_key is not None:
                     if any(ord(c) < 32 or ord(c) == 127 for c in res):
                         return _YAML_INVALID
+                    if strict_key == "version":
+                        return None if res == "" else res
                     if not res.strip():
-                        if strict_key == "version" and res == "":
-                            return None
                         return _YAML_INVALID
                 return res
             out.append(ch)
@@ -237,7 +244,7 @@ def _unquote_yaml_scalar(val: str, *, strict_key: str | None = None) -> str | No
             return _YAML_INVALID
         if val[0] in YAML_LEADING_INDICATORS:
             return _YAML_INVALID
-        if val == "-" or val.startswith(("- ", "-\t")):
+        if val in ("-", "?", ":") or val.startswith(("- ", "-\t", "? ", "?\t", ": ", ":\t")):
             return _YAML_INVALID
         if ": " in val or ":\t" in val or val.endswith(":"):
             return _YAML_INVALID
@@ -246,7 +253,12 @@ def _unquote_yaml_scalar(val: str, *, strict_key: str | None = None) -> str | No
         low = val.lower()
         if low in YAML_NULL_LITERALS:
             return None if strict_key == "version" else _YAML_INVALID
-        if low in YAML_BOOL_LITERALS:
+        if strict_key == "version":
+            if val in YAML_TRUE_LITERALS:
+                return "True"
+            if val in YAML_FALSE_LITERALS:
+                return "False"
+        elif low in YAML_BOOL_LITERALS:
             return _YAML_INVALID
     return val
 
@@ -980,7 +992,12 @@ def check_plugins_and_backups(
 
 
 def _find_manifests_in_dir(plugin_dir: Path, errors: list[dict]) -> list[Path] | None:
-    """Return manifest files in `plugin_dir`, or None if `plugin_dir` cannot be accessed."""
+    """Return manifest files in `plugin_dir`, or None if `plugin_dir` cannot be listed or accessed."""
+    try:
+        os.listdir(plugin_dir)
+    except OSError:
+        add_error(errors, "PREFLIGHT-SCAN-DIR-UNREADABLE", "plugins", f"Cannot list directory inside plugin scan path: {plugin_dir}")
+        return None
     found: list[Path] = []
     for fname in MANIFEST_FILENAMES:
         candidate = plugin_dir / fname
@@ -1188,13 +1205,33 @@ def _record_plugin_manifest(
             )
 
     init_path = plugin_dir / "__init__.py"
-    code_ver = read_init_version(init_path)
+    code_ver: str | None = None
+    sha_init: str | None = None
+    if init_path.is_file():
+        try:
+            init_text = init_path.read_text(encoding="utf-8", errors="replace")
+            sha_init = sha256_file(init_path)
+        except OSError:
+            add_error(errors, "PREFLIGHT-PLUGIN-FILE-UNREADABLE", "plugins", f"Cannot read plugin file: {init_path}")
+        else:
+            for line in init_text.splitlines():
+                m = PLUGIN_INIT_VERSION_RE.match(line.strip())
+                if m:
+                    code_ver = m.group(2)
+                    break
+
     if manifest_ver and code_ver and manifest_ver != code_ver:
         msg = f"Plugin '{plugin_name}' at {plugin_dir}: {primary.name} version ({manifest_ver}) disagrees with __init__.py VERSION ({code_ver})."
         if bundle_plugin_name is None or plugin_name == bundle_plugin_name:
             add_error(errors, "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "plugins", msg)
         else:
             warnings.append({"code": "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "check": "plugins", "message": msg})
+
+    try:
+        sha_manifest: str | None = sha256_file(primary)
+    except OSError:
+        add_error(errors, "PREFLIGHT-MANIFEST-UNREADABLE", "plugins", f"Cannot read plugin manifest: {primary}")
+        return
 
     # Hermes manifest key rule: f"{prefix}/{dir}" for grouped depth-2 plugins, else manifest name.
     hermes_key = f"{prefix}/{plugin_dir.name}" if prefix else plugin_name
@@ -1212,8 +1249,8 @@ def _record_plugin_manifest(
         "scan_dir": str(scan_root),
         "source": source,
         "depth": depth,
-        "sha256_manifest": sha256_file(primary),
-        "sha256_init": sha256_file(init_path) if init_path.is_file() else None,
+        "sha256_manifest": sha_manifest,
+        "sha256_init": sha_init,
     })
 
 
