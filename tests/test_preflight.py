@@ -2065,6 +2065,7 @@ class PreflightChecks(unittest.TestCase):
         fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
 
         def valid_payload(**overrides):
+            u_real = os.path.realpath(prof / "plugins")
             base = {
                 "worker_identity": {
                     "resuid": [1000, 1000, 1000],
@@ -2073,13 +2074,15 @@ class PreflightChecks(unittest.TestCase):
                 },
                 "plugin_info": {
                     "precedence_model": "last-wins",
-                    "scan_dirs": [],
+                    "scan_dirs": [
+                        {"path": str(prof / "plugins"), "realpath": u_real, "source": "user", "exists": True, "required": False},
+                    ],
                     "discovered": [],
                     "duplicates": [],
                     "stray_root_bridge_copies": [],
                 },
                 "artifacts_in_scan": [],
-                "canonical_scan_roots": [str(prof / "plugins")],
+                "canonical_scan_roots": [u_real],
                 "errors": [],
                 "warnings": [],
             }
@@ -2202,17 +2205,20 @@ class PreflightChecks(unittest.TestCase):
 
         # 3. Kills N_rc (exit 1 with valid JSON), N_env, N_group, N_xgroups, N_timeout (kwargs + TimeoutExpired)
         fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+        u_real_g = os.path.realpath(prof / "plugins")
         valid_json = json.dumps({
             "worker_identity": {"resuid": [1000, 1000, 1000], "resgid": [1000, 1000, 1000], "groups": [1000, 2000]},
             "plugin_info": {
                 "precedence_model": "last-wins",
-                "scan_dirs": [],
+                "scan_dirs": [
+                    {"path": str(prof / "plugins"), "realpath": u_real_g, "source": "user", "exists": True, "required": False},
+                ],
                 "discovered": [],
                 "duplicates": [],
                 "stray_root_bridge_copies": [],
             },
             "artifacts_in_scan": [],
-            "canonical_scan_roots": [str(prof / "plugins")],
+            "canonical_scan_roots": [u_real_g],
             "errors": [],
             "warnings": [],
         })
@@ -2308,6 +2314,424 @@ class PreflightChecks(unittest.TestCase):
         self.assertEqual(err_buf.getvalue(), "")
         parsed = json.loads(out_buf.getvalue())
         self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in parsed["errors"]})
+
+    # --- V1c Round 3 (Claude Code P2-A, Codex P2 deep schema, nit-3 20 mutations, nit-1, nit-2) ---
+
+    def test_v1c_r3_p2_a_canonicalize_root_path_preserves_abs_and_symlinks(self):
+        """V1c R3 P2-A: absolute paths stay verbatim (no realpath/symlink/.. collapse); relative paths only fold leading ./.. against cwd."""
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r3_p2a", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        target_dir = self.root / "p2a-real-target"
+        target_dir.mkdir()
+        ro_dir = self.root / "p2a-ro"
+        ro_dir.mkdir()
+        sym_in_ro = ro_dir / "hlink"
+        sym_in_ro.symlink_to(target_dir)
+
+        # Absolute paths (symlink or containing '..') MUST remain verbatim (kills realpath-on-absolute mutation!)
+        self.assertEqual(pf._canonicalize_root_path(str(sym_in_ro)), str(sym_in_ro))
+        abs_with_dotdot = f"{ro_dir}/sub/../../p2a-real-target"
+        self.assertEqual(pf._canonicalize_root_path(abs_with_dotdot), abs_with_dotdot)
+
+        # Relative paths fold ONLY leading '.', '..', '' against physical cwd and keep interior symlinks/.. intact
+        sub_cwd = ro_dir / "inner"
+        sub_cwd.mkdir()
+        old_cwd = os.getcwd()
+        os.chdir(sub_cwd)
+        try:
+            phys_ro = os.path.dirname(os.getcwd())
+            self.assertEqual(pf._canonicalize_root_path("../hlink"), os.path.join(phys_ro, "hlink"))
+            self.assertEqual(pf._canonicalize_root_path("./../hlink"), os.path.join(phys_ro, "hlink"))
+            self.assertEqual(pf._canonicalize_root_path("../hlink/../x"), os.path.join(phys_ro, "hlink/../x"))
+            self.assertEqual(pf._canonicalize_root_path("."), os.getcwd())
+            self.assertEqual(pf._canonicalize_root_path(".."), phys_ro)
+        finally:
+            os.chdir(old_cwd)
+
+        # Pin N_backup_canon on dev: root branch in main() must resolve relative --backup-dir via _canonicalize_root_path
+        hr = self.root / "r3-bak-hermes"
+        prof = hr / "profiles/libetech"
+        (prof / "plugins").mkdir(parents=True)
+        fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+        real_b = os.path.realpath(hr / "hermes-agent/plugins")
+        real_u = os.path.realpath(prof / "plugins")
+        ok_worker_out = json.dumps({
+            "worker_identity": {"resuid": [1000, 1000, 1000], "resgid": [1000, 1000, 1000], "groups": [1000]},
+            "plugin_info": {
+                "precedence_model": "last-wins",
+                "scan_dirs": [
+                    {"path": str(hr / "hermes-agent/plugins"), "realpath": real_b, "source": "bundled", "exists": False, "required": False},
+                    {"path": str(prof / "plugins"), "realpath": real_u, "source": "user", "exists": True, "required": False},
+                ],
+                "discovered": [],
+                "duplicates": [],
+                "stray_root_bridge_copies": [],
+            },
+            "artifacts_in_scan": [],
+            "canonical_scan_roots": [real_b, real_u],
+            "errors": [],
+            "warnings": [],
+        })
+        os.chdir(sub_cwd)
+        try:
+            rel_bak = os.path.relpath(self.backup_dir, os.getcwd())
+            argv = self._hermes_install_args(hr, prof, ["--hermes-user", "iptech"])
+            bidx = argv.index("--backup-dir")
+            argv[bidx + 1] = rel_bak
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(pf.os, "geteuid", return_value=0),
+                mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+                mock.patch.object(pf.os, "getgrouplist", return_value=[1000]),
+                mock.patch.object(pf.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout=ok_worker_out, stderr="")),
+                redirect_stdout(out_buf),
+            ):
+                rc = pf.main(argv)
+            self.assertEqual(rc, 0, out_buf.getvalue())
+            rep = json.loads(out_buf.getvalue())
+            bak_path = rep["checks"]["backups"]["backup_dirs"][0]["path"]
+            self.assertTrue(os.path.isabs(bak_path), f"root main() left backup_dir relative (N_backup_canon): {bak_path!r}")
+        finally:
+            os.chdir(old_cwd)
+
+    def test_v1c_r3_codex_p2_and_nit3_nested_worker_schema_and_20_mutations(self):
+        """V1c R3 Codex P2 & Claude Code nit-3: deep schema checks & parameterized guard killing all 20 allowlist mutations."""
+        import copy
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r3_schema", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        def make_disc(name="tool-a", path="/tmp/u/tool-a", realpath="/tmp/u/tool-a", source="user", version="1.0.0", depth=1):
+            return {
+                "key": name,
+                "name": name,
+                "prefix": None,
+                "manifest_file": "plugin.yaml",
+                "version": version,
+                "code_version": version,
+                "path": path,
+                "realpath": realpath,
+                "is_symlink": False,
+                "scan_dir": "/tmp/u",
+                "source": source,
+                "depth": depth,
+                "sha256_manifest": "a" * 64,
+                "sha256_init": "b" * 64,
+            }
+
+        def make_valid_full():
+            c1 = make_disc(name="kanban", path="/tmp/b/kanban", realpath="/tmp/b/kanban", source="bundled", version="1.0.0")
+            c2 = make_disc(name="kanban", path="/tmp/u/kanban", realpath="/tmp/u/kanban", source="user", version="1.1.0")
+            return {
+                "worker_identity": {"resuid": [1000, 1000, 1000], "resgid": [1000, 1000, 1000], "groups": [1000, 2000]},
+                "plugin_info": {
+                    "precedence_model": "last-wins",
+                    "scan_dirs": [
+                        {"path": "/tmp/b", "realpath": "/tmp/b", "source": "bundled", "exists": True, "required": False},
+                        {"path": "/tmp/u", "realpath": "/tmp/u", "source": "user", "exists": True, "required": True},
+                    ],
+                    "discovered": [c1, c2],
+                    "duplicates": [{
+                        "key": "kanban",
+                        "name": "kanban",
+                        "match_kind": "hermes-key",
+                        "count": 2,
+                        "precedence": "last-wins",
+                        "winner_determined": True,
+                        "winner": copy.deepcopy(c2),
+                        "winner_note": None,
+                        "shadowed": [copy.deepcopy(c1)],
+                        "copies": [copy.deepcopy(c1), copy.deepcopy(c2)],
+                    }],
+                    "stray_root_bridge_copies": [{
+                        "name": "libetech-ai-os-bridge",
+                        "version": "0.3.2",
+                        "path": "/tmp/h/plugins/libetech-ai-os-bridge",
+                        "realpath": "/tmp/h/plugins/libetech-ai-os-bridge",
+                        "scan_dir": "/tmp/h/plugins",
+                        "source": "hermes-root-plugins",
+                        "depth": 1,
+                    }],
+                },
+                "artifacts_in_scan": [{"path": "/tmp/u/old.bak", "scan_dir": "/tmp/u", "name": "old.bak"}],
+                "canonical_scan_roots": ["/tmp/b", "/tmp/u"],
+                "errors": [{"code": "PREFLIGHT-PLUGIN-DUPLICATE", "check": "plugins", "message": "dup"}],
+                "warnings": [{"code": "PREFLIGHT-PLUGIN-VERSION-MISMATCH", "check": "plugins", "message": "warn"}],
+            }
+
+        # Control: full realistic payload passes _validate_worker_output cleanly
+        pf._validate_worker_output(
+            make_valid_full(),
+            expected_uid=1000,
+            expected_gid=1000,
+            expected_groups=[1000, 2000],
+            expected_precedence="last-wins",
+        )
+
+        # Kills N_uid0_val directly: expected_uid == 0 MUST be rejected even if resuid matches [0, 0, 0]
+        uid0_data = make_valid_full()
+        uid0_data["worker_identity"]["resuid"] = [0, 0, 0]
+        with self.assertRaises(ValueError, msg="N_uid0_val: expected_uid=0 must raise ValueError"):
+            pf._validate_worker_output(uid0_data, expected_uid=0, expected_gid=1000, expected_groups=[1000, 2000], expected_precedence="last-wins")
+
+        # Kills N_exact_int directly on uid/gid/groups with bool == 1
+        bool_ident_cases = [
+            ("resuid-bool", [True, True, True], [1, 1, 1], [1], 1, 1, [1]),
+            ("resgid-bool", [1, 1, 1], [True, True, True], [1], 1, 1, [1]),
+            ("groups-bool", [1, 1, 1], [1, 1, 1], [True], 1, 1, [1]),
+            ("resuid-float", [1000.0, 1000.0, 1000.0], [1000, 1000, 1000], [1000, 2000], 1000, 1000, [1000, 2000]),
+            ("resgid-float", [1000, 1000, 1000], [1000.0, 1000.0, 1000.0], [1000, 2000], 1000, 1000, [1000, 2000]),
+            ("groups-float", [1000, 1000, 1000], [1000, 1000, 1000], [1000.0, 2000], 1000, 1000, [1000, 2000]),
+        ]
+        for lbl, ruid, rgid, grps, euid, egid, egrps in bool_ident_cases:
+            with self.subTest(ident_type_case=lbl):
+                d = make_valid_full()
+                d["worker_identity"] = {"resuid": ruid, "resgid": rgid, "groups": grps}
+                with self.assertRaises(ValueError, msg=f"{lbl} must fail _validate_worker_output"):
+                    pf._validate_worker_output(d, expected_uid=euid, expected_gid=egid, expected_groups=egrps, expected_precedence="last-wins")
+
+        # Kills N_worker_ident_fake: _run_plugin_worker MUST emit os.getresuid()/os.getresgid() rather than getuid()/geteuid()
+        hr_w = self.root / "r3-worker-ident"
+        prof_w = hr_w / "profiles/libetech"
+        (prof_w / "plugins").mkdir(parents=True)
+        w_buf = io.StringIO()
+        with (
+            mock.patch.object(pf.os, "geteuid", return_value=1000),
+            mock.patch.object(pf.os, "getuid", return_value=1000),
+            mock.patch.object(pf.os, "getgid", return_value=1000),
+            mock.patch.object(pf.os, "getegid", return_value=1000),
+            mock.patch.object(pf.os, "getresuid", return_value=(1000, 1000, 0), create=True),
+            mock.patch.object(pf.os, "getresgid", return_value=(1000, 1000, 0), create=True),
+            mock.patch.object(pf.os, "getgroups", return_value=[1000, 2000], create=True),
+            redirect_stdout(w_buf),
+        ):
+            rc_w = pf._run_plugin_worker({
+                "hermes_root": str(hr_w),
+                "mode": "install",
+                "precedence": "last-wins",
+                "bundle_plugin_name": "libetech-ai-os-bridge",
+                "use_resolve": False,
+                "scan_specs": [[str(prof_w / "plugins"), False, "user"]],
+            })
+        self.assertEqual(rc_w, 0)
+        w_parsed = json.loads(w_buf.getvalue())
+        self.assertEqual(w_parsed["worker_identity"]["resuid"], [1000, 1000, 0], "worker must report real getresuid (kills N_worker_ident_fake)")
+        self.assertEqual(w_parsed["worker_identity"]["resgid"], [1000, 1000, 0])
+        self.assertEqual(w_parsed["worker_identity"]["groups"], [1000, 2000])
+
+        # Parameterized invalid cases covering Codex P2 + ALL remaining nit-3 allowlist mutations
+        mutators = [
+            # N_groups_sup / N_groups_sub
+            ("groups-sup-plus1", lambda d: d["worker_identity"].__setitem__("groups", [1000, 2000, 3000])),
+            ("groups-sub-minus1", lambda d: d["worker_identity"].__setitem__("groups", [1000])),
+            # N_resuid_eff / saved uid 0 / saved gid mismatch
+            ("resuid-real-mismatch", lambda d: d["worker_identity"].__setitem__("resuid", [999, 1000, 1000])),
+            ("resuid-saved-uid0", lambda d: d["worker_identity"].__setitem__("resuid", [1000, 1000, 0])),
+            ("resgid-saved-gid0", lambda d: d["worker_identity"].__setitem__("resgid", [1000, 1000, 0])),
+            # N_ident_keys
+            ("ident-not-dict", lambda d: d.__setitem__("worker_identity", [])),
+            ("ident-missing-groups", lambda d: d["worker_identity"].pop("groups")),
+            ("ident-extra-key", lambda d: d["worker_identity"].__setitem__("extra", 1)),
+            # N_prec
+            ("prec-mismatch", lambda d: d["plugin_info"].__setitem__("precedence_model", "first-wins")),
+            ("prec-non-str", lambda d: d["plugin_info"].__setitem__("precedence_model", 1)),
+            # N_pi_keys
+            ("pi-missing-scan_dirs", lambda d: d["plugin_info"].pop("scan_dirs")),
+            ("pi-missing-discovered", lambda d: d["plugin_info"].pop("discovered")),
+            ("pi-missing-duplicates", lambda d: d["plugin_info"].pop("duplicates")),
+            ("pi-missing-stray", lambda d: d["plugin_info"].pop("stray_root_bridge_copies")),
+            ("pi-extra-identity", lambda d: d["plugin_info"].__setitem__("identity", {})),
+            # N_listtypes
+            ("scan_dirs-not-list", lambda d: d["plugin_info"].__setitem__("scan_dirs", {})),
+            ("discovered-non-dict", lambda d: d["plugin_info"].__setitem__("discovered", [1])),
+            ("duplicates-not-list", lambda d: d["plugin_info"].__setitem__("duplicates", "x")),
+            ("stray-non-dict", lambda d: d["plugin_info"].__setitem__("stray_root_bridge_copies", ["x"])),
+            # N_sd
+            ("sd-bad-exists-int", lambda d: d["plugin_info"]["scan_dirs"][0].__setitem__("exists", 1)),
+            ("sd-bad-required-int", lambda d: d["plugin_info"]["scan_dirs"][0].__setitem__("required", 0)),
+            ("sd-rel-path", lambda d: d["plugin_info"]["scan_dirs"][0].__setitem__("path", "rel/b")),
+            ("sd-dotdot-realpath", lambda d: d["plugin_info"]["scan_dirs"][0].__setitem__("realpath", "/tmp/../b")),
+            ("sd-extra-key", lambda d: d["plugin_info"]["scan_dirs"][0].__setitem__("extra", True)),
+            # Codex P2 + N_disc
+            ("disc-version-object", lambda d: d["plugin_info"]["discovered"][0].__setitem__("version", {"bad": 1})),
+            ("disc-depth-bool", lambda d: d["plugin_info"]["discovered"][0].__setitem__("depth", True)),
+            ("disc-depth-zero", lambda d: d["plugin_info"]["discovered"][0].__setitem__("depth", 0)),
+            ("disc-rel-path", lambda d: d["plugin_info"]["discovered"][0].__setitem__("path", "rel/kanban")),
+            ("disc-dotdot-realpath", lambda d: d["plugin_info"]["discovered"][0].__setitem__("realpath", "/tmp/../b/kanban")),
+            ("disc-missing-key", lambda d: d["plugin_info"]["discovered"][0].pop("sha256_manifest")),
+            ("disc-extra-key", lambda d: d["plugin_info"]["discovered"][0].__setitem__("extra", 1)),
+            ("disc-is-symlink-int", lambda d: d["plugin_info"]["discovered"][0].__setitem__("is_symlink", 0)),
+            ("disc-bad-manifest-file", lambda d: d["plugin_info"]["discovered"][0].__setitem__("manifest_file", "bad.txt")),
+            # Codex P2 + N_dupe
+            ("dupe-copies-null", lambda d: d["plugin_info"]["duplicates"][0]["copies"].__setitem__(0, None)),
+            ("dupe-count-bool", lambda d: d["plugin_info"]["duplicates"][0].__setitem__("count", True)),
+            ("dupe-winner-mismatch-true-none", lambda d: d["plugin_info"]["duplicates"][0].__setitem__("winner", None)),
+            ("dupe-winner-mismatch-false-obj", lambda d: d["plugin_info"]["duplicates"][0].__setitem__("winner_determined", False)),
+            ("dupe-shadowed-null", lambda d: d["plugin_info"]["duplicates"][0].__setitem__("shadowed", [None])),
+            ("dupe-bad-match-kind", lambda d: d["plugin_info"]["duplicates"][0].__setitem__("match_kind", "other")),
+            ("dupe-extra-key", lambda d: d["plugin_info"]["duplicates"][0].__setitem__("extra", 1)),
+            # N_stray
+            ("stray-depth-bool", lambda d: d["plugin_info"]["stray_root_bridge_copies"][0].__setitem__("depth", True)),
+            ("stray-version-obj", lambda d: d["plugin_info"]["stray_root_bridge_copies"][0].__setitem__("version", {})),
+            ("stray-rel-path", lambda d: d["plugin_info"]["stray_root_bridge_copies"][0].__setitem__("path", "rel/stray")),
+            ("stray-missing-key", lambda d: d["plugin_info"]["stray_root_bridge_copies"][0].pop("source")),
+            # N_err_list (errors & warnings, including empty dict & check must be str)
+            ("errors-not-list", lambda d: d.__setitem__("errors", {})),
+            ("warnings-not-list", lambda d: d.__setitem__("warnings", {})),
+            ("errors-missing-check", lambda d: d["errors"][0].pop("check")),
+            ("errors-check-non-str", lambda d: d["errors"][0].__setitem__("check", 123)),
+            ("warnings-check-non-str", lambda d: d["warnings"][0].__setitem__("check", None)),
+            ("errors-extra-key", lambda d: d["errors"][0].__setitem__("extra", 1)),
+            # N_art_list / N_art_items (empty dict kills N_art_list independently of item loop!)
+            ("art-empty-dict", lambda d: d.__setitem__("artifacts_in_scan", {})),
+            ("art-not-list", lambda d: d.__setitem__("artifacts_in_scan", "bad")),
+            ("art-rel-path", lambda d: d["artifacts_in_scan"][0].__setitem__("path", "rel/old.bak")),
+            ("art-missing-name", lambda d: d["artifacts_in_scan"][0].pop("name")),
+            ("art-extra-key", lambda d: d["artifacts_in_scan"][0].__setitem__("extra", 1)),
+            # Codex P2 + N_roots
+            ("roots-not-list", lambda d: d.__setitem__("canonical_scan_roots", "/tmp/b")),
+            ("roots-rel-path", lambda d: d["canonical_scan_roots"].__setitem__(0, "rel/b")),
+            ("roots-dot-seg", lambda d: d["canonical_scan_roots"].__setitem__(0, "/tmp/./b")),
+            ("roots-dotdot-seg", lambda d: d["canonical_scan_roots"].__setitem__(0, "/tmp/../b")),
+            ("roots-len-mismatch", lambda d: d["canonical_scan_roots"].pop()),
+        ]
+        for label, mutate in mutators:
+            with self.subTest(schema_case=label):
+                payload = make_valid_full()
+                mutate(payload)
+                with self.assertRaises(ValueError, msg=f"{label} must be rejected by _validate_worker_output"):
+                    pf._validate_worker_output(
+                        payload,
+                        expected_uid=1000,
+                        expected_gid=1000,
+                        expected_groups=[1000, 2000],
+                        expected_precedence="last-wins",
+                    )
+
+        # Codex P2 end-to-end backup evasion check: relative scan root MUST fail IDENTITY-UNVERIFIED AND never return ok=True
+        hr_ev = self.root / "r3-codex-evasion"
+        b_ev = hr_ev / "hermes-agent/plugins"
+        prof_ev = hr_ev / "profiles/libetech"
+        u_ev = prof_ev / "plugins"
+        bak_inside_b = b_ev / "backups"
+        bak_inside_b.mkdir(parents=True)
+        u_ev.mkdir(parents=True)
+        fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+
+        tampered_rel_root = make_valid_full()
+        tampered_rel_root["plugin_info"]["discovered"] = []
+        tampered_rel_root["plugin_info"]["duplicates"] = []
+        tampered_rel_root["plugin_info"]["stray_root_bridge_copies"] = []
+        tampered_rel_root["artifacts_in_scan"] = []
+        tampered_rel_root["errors"] = []
+        tampered_rel_root["warnings"] = []
+        tampered_rel_root["canonical_scan_roots"] = ["relative/bundled", os.path.realpath(u_ev)]
+        errs_ev: list[dict] = []
+        with (
+            mock.patch.object(pf.os, "geteuid", return_value=0),
+            mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(pf.os, "getgrouplist", return_value=[1000, 2000]),
+            mock.patch.object(pf.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout=json.dumps(tampered_rel_root), stderr="")),
+        ):
+            pinfo_ev, _ = pf.check_plugins_and_backups(
+                pf.resolve_scan_dirs(None, hr_ev, prof_ev, "install"),
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[bak_inside_b],
+                hermes_root=hr_ev,
+                hermes_user="iptech",
+                errors=errs_ev,
+                warnings=[],
+            )
+        codes_ev = {e["code"] for e in errs_ev}
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes_ev)
+        self.assertIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", codes_ev)
+        self.assertFalse(pinfo_ev["identity"]["privilege_dropped"])
+
+    def test_v1c_r3_nit1_and_nit2_error_messages_and_cli_hermes_user_forms(self):
+        """V1c R3 nit-1 & nit-2: distinct timeout/decode messages; allow_abbrev=False and flag-like/missing --hermes-user return JSON."""
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1c_r3_nits", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        # nit-2: allow_abbrev must be False
+        self.assertFalse(pf.build_parser().allow_abbrev)
+
+        hr = self.root / "r3-nits-hermes"
+        prof = hr / "profiles/libetech"
+        (prof / "plugins").mkdir(parents=True)
+        fake_pw = mock.MagicMock(pw_name="iptech", pw_uid=1000, pw_gid=1000, pw_dir="/home/iptech")
+
+        # nit-1: timeout, non-UTF-8 decode, and drop failure have distinct messages, all IDENTITY-UNVERIFIED
+        nit1_cases = [
+            ("timeout", subprocess.TimeoutExpired(["python3"], 30), "worker did not finish within", "Failed to drop privileges"),
+            ("decode", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte"), "non-UTF-8", "Failed to drop privileges"),
+            ("drop-perm", PermissionError("setuid blocked"), "Failed to drop privileges", "worker did not finish"),
+        ]
+        for lbl, exc, must_have, must_not_have in nit1_cases:
+            with self.subTest(nit1=lbl):
+                errs: list[dict] = []
+                with (
+                    mock.patch.object(pf.os, "geteuid", return_value=0),
+                    mock.patch.object(pf.pwd, "getpwnam", return_value=fake_pw),
+                    mock.patch.object(pf.os, "getgrouplist", return_value=[1000]),
+                    mock.patch.object(pf.subprocess, "run", side_effect=exc),
+                ):
+                    pf.check_plugins_and_backups(
+                        pf.resolve_scan_dirs(None, hr, prof, "install"),
+                        mode="install",
+                        precedence="last-wins",
+                        bundle_plugin_name="libetech-ai-os-bridge",
+                        backup_dirs=[self.backup_dir],
+                        hermes_root=hr,
+                        hermes_user="iptech",
+                        errors=errs,
+                        warnings=[],
+                    )
+                self.assertEqual([e["code"] for e in errs], ["PREFLIGHT-HERMES-IDENTITY-UNVERIFIED"])
+                self.assertIn(must_have, errs[0]["message"])
+                self.assertNotIn(must_not_have, errs[0]["message"])
+
+        # nit-2: --hermes-user -h, --hermes-user --mode, --hermes-user (missing value), --hermes-user before --mode install -> JSON exit 1
+        base_install = self._hermes_install_args(hr, prof)
+        cli_cases = [
+            ("dash-h", base_install + ["--hermes-user", "-h"]),
+            ("dash-mode-end", base_install + ["--hermes-user", "--mode"]),
+            ("missing-at-end", base_install + ["--hermes-user"]),
+            ("missing-before-flag", ["--hermes-user"] + base_install),
+        ]
+        for lbl, argv in cli_cases:
+            with self.subTest(nit2=lbl):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(pf.os, "geteuid", return_value=0),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = pf.main(argv)
+                self.assertEqual(rc, 1, f"{lbl}: stdout={out_buf.getvalue()} stderr={err_buf.getvalue()}")
+                self.assertEqual(err_buf.getvalue(), "")
+                parsed = json.loads(out_buf.getvalue())
+                self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in parsed["errors"]})
 
 
 if __name__ == "__main__":

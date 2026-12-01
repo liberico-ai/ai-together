@@ -544,6 +544,10 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 2.5, f"hanging worker was not timed out promptly (elapsed={elapsed:.2f}s, kills N_timeout)")
         self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_to})
+        self.assertTrue(
+            any("worker did not finish within" in e["message"] for e in errs_to),
+            f"timeout message must be distinct from privilege-drop error (nit-1): {errs_to}",
+        )
         self.assertFalse(pinfo_to["identity"]["privilege_dropped"])
 
         # 4. P2-2 & N_schema: 5 malformed P2-2 payloads + plugin_info list + top-level list + uid 0 worker_identity
@@ -651,6 +655,17 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
                 {p["key"] for p in data_rel["checks"]["plugins"]["discovered"]},
                 {p["key"] for p in data_abs["checks"]["plugins"]["discovered"]},
             )
+            self.assertEqual(
+                data_rel["checks"]["backups"]["backup_dirs"][0]["path"],
+                str(self.backup_dir),
+                "root main() must resolve relative --backup-dir (kills N_backup_canon)",
+            )
+
+            # Nonexistent relative scan dir -> PREFLIGHT-SCAN-DIR-MISSING (R3)
+            args_missing = list(args_rel) + ["--project-plugin-dir", "../does-not-exist-r3-proj"]
+            c_m, d_m, out_m, err_m = run_preflight(args_missing, env_u)
+            self.assertEqual(c_m, 1, f"missing rel dir: stdout={out_m} stderr={err_m}")
+            self.assertIn("PREFLIGHT-SCAN-DIR-MISSING", {e["code"] for e in d_m["errors"]})
 
             # 2. Unreadable relative/symlink targets from 0700 root:root cwd MUST STILL FAIL RED!
             for label, bad_rel in (
@@ -666,6 +681,168 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
             os.chmod(locked_target, 0o755)
+
+    def test_root_p2_a_absolute_paths_through_root_only_0700_fail_like_iptech(self):
+        """V1c R3 P2-A: A1 (--hermes-root/profile), A2 (--plugin-scan-dir), A3 (abs with ..), and --project-plugin-dir via /ro 0700 all fail SCAN-DIR-UNREADABLE like iptech."""
+        hr = self.root / "p2a-readable-hermes"
+        bundled = hr / "hermes-agent/plugins"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        proj = self.root / "p2a-readable-proj"
+        write_plugin(bundled / "b-ok", name="b-ok", version="1.0", init_version=None)
+        write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+        write_plugin(proj / "p-ok", name="p-ok", version="1.0", init_version=None)
+        self._chown_tree(hr)
+        self._chown_tree(proj)
+
+        ro = self.root / "p2a-ro-0700"
+        ro_sub = ro / "sub"
+        ro_sub.mkdir(parents=True)
+        os.chown(ro, 0, 0)
+        os.chown(ro_sub, 0, 0)
+        os.chmod(ro_sub, 0o700)
+        hlink = ro / "hlink"
+        ulink = ro / "ulink"
+        plink = ro / "plink"
+        hlink.symlink_to(hr)
+        ulink.symlink_to(u)
+        plink.symlink_to(proj)
+        os.chmod(ro, 0o700)
+
+        abs_dotdot_u = f"{ro_sub}/../../{hr.name}/profiles/libetech/plugins"
+        try:
+            # A0 control: direct readable paths -> exit 0
+            args0, env_u = self._args("upgrade", hr, prof)
+            c0, d0, out0, err0 = run_preflight(args0, env_u)
+            self.assertEqual(c0, 0, f"A0 control failed: stdout={out0} stderr={err0}")
+
+            # A1, A2, A3, and --project-plugin-dir through root:root 0700 MUST ALL fail PREFLIGHT-SCAN-DIR-UNREADABLE
+            cases = [
+                ("A1-hermes-root-profile-symlink", self._args("upgrade", hlink, hlink / "profiles/libetech")),
+                ("A2-scan-dir-symlink", self._args("upgrade", hr, prof, ["--plugin-scan-dir", str(bundled), "--plugin-scan-dir", str(ulink)])),
+                ("A3-abs-dotdot-through-ro", self._args("upgrade", hr, prof, ["--plugin-scan-dir", str(bundled), "--plugin-scan-dir", abs_dotdot_u])),
+                ("A4-project-dir-symlink", self._args("upgrade", hr, prof, ["--project-plugin-dir", str(plink)])),
+            ]
+            for label, (c_args, c_env) in cases:
+                with self.subTest(p2a_case=label):
+                    code, data, out, err = run_preflight(c_args, c_env)
+                    self.assertEqual(code, 1, f"{label}: must fail red like iptech (kills realpath-on-abs), stdout={out} stderr={err}")
+                    self.assertEqual(err, "")
+                    self.assertIsNotNone(data)
+                    self.assertIn("PREFLIGHT-SCAN-DIR-UNREADABLE", {e["code"] for e in data["errors"]})
+        finally:
+            os.chmod(ro, 0o755)
+            os.chmod(ro_sub, 0o755)
+
+    def test_root_codex_p2_real_worker_tampered_nested_fields_and_backup_evasion(self):
+        """V1c R3 Codex P2: tampering one nested field on REAL worker output (version obj, depth bool, copies[0]=None, relative scan root) fails IDENTITY-UNVERIFIED."""
+        pf = _load_preflight_module("preflight_container_codex_p2")
+
+        # 1. Fixture with real plugin + backup inside bundled (control catches BACKUP-INSIDE-SCAN-DIR)
+        hr = self.root / "codex-nested-hermes"
+        bundled = hr / "hermes-agent/plugins"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        bak_in_b = bundled / "backups"
+        bak_in_b.mkdir(parents=True)
+        write_plugin(u / "real-tool", name="real-tool", version="1.0.0", init_version="1.0.0")
+        self._chown_tree(hr)
+        scan_specs = pf.resolve_scan_dirs(None, hr, prof, "install")
+
+        # Control: untouched real worker output catches BACKUP-INSIDE-SCAN-DIR
+        errs_ctrl: list[dict] = []
+        pinfo_ctrl, _ = pf.check_plugins_and_backups(
+            scan_specs,
+            mode="install",
+            precedence="last-wins",
+            bundle_plugin_name="libetech-ai-os-bridge",
+            backup_dirs=[bak_in_b],
+            hermes_root=hr,
+            hermes_user=self.hermes_user,
+            errors=errs_ctrl,
+            warnings=[],
+        )
+        self.assertTrue(pinfo_ctrl["identity"]["privilege_dropped"])
+        self.assertIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", {e["code"] for e in errs_ctrl})
+        self.assertNotIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", {e["code"] for e in errs_ctrl})
+
+        def tamper_bootstrap(snippet: str) -> str:
+            return (
+                "import io, json, sys\n"
+                "from contextlib import redirect_stdout\n"
+                "ns = {'__name__': 'preflight_worker'}\n"
+                "exec(compile(sys.stdin.read(), '<preflight-worker>', 'exec'), ns)\n"
+                "buf = io.StringIO()\n"
+                "with redirect_stdout(buf):\n"
+                "    rc = ns['_run_plugin_worker'](json.loads(sys.argv[1]))\n"
+                "obj = json.loads(buf.getvalue())\n"
+                + snippet
+                + "\nprint(json.dumps(obj))\nraise SystemExit(rc)\n"
+            )
+
+        for label, snippet, use_backup in (
+            ("version-object", "obj['plugin_info']['discovered'][0]['version'] = {'bad': 1}", self.backup_dir),
+            ("depth-bool", "obj['plugin_info']['discovered'][0]['depth'] = True", self.backup_dir),
+            ("rel-scan-root-evasion", "obj['canonical_scan_roots'][0] = 'relative/bundled'", bak_in_b),
+        ):
+            with self.subTest(codex_tamper=label):
+                errs_t: list[dict] = []
+                with mock.patch.object(pf, "_WORKER_BOOTSTRAP", tamper_bootstrap(snippet)):
+                    pinfo_t, _ = pf.check_plugins_and_backups(
+                        scan_specs,
+                        mode="install",
+                        precedence="last-wins",
+                        bundle_plugin_name="libetech-ai-os-bridge",
+                        backup_dirs=[use_backup],
+                        hermes_root=hr,
+                        hermes_user=self.hermes_user,
+                        errors=errs_t,
+                        warnings=[],
+                    )
+                codes_t = {e["code"] for e in errs_t}
+                self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes_t, f"{label}: errs={errs_t}")
+                self.assertFalse(pinfo_t["identity"]["privilege_dropped"])
+                self.assertEqual(pinfo_t["discovered"], [])
+                if label == "rel-scan-root-evasion":
+                    self.assertIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", codes_t)
+
+        # 2. Duplicate fixture: tampering duplicates[0]['copies'][0] = None MUST fail IDENTITY-UNVERIFIED with NO tainted duplicate in receipt
+        write_plugin(bundled / "dup-tool", name="dup-tool", version="1.0.0", init_version=None)
+        write_plugin(u / "dup-tool", name="dup-tool", version="1.1.0", init_version=None)
+        self._chown_tree(hr)
+        errs_dup_ctrl: list[dict] = []
+        pinfo_dup_ctrl, _ = pf.check_plugins_and_backups(
+            scan_specs,
+            mode="install",
+            precedence="last-wins",
+            bundle_plugin_name="libetech-ai-os-bridge",
+            backup_dirs=[self.backup_dir],
+            hermes_root=hr,
+            hermes_user=self.hermes_user,
+            errors=errs_dup_ctrl,
+            warnings=[],
+        )
+        self.assertIn("PREFLIGHT-PLUGIN-DUPLICATE", {e["code"] for e in errs_dup_ctrl})
+        self.assertEqual(len(pinfo_dup_ctrl["duplicates"]), 1)
+
+        errs_dup_bad: list[dict] = []
+        with mock.patch.object(pf, "_WORKER_BOOTSTRAP", tamper_bootstrap("obj['plugin_info']['duplicates'][0]['copies'][0] = None")):
+            pinfo_dup_bad, _ = pf.check_plugins_and_backups(
+                scan_specs,
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user=self.hermes_user,
+                errors=errs_dup_bad,
+                warnings=[],
+            )
+        codes_dup = {e["code"] for e in errs_dup_bad}
+        self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes_dup)
+        self.assertNotIn("PREFLIGHT-PLUGIN-DUPLICATE", codes_dup)
+        self.assertEqual(pinfo_dup_bad["duplicates"], [])
+        self.assertFalse(pinfo_dup_bad["identity"]["privilege_dropped"])
 
 
 if __name__ == "__main__":

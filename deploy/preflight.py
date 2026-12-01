@@ -58,6 +58,38 @@ EXPECTED_PLUGIN_INFO_KEYS = frozenset({
     "duplicates",
     "stray_root_bridge_copies",
 })
+EXPECTED_SCAN_DIR_KEYS = frozenset({"path", "realpath", "source", "exists", "required"})
+EXPECTED_DISCOVERED_KEYS = frozenset({
+    "key",
+    "name",
+    "prefix",
+    "manifest_file",
+    "version",
+    "code_version",
+    "path",
+    "realpath",
+    "is_symlink",
+    "scan_dir",
+    "source",
+    "depth",
+    "sha256_manifest",
+    "sha256_init",
+})
+EXPECTED_DUPLICATE_KEYS = frozenset({
+    "key",
+    "name",
+    "match_kind",
+    "count",
+    "precedence",
+    "winner_determined",
+    "winner",
+    "winner_note",
+    "shadowed",
+    "copies",
+})
+EXPECTED_STRAY_KEYS = frozenset({"name", "version", "path", "realpath", "scan_dir", "source", "depth"})
+EXPECTED_DIAGNOSTIC_KEYS = frozenset({"code", "check", "message"})
+EXPECTED_ARTIFACT_KEYS = frozenset({"path", "scan_dir", "name"})
 DEFAULT_USER_PSQL = Path("/home/iptech/.local/share/libetech-ai-os/pgroot/usr/lib/postgresql/16/bin/psql")
 DEFAULT_USER_PGLIB = Path("/home/iptech/.local/share/libetech-ai-os/pgroot/usr/lib/x86_64-linux-gnu")
 
@@ -1059,12 +1091,63 @@ def _run_plugin_worker(payload: dict) -> int:
 
 
 def _canonicalize_root_path(raw: Path | str) -> str:
-    """Resolve input paths via os.path.realpath against the root caller's cwd before handing to the worker."""
-    return os.path.realpath(str(raw))
+    """Keep absolute paths verbatim (no realpath/symlink/.. collapse); for relative paths, fold only leading ./.. against physical cwd."""
+    s = os.fspath(raw)
+    if os.path.isabs(s):
+        return s
+    base = os.getcwd()
+    parts = s.split("/")
+    i = 0
+    while i < len(parts) and parts[i] in (".", "..", ""):
+        if parts[i] == "..":
+            base = os.path.dirname(base)
+        i += 1
+    rest = "/".join(parts[i:])
+    return os.path.join(base, rest) if rest else base
 
 
 def _is_exact_int(val: object) -> bool:
     return type(val) is int
+
+
+def _is_nonempty_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val)
+
+
+def _is_opt_str(val: object) -> bool:
+    return val is None or isinstance(val, str)
+
+
+def _is_abs_path_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val) and "\x00" not in val and os.path.isabs(val)
+
+
+def _is_canonical_abs_path_str(val: object) -> bool:
+    return _is_abs_path_str(val) and not any(part in (".", "..") for part in val.split("/"))  # type: ignore[union-attr]
+
+
+def _validate_discovered_entry(item: object) -> None:
+    if not isinstance(item, dict) or set(item.keys()) != EXPECTED_DISCOVERED_KEYS:
+        raise ValueError("malformed discovered entry")
+    if not (
+        _is_nonempty_str(item["key"])
+        and _is_nonempty_str(item["name"])
+        and (item["prefix"] is None or _is_nonempty_str(item["prefix"]))
+        and isinstance(item["manifest_file"], str)
+        and item["manifest_file"] in MANIFEST_FILENAMES
+        and _is_opt_str(item["version"])
+        and _is_opt_str(item["code_version"])
+        and _is_abs_path_str(item["path"])
+        and _is_canonical_abs_path_str(item["realpath"])
+        and type(item["is_symlink"]) is bool
+        and _is_abs_path_str(item["scan_dir"])
+        and _is_nonempty_str(item["source"])
+        and _is_exact_int(item["depth"])
+        and 1 <= item["depth"] <= MAX_PLUGIN_SCAN_DEPTH
+        and _is_nonempty_str(item["sha256_manifest"])
+        and (item["sha256_init"] is None or _is_nonempty_str(item["sha256_init"]))
+    ):
+        raise ValueError("malformed discovered entry")
 
 
 def _validate_worker_output(
@@ -1075,7 +1158,7 @@ def _validate_worker_output(
     expected_groups: list[int],
     expected_precedence: str,
 ) -> tuple[dict, dict, list[dict], list[dict], list[dict], list[Path]]:
-    """Strictly validate dropped-privilege worker JSON output (reject missing/unknown keys, bad types, or credential mismatch)."""
+    """Strictly validate dropped-privilege worker JSON output down to nested fields and canonical scan roots."""
     if not isinstance(data, dict) or set(data.keys()) != EXPECTED_WORKER_OUTPUT_KEYS:
         raise ValueError("unexpected worker payload keys")
 
@@ -1116,22 +1199,54 @@ def _validate_worker_output(
         if not isinstance(plugin_info[list_key], list) or not all(isinstance(x, dict) for x in plugin_info[list_key]):
             raise ValueError(f"malformed plugin_info.{list_key}")
     for sd in plugin_info["scan_dirs"]:
-        if not (
-            isinstance(sd.get("path"), str)
-            and isinstance(sd.get("realpath"), str)
-            and isinstance(sd.get("source"), str)
-            and type(sd.get("exists")) is bool
-            and type(sd.get("required")) is bool
+        if (
+            set(sd.keys()) != EXPECTED_SCAN_DIR_KEYS
+            or not _is_abs_path_str(sd["path"])
+            or not _is_canonical_abs_path_str(sd["realpath"])
+            or not _is_nonempty_str(sd["source"])
+            or type(sd["exists"]) is not bool
+            or type(sd["required"]) is not bool
         ):
             raise ValueError("malformed scan_dirs entry")
     for item in plugin_info["discovered"]:
-        if not all(isinstance(item.get(k), str) for k in ("key", "name", "path", "source")):
-            raise ValueError("malformed discovered entry")
+        _validate_discovered_entry(item)
     for dup in plugin_info["duplicates"]:
-        if not (isinstance(dup.get("key"), str) and isinstance(dup.get("name"), str) and isinstance(dup.get("copies"), list)):
+        if (
+            set(dup.keys()) != EXPECTED_DUPLICATE_KEYS
+            or not _is_nonempty_str(dup["key"])
+            or not _is_nonempty_str(dup["name"])
+            or dup["match_kind"] not in ("hermes-key", "bridge-name")
+            or not _is_exact_int(dup["count"])
+            or dup["count"] < 2
+            or not isinstance(dup["precedence"], str)
+            or dup["precedence"] != expected_precedence
+            or type(dup["winner_determined"]) is not bool
+            or not _is_opt_str(dup["winner_note"])
+            or not isinstance(dup["shadowed"], list)
+            or not isinstance(dup["copies"], list)
+            or len(dup["copies"]) != dup["count"]
+        ):
             raise ValueError("malformed duplicates entry")
+        if dup["winner_determined"]:
+            _validate_discovered_entry(dup["winner"])
+        elif dup["winner"] is not None:
+            raise ValueError("malformed duplicates winner")
+        for s_item in dup["shadowed"]:
+            _validate_discovered_entry(s_item)
+        for c_item in dup["copies"]:
+            _validate_discovered_entry(c_item)
     for stray in plugin_info["stray_root_bridge_copies"]:
-        if not (isinstance(stray.get("name"), str) and isinstance(stray.get("path"), str)):
+        if (
+            set(stray.keys()) != EXPECTED_STRAY_KEYS
+            or not _is_nonempty_str(stray["name"])
+            or not _is_opt_str(stray["version"])
+            or not _is_abs_path_str(stray["path"])
+            or not _is_canonical_abs_path_str(stray["realpath"])
+            or not _is_abs_path_str(stray["scan_dir"])
+            or not _is_nonempty_str(stray["source"])
+            or not _is_exact_int(stray["depth"])
+            or not (1 <= stray["depth"] <= MAX_PLUGIN_SCAN_DEPTH)
+        ):
             raise ValueError("malformed stray_root_bridge_copies entry")
 
     w_errors = data["errors"]
@@ -1140,12 +1255,12 @@ def _validate_worker_output(
         if not isinstance(entries, list):
             raise ValueError(f"malformed {label}")
         for entry in entries:
-            if not (
-                isinstance(entry, dict)
-                and isinstance(entry.get("code"), str)
-                and bool(entry["code"])
-                and isinstance(entry.get("check"), str)
-                and isinstance(entry.get("message"), str)
+            if (
+                not isinstance(entry, dict)
+                or set(entry.keys()) != EXPECTED_DIAGNOSTIC_KEYS
+                or not _is_nonempty_str(entry["code"])
+                or not _is_nonempty_str(entry["check"])
+                or not _is_nonempty_str(entry["message"])
             ):
                 raise ValueError(f"malformed {label} item")
 
@@ -1153,16 +1268,21 @@ def _validate_worker_output(
     if not isinstance(artifacts_in_scan, list):
         raise ValueError("malformed artifacts_in_scan")
     for art in artifacts_in_scan:
-        if not (
-            isinstance(art, dict)
-            and isinstance(art.get("path"), str)
-            and isinstance(art.get("scan_dir"), str)
-            and isinstance(art.get("name"), str)
+        if (
+            not isinstance(art, dict)
+            or set(art.keys()) != EXPECTED_ARTIFACT_KEYS
+            or not _is_abs_path_str(art["path"])
+            or not _is_abs_path_str(art["scan_dir"])
+            or not _is_nonempty_str(art["name"])
         ):
             raise ValueError("malformed artifacts_in_scan item")
 
     raw_roots = data["canonical_scan_roots"]
-    if not isinstance(raw_roots, list) or not all(isinstance(p, str) and bool(p) for p in raw_roots):
+    if (
+        not isinstance(raw_roots, list)
+        or len(raw_roots) != len(plugin_info["scan_dirs"])
+        or not all(_is_canonical_abs_path_str(p) for p in raw_roots)
+    ):
         raise ValueError("malformed canonical_scan_roots")
 
     return (
@@ -1194,14 +1314,14 @@ def _run_plugins_dropped_to_hermes(
 
     Pipes this script's source via stdin (`cwd='/'`, minimal non-secret env) so root-only
     bundle snapshots such as `/root/.libetech-restore.*` never need to be opened by the
-    Hermes account. Input paths are resolved via `os.path.realpath` against the caller's cwd
-    before handing them to the worker so relative paths from a root-only cwd resolve cleanly
-    while the worker enforces Hermes permissions on the final targets. Fails closed
+    Hermes account. Absolute input paths are kept verbatim while relative paths only fold
+    leading `.`/`..` segments against the caller's physical cwd, so symlinks and traversal
+    permissions are always evaluated by the unprivileged Hermes worker. Fails closed
     (`PREFLIGHT-HERMES-IDENTITY-UNVERIFIED`) if privileges cannot be dropped or worker output
     fails strict schema and credential verification.
     """
     if scan_specs:
-        fallback_roots = [Path(_canonicalize_root_path(_normalize_scan_spec(s)[0])) for s in scan_specs]
+        fallback_roots = [Path(os.path.realpath(_canonicalize_root_path(_normalize_scan_spec(s)[0]))) for s in scan_specs]
     else:
         raw_fallback: list[Path] = []
         if explicit_dirs:
@@ -1212,7 +1332,7 @@ def _run_plugins_dropped_to_hermes(
                 raw_fallback.append(hermes_profile / "plugins")
         if project_dirs:
             raw_fallback.extend(Path(d) for d in project_dirs)
-        fallback_roots = [Path(_canonicalize_root_path(p)) for p in raw_fallback]
+        fallback_roots = [Path(os.path.realpath(_canonicalize_root_path(p))) for p in raw_fallback]
     empty_info: dict = {
         "precedence_model": precedence,
         "identity": {
@@ -1278,7 +1398,23 @@ def _run_plugins_dropped_to_hermes(
             timeout=WORKER_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        add_error(
+            errors,
+            "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
+            "plugins",
+            f"Dropped-privilege plugin check under Hermes account '{pw_name}' (uid={uid}): worker did not finish within {WORKER_TIMEOUT_SECONDS}s.",
+        )
+        return empty_info, [], fallback_roots
+    except UnicodeDecodeError:
+        add_error(
+            errors,
+            "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
+            "plugins",
+            f"Dropped-privilege plugin check under Hermes account '{pw_name}' (uid={uid}) returned non-UTF-8 output.",
+        )
+        return empty_info, [], fallback_roots
+    except (OSError, ValueError):
         add_error(
             errors,
             "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
@@ -2317,7 +2453,10 @@ def check_systemd_units(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="LibeTech AI OS pre-install / pre-upgrade preflight checks.")
+    parser = argparse.ArgumentParser(
+        description="LibeTech AI OS pre-install / pre-upgrade preflight checks.",
+        allow_abbrev=False,
+    )
     parser.add_argument("--mode", choices=("install", "upgrade"), default="upgrade")
     parser.add_argument("--bundle", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--plugin-scan-dir", action="append", dest="plugin_scan_dirs", default=[])
@@ -2350,15 +2489,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _normalize_cli_argv(parser: argparse.ArgumentParser, argv: list[str]) -> list[str]:
-    """Allow values like `--hermes-user -iptech` to reach identity validation instead of argparse exit 2."""
-    known_opts = set(parser._option_string_actions.keys())
+    """Allow flag-like or missing `--hermes-user` values (`-iptech`, `-h`, `--mode`, end-of-argv) to reach JSON identity validation."""
+    known_actions = parser._option_string_actions
     out: list[str] = []
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok == "--hermes-user" and i + 1 < len(argv):
+        if tok == "--hermes-user":
+            if i + 1 >= len(argv):
+                out.append("--hermes-user=")
+                i += 1
+                continue
             nxt = argv[i + 1]
-            if nxt.startswith("-") and nxt not in known_opts:
+            if nxt.startswith("-"):
+                act = known_actions.get(nxt)
+                if act is not None and act.nargs != 0 and i + 2 < len(argv) and not argv[i + 2].startswith("-"):
+                    out.append("--hermes-user=")
+                    i += 1
+                    continue
                 out.append(f"--hermes-user={nxt}")
                 i += 2
                 continue
