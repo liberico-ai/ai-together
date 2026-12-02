@@ -13,7 +13,7 @@ type Fn={fn:string;config:string};
 const definers=async()=>(await h.operator.query<Fn>(`SELECT n.nspname||'.'||p.proname||'('||pg_get_function_identity_arguments(p.oid)||')' AS fn,
    coalesce(array_to_string(p.proconfig,';'),'') AS config
  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
- WHERE p.prosecdef AND n.nspname IN ('public','identity','analytics','intelligence')
+ WHERE p.prosecdef AND n.nspname IN ('public','identity','analytics','intelligence','ops')
    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e')
  ORDER BY 1`)).rows;
 /** Pinned: the temporary schema is named once, last, and every name is plain, unquoted and lower case (a quoted name keeps its case and may be an ordinary schema). */

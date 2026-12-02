@@ -1,0 +1,83 @@
+# Runbook — V2 «Trạng thái vận hành» (`ops.observations` + timer quan sát, 0.9.8)
+
+Version 1.0 · 03/12/2026 · phạm vi: GIAO VIỆC 11 · lát V2
+
+**Trạng thái:** đã có mã, migration `033_ops_observations.sql` + `migrations/rollback/033_ops_observations.sql`, timer giao ở trạng thái **TẮT**; chưa triển khai lên `d1-ai1`.
+
+> **Nguyên tắc chống lặp sự cố 27–28/11:** `/api/health` là thông tin tự khai báo cấu hình của tiến trình web (`selfReported: true`, `runtimeObserved: false`), **không phải** bằng chứng runtime. Tệp plugin trên đĩa khớp SHA cũng **không đủ**. Màn «Vận hành › Trạng thái» (`/ops/status`) chỉ hiện xanh khi bảng `ops.observations` có quan sát còn hạn (< 15 phút) với bằng chứng runtime của phiên bản plugin đang nạp khớp bản kỳ vọng.
+
+## 0 · Trước khi bật
+
+- Kiểm tra `schema_migrations` có đủ `001`–`032`. Không sửa `001`–`032`.
+- Tạo bản sao lưu CSDL theo `docs/RUNBOOK-RESTORE-AFTER-023.md` §2 trước khi áp migration `033`.
+- Không bật lịch nhắc (`031`, `libetech-ai-os-reminders.timer`) trong bước này.
+- Không in mật khẩu, chuỗi kết nối, token hay mã nhóm Telegram vào log hoặc chat.
+
+## 1 · Áp migration 033
+
+Từ thư mục bản cài (login migration superuser, không dùng login web):
+
+```bash
+MIGRATION_DATABASE_URL=<chuỗi kết nối login migration> node --import tsx scripts/migrate.ts
+```
+
+Kiểm tra:
+- `SELECT version FROM schema_migrations WHERE version = '033';` trả 1 dòng (`033`).
+- `SELECT rolname, rolcanlogin, rolinherit, rolsuper, rolbypassrls FROM pg_roles WHERE rolname IN ('libetech_ops_observer', 'libetech_ops_observer_svc') ORDER BY 1;`
+
+## 2 · Đặt mật khẩu và tạo tệp cấu hình `ops-observe.env` (mode `0600`)
+
+Migration `033` **không** đặt mật khẩu cho `libetech_ops_observer_svc`. Người vận hành đặt mật khẩu ngẫu nhiên ngoài repo:
+
+```sql
+ALTER ROLE libetech_ops_observer_svc WITH PASSWORD '<mật khẩu ngẫu nhiên tạo tại chỗ>';
+```
+
+Tạo tệp `/home/iptech/.local/share/libetech-ai-os/config/ops-observe.env` với quyền `0600` (chỉ chủ sở hữu `iptech` đọc được):
+
+```bash
+OPS_OBSERVER_DATABASE_URL=postgresql://libetech_ops_observer_svc:<password>@127.0.0.1:5547/libetech_ai_os
+LIBETECH_TENANT_ID=<UUID tenant>
+OPS_GATEWAY_UNIT=hermes-gateway.service
+OPS_OUTBOX_UNIT=libetech-ai-os-outbox
+OPS_REMINDERS_UNIT=libetech-ai-os-reminders
+OPS_EXPECTED_PLUGIN_VERSION=0.3.6
+OPS_EXPECTED_PROFILES=20
+OPS_GATEWAY_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/gateway-status.json
+OPS_PLUGIN_RUNTIME_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/plugin-runtime.json
+OPS_PLUGIN_DISK_MANIFEST=/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge/plugin.yaml
+OPS_BACKUP_DIR=/home/iptech/.local/share/libetech-ai-os/backups
+OPS_BACKUP_VERIFY_RECEIPT=/home/iptech/.local/share/libetech-ai-os/backups/latest-restore-receipt.json
+```
+
+> Lưu ý: các tệp JSON runtime (`OPS_GATEWAY_STATUS_FILE`, `OPS_PLUGIN_RUNTIME_FILE`, `OPS_BACKUP_VERIFY_RECEIPT`) không được là symlink hay world-writable (`chmod 0600`), và phải mang `observedAt` mới (nếu tệp cũ quá 15 phút, màn hình tự động hiện «chưa đo», không bao giờ hiện xanh). Xem `docs/OPEN-QUESTIONS.md` OQ-67 và OQ-68 để xác nhận nguồn xuất JSON từ Hermes trên `d1-ai1`.
+
+## 3 · Thử `--dry-run` trước khi bật timer
+
+```bash
+set -a && source /home/iptech/.local/share/libetech-ai-os/config/ops-observe.env && set +a
+/home/iptech/.local/share/libetech-ai-os/node/bin/node --import tsx scripts/observe-ops.ts --dry-run
+```
+
+Xác nhận stdout chỉ in JSON tóm tắt (`event: "ops_observe_dry_run"`, `count`, `statuses`), không in chuỗi kết nối hay mã nhóm.
+
+## 4 · Cài và bật unit `systemd --user` (chỉ khi có phê duyệt)
+
+```bash
+install -m 0600 deploy/libetech-ai-os-ops-observe.service ~/.config/systemd/user/
+install -m 0600 deploy/libetech-ai-os-ops-observe.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now libetech-ai-os-ops-observe.timer
+```
+
+## 5 · Nghiệm thu vận hành trên máy chủ
+
+1. Mở `/ops/status` bằng tài khoản quản trị hoặc BoM Tech: xác nhận thấy trạng thái của 5 hạng mục (gateway, plugin đang nạp theo hồ sơ, outbox, nhắc đang tắt chủ đích, sao lưu gần nhất).
+2. Mở `/api/health`: xác nhận `selfReported: true`, `runtimeObserved: false`, `integrations.botWriteFlow` phản ánh đúng cấu hình thật (không còn viết cứng `not-connected`).
+3. Thử tắt timer quá 15 phút: màn hình `/ops/status` phải chuyển sang **«chưa đo»**, không hiện xanh.
+4. Nếu một hồ sơ nạp bản plugin cũ (ví dụ `0.3.2` trong khi kỳ vọng `0.3.6`): màn hình phải hiện **cảnh báo lệch bản**, không hiện xanh.
+
+## 6 · Quay lại
+
+- Tắt timer: `systemctl --user disable --now libetech-ai-os-ops-observe.timer`.
+- Giữ migration `033` và lịch sử `ops.observations` trên CSDL thật. Tệp `migrations/rollback/033_ops_observations.sql` chỉ dùng cho bản thử trắng (từ chối khi đã có dòng trong `ops.observations` hoặc có migration sau `033`).

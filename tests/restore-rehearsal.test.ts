@@ -19,7 +19,7 @@ const CONTAINER=process.env.SLICE1_PG_CONTAINER;
 const enabled=native&&Boolean(CONTAINER);
 const hex=(c:string)=>c.repeat(64);
 const SOURCES='[{"ref":"synthetic-source"}]';
-const APP_SCHEMAS=['public','identity','analytics','intelligence'];
+const APP_SCHEMAS=['public','identity','analytics','intelligence','ops'];
 const NUMBERING='source_event_revisions_thread_position',GUARD='draft_decisions_subject_order_guard';
 
 type Run={code:number;out:Buffer;err:string};

@@ -1,0 +1,15 @@
+[Unit]
+Description=LibeTech AI OS operational status observer (single-table write-only login)
+After=network-online.target libetech-ai-os.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/iptech/.local/share/libetech-ai-os/app
+# OPS_OBSERVER_DATABASE_URL (libetech_ops_observer_svc), LIBETECH_TENANT_ID, OPS_EXPECTED_PLUGIN_VERSION, OPS_BACKUP_DIR, etc.; owner-only 0600 file made by the operator
+EnvironmentFile=/home/iptech/.local/share/libetech-ai-os/config/ops-observe.env
+ExecStart=/home/iptech/.local/share/libetech-ai-os/node/bin/node --import tsx scripts/observe-ops.ts
+TimeoutStartSec=45
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077
