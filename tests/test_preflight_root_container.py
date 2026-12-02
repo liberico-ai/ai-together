@@ -589,6 +589,23 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
                 self.assertNotIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", codes_bad)
                 self.assertFalse(pinfo_bad["identity"]["privilege_dropped"])
 
+        # 5. V1d nit 1: deeply nested JSON causing RecursionError in parent json.loads -> IDENTITY-UNVERIFIED, no traceback
+        errs_rec: list[dict] = []
+        with mock.patch.object(pf, "_WORKER_BOOTSTRAP", "print('[' * 200000 + ']' * 200000)\n"):
+            pinfo_rec, _ = pf.check_plugins_and_backups(
+                scan_specs,
+                mode="install",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                backup_dirs=[self.backup_dir],
+                hermes_root=hr,
+                hermes_user=self.hermes_user,
+                errors=errs_rec,
+                warnings=[],
+            )
+        self.assertEqual([e["code"] for e in errs_rec], ["PREFLIGHT-HERMES-IDENTITY-UNVERIFIED"])
+        self.assertFalse(pinfo_rec["identity"]["privilege_dropped"])
+
     def test_root_relative_paths_from_root_only_0700_cwd(self):
         """V1c R2 Codex P2: from root-only 0700 cwd, relative ../ paths to iptech-readable dirs match absolute; unreadable targets still fail red."""
         hr = self.root / "codex-p2-hermes"
@@ -784,6 +801,7 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
             ("version-object", "obj['plugin_info']['discovered'][0]['version'] = {'bad': 1}", self.backup_dir),
             ("depth-bool", "obj['plugin_info']['discovered'][0]['depth'] = True", self.backup_dir),
             ("rel-scan-root-evasion", "obj['canonical_scan_roots'][0] = 'relative/bundled'", bak_in_b),
+            ("decoy-valid-abs-root-evasion", "obj['canonical_scan_roots'][0] = '/tmp/decoy-other-valid-dir'", bak_in_b),
         ):
             with self.subTest(codex_tamper=label):
                 errs_t: list[dict] = []
@@ -803,7 +821,7 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
                 self.assertIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes_t, f"{label}: errs={errs_t}")
                 self.assertFalse(pinfo_t["identity"]["privilege_dropped"])
                 self.assertEqual(pinfo_t["discovered"], [])
-                if label == "rel-scan-root-evasion":
+                if label in ("rel-scan-root-evasion", "decoy-valid-abs-root-evasion"):
                     self.assertIn("PREFLIGHT-BACKUP-INSIDE-SCAN-DIR", codes_t)
 
         # 2. Duplicate fixture: tampering duplicates[0]['copies'][0] = None MUST fail IDENTITY-UNVERIFIED with NO tainted duplicate in receipt
@@ -843,6 +861,38 @@ class PreflightRootIdentityContainerTests(unittest.TestCase):
         self.assertNotIn("PREFLIGHT-PLUGIN-DUPLICATE", codes_dup)
         self.assertEqual(pinfo_dup_bad["duplicates"], [])
         self.assertFalse(pinfo_dup_bad["identity"]["privilege_dropped"])
+
+    def test_root_p2_b_mode_0444_scan_roots_fail_scan_unreadable_not_worker_crash(self):
+        """V1d #2 (Claude Code P2-B): mode 0444 scan roots on Python 3.11/3.12/3.14 must report SCAN-DIR-UNREADABLE (never worker crash IDENTITY-UNVERIFIED)."""
+        for mode in ("install", "upgrade"):
+            for explicit in (False, True):
+                for loc in ("bundled-root", "user-root", "user-group"):
+                    with self.subTest(mode=mode, explicit=explicit, loc=loc):
+                        hr = self.root / f"p2b-0444-{mode}-{int(explicit)}-{loc}"
+                        bundled = hr / "hermes-agent/plugins"
+                        prof = hr / "profiles/libetech"
+                        u = prof / "plugins"
+                        write_plugin(bundled / "b-tool", name="b-tool", version="1.0", init_version=None)
+                        write_plugin(u / "u-tool", name="u-tool", version="1.0", init_version=None)
+                        write_plugin(u / "grp/g-tool", name="g-tool", version="1.0", init_version=None)
+                        if mode == "upgrade":
+                            write_plugin(u / "libetech-ai-os-bridge", version="0.3.6")
+                        self._chown_tree(hr)
+                        target = {"bundled-root": bundled, "user-root": u, "user-group": u / "grp"}[loc]
+                        extra = ["--plugin-scan-dir", str(bundled), "--plugin-scan-dir", str(u)] if explicit else None
+                        args, env = self._args(mode, hr, prof, extra)
+                        os.chmod(target, 0o444)
+                        try:
+                            code, data, out, err = run_preflight(args, env)
+                            self.assertEqual(code, 1, f"{mode}/{explicit}/{loc}: stdout={out} stderr={err}")
+                            self.assertEqual(err, "", f"{mode}/{explicit}/{loc}: unexpected stderr={err!r}")
+                            self.assertIsNotNone(data)
+                            codes = {e["code"] for e in data["errors"]}
+                            self.assertIn("PREFLIGHT-SCAN-DIR-UNREADABLE", codes, f"{mode}/{explicit}/{loc}: codes={codes}")
+                            self.assertNotIn("PREFLIGHT-HERMES-IDENTITY-UNVERIFIED", codes, f"worker crashed on Python <=3.12: {data['errors']}")
+                        finally:
+                            os.chmod(target, 0o755)
+                            shutil.rmtree(hr)
 
 
 if __name__ == "__main__":

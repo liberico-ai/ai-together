@@ -1278,10 +1278,12 @@ def _validate_worker_output(
             raise ValueError("malformed artifacts_in_scan item")
 
     raw_roots = data["canonical_scan_roots"]
+    expected_roots = [sd["realpath"] for sd in plugin_info["scan_dirs"]]
     if (
         not isinstance(raw_roots, list)
-        or len(raw_roots) != len(plugin_info["scan_dirs"])
+        or len(raw_roots) != len(expected_roots)
         or not all(_is_canonical_abs_path_str(p) for p in raw_roots)
+        or raw_roots != expected_roots
     ):
         raise ValueError("malformed canonical_scan_roots")
 
@@ -1441,7 +1443,7 @@ def _run_plugins_dropped_to_hermes(
             expected_groups=extra_groups,
             expected_precedence=precedence,
         )
-    except ValueError:
+    except (ValueError, RecursionError):
         add_error(
             errors,
             "PREFLIGHT-HERMES-IDENTITY-UNVERIFIED",
@@ -1668,10 +1670,10 @@ def _walk_plugin_scan_dir(
         name = child.name
         if is_skipped_plugin_dir(name):
             continue
-        is_symlink = child.is_symlink()
-
         try:
-            st = os.stat(child)
+            lst = os.lstat(child)
+            is_symlink = stat.S_ISLNK(lst.st_mode)
+            st = os.stat(child) if is_symlink else lst
         except OSError as exc:
             if BACKUP_ARTIFACT_RE.search(name):
                 artifacts.append({"path": str(child), "scan_dir": str(scan_root), "name": name})
@@ -1802,7 +1804,17 @@ def _record_plugin_manifest(
     init_path = plugin_dir / "__init__.py"
     code_ver: str | None = None
     sha_init: str | None = None
-    if init_path.is_file():
+    init_is_regular = False
+    try:
+        init_st = os.stat(init_path)
+        init_is_regular = stat.S_ISREG(init_st.st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        init_is_regular = False
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            add_error(errors, "PREFLIGHT-PLUGIN-FILE-UNREADABLE", "plugins", f"Cannot read plugin file: {init_path}")
+        init_is_regular = False
+    if init_is_regular:
         try:
             init_text = init_path.read_text(encoding="utf-8", errors="replace")
             sha_init = sha256_file(init_path)
@@ -2204,14 +2216,22 @@ def _systemd_dropin_dirs(unit_path: Path) -> list[Path]:
 
 def _parse_systemd_service(unit_path: Path) -> dict:
     """Parse [Service] User=/Group= including type, prefix, and unit .d/*.conf drop-ins. Fails closed on unreadable files."""
-    if unit_path.is_symlink() and os.path.realpath(unit_path) == "/dev/null":
+    try:
+        unit_lst = os.lstat(unit_path)
+    except OSError:
+        return {"masked": False, "unreadable": True, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
+    if stat.S_ISLNK(unit_lst.st_mode) and os.path.realpath(unit_path) == "/dev/null":
         return {"masked": True, "unreadable": False, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
 
     conf_by_name: dict[str, Path] = {}
     for dropin_dir in _systemd_dropin_dirs(unit_path):
         if not os.path.lexists(dropin_dir):
             continue
-        if not dropin_dir.is_dir():
+        try:
+            dropin_st = os.stat(dropin_dir)
+        except OSError:
+            return {"masked": False, "unreadable": True, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
+        if not stat.S_ISDIR(dropin_st.st_mode):
             return {"masked": False, "unreadable": True, "declared_user": None, "declared_group": None, "user_directive_seen": False, "group_directive_seen": False, "dropins": []}
         try:
             entries = sorted(os.listdir(dropin_dir))
@@ -2271,7 +2291,12 @@ def _list_unit_dir(unit_dir: Path, *, explicit: bool, scope: str, errors: list[d
         if explicit:
             add_error(errors, "PREFLIGHT-UNIT-DIR-MISSING", "units", f"Explicit {scope} unit directory does not exist: {unit_dir}")
         return []
-    if not unit_dir.is_dir():
+    try:
+        unit_dir_st = os.stat(unit_dir)
+    except OSError:
+        add_error(errors, "PREFLIGHT-UNIT-DIR-UNREADABLE", "units", f"Cannot access {scope} unit directory: {unit_dir}")
+        return []
+    if not stat.S_ISDIR(unit_dir_st.st_mode):
         add_error(errors, "PREFLIGHT-UNIT-DIR-UNREADABLE", "units", f"Unit path is not a directory ({scope}): {unit_dir}")
         return []
     try:
