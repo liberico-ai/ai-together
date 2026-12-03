@@ -1,7 +1,7 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Clock3, Database, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
-import type { EffectiveStatus, OpsStatusSnapshot } from '../server/ops-status';
+import type { BaseCheckView, EffectiveStatus, OpsStatusSnapshot, OverallOpsStatus, PluginProfileView } from '../server/ops-status';
 import { api } from './api';
 
 const vnTime = (iso: string | null) =>
@@ -33,6 +33,150 @@ const sizeText = (bytes: number | null) => {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
 
+function expireCheck<T extends BaseCheckView>(
+  check: T,
+  elapsedSec: number,
+  forceReason: string | null,
+  forceLabel: string,
+): T {
+  const effectiveAge = check.ageSeconds !== null ? check.ageSeconds + Math.max(0, elapsedSec) : null;
+  const expired = Boolean(forceReason) || (effectiveAge !== null && effectiveAge > check.maxAgeSeconds);
+  if (!expired) {
+    return effectiveAge !== check.ageSeconds ? { ...check, ageSeconds: effectiveAge } : check;
+  }
+  const reason = forceReason ?? `Dữ liệu trên trình duyệt đã quá ngưỡng ${check.maxAgeSeconds}s — chưa đo.`;
+  return {
+    ...check,
+    effectiveStatus: 'unmeasured',
+    label: forceLabel,
+    stale: true,
+    ageSeconds: effectiveAge,
+    reasons: check.reasons.includes(reason) ? check.reasons : [reason, ...check.reasons],
+  };
+}
+
+/**
+ * Pure client-side default-deny view derivation (B6):
+ * - Any refresh failure (e.g. HTTP 503) immediately clears stale green state -> «chưa đo» (isGreen=false).
+ * - A tab left open past `observationMaxAgeSeconds` (or individual check maxAgeSeconds) automatically
+ *   downgrades to «chưa đo» (isGreen=false) without waiting for a manual refresh.
+ */
+export function deriveClientOpsStatus(
+  snapshot: OpsStatusSnapshot,
+  nowMs: number,
+  refreshError: string | null = null,
+): OpsStatusSnapshot {
+  const evalMs = Date.parse(snapshot.evaluatedAt);
+  const maxAge = snapshot.thresholds.observationMaxAgeSeconds;
+  const skewTol = snapshot.thresholds.futureSkewToleranceSeconds;
+  const elapsedSec = Number.isNaN(evalMs) ? maxAge + 1 : Math.floor((nowMs - evalMs) / 1000);
+  const snapshotExpired = Number.isNaN(evalMs) || elapsedSec > maxAge || elapsedSec < -skewTol;
+
+  const hasRefreshError = Boolean(refreshError && refreshError.trim());
+  const forceReason = hasRefreshError
+    ? `Tải lại quan sát thất bại (${refreshError!.trim()}) — trạng thái xanh trước đó không còn hiệu lực.`
+    : snapshotExpired
+      ? `Dữ liệu trên trang đã quá ngưỡng ${maxAge}s — cần tải lại quan sát mới.`
+      : null;
+  const forceLabel = hasRefreshError ? 'chưa đo (tải lại lỗi)' : 'chưa đo (quá hạn)';
+
+  if (!hasRefreshError && !snapshotExpired && elapsedSec <= 0) {
+    return snapshot;
+  }
+
+  const gateway = expireCheck(snapshot.gateway, elapsedSec, forceReason, forceLabel);
+  const outbox = expireCheck(snapshot.outbox, elapsedSec, forceReason, forceLabel);
+  const reminders = expireCheck(snapshot.reminders, elapsedSec, forceReason, forceLabel);
+  const backup = expireCheck(snapshot.backup, elapsedSec, forceReason, forceLabel);
+  const profiles: PluginProfileView[] = snapshot.plugins.profiles.map(p =>
+    expireCheck(p, elapsedSec, forceReason, forceLabel),
+  );
+
+  let pluginsStatus: EffectiveStatus = 'unmeasured';
+  if (hasRefreshError || snapshotExpired) {
+    pluginsStatus = 'unmeasured';
+  } else if (profiles.some(p => p.effectiveStatus === 'error')) {
+    pluginsStatus = 'error';
+  } else if (profiles.some(p => p.effectiveStatus === 'warn')) {
+    pluginsStatus = 'warn';
+  } else if (profiles.some(p => p.effectiveStatus === 'unmeasured')) {
+    pluginsStatus = 'unmeasured';
+  } else if (profiles.length > 0 && profiles.every(p => p.effectiveStatus === 'ok')) {
+    pluginsStatus = 'ok';
+  }
+
+  const plugins = {
+    ...snapshot.plugins,
+    effectiveStatus: pluginsStatus,
+    label:
+      pluginsStatus === 'ok'
+        ? `Khớp bản đang nạp (${profiles.length} hồ sơ)`
+        : hasRefreshError || snapshotExpired
+          ? forceLabel
+          : snapshot.plugins.label,
+    profiles,
+    reasons: profiles.flatMap(p => p.reasons),
+  };
+
+  const statuses: EffectiveStatus[] = [
+    gateway.effectiveStatus,
+    plugins.effectiveStatus,
+    outbox.effectiveStatus,
+    reminders.effectiveStatus,
+    backup.effectiveStatus,
+  ];
+
+  let overallStatus: OverallOpsStatus = 'unmeasured';
+  if (hasRefreshError || snapshotExpired) {
+    overallStatus = 'unmeasured';
+  } else if (statuses.includes('error')) {
+    overallStatus = 'error';
+  } else if (statuses.includes('warn')) {
+    overallStatus = 'warn';
+  } else if (statuses.includes('unmeasured')) {
+    overallStatus = 'unmeasured';
+  } else if (
+    gateway.effectiveStatus === 'ok' &&
+    plugins.effectiveStatus === 'ok' &&
+    outbox.effectiveStatus === 'ok' &&
+    (reminders.effectiveStatus === 'ok' || reminders.effectiveStatus === 'disabled') &&
+    backup.effectiveStatus === 'ok'
+  ) {
+    overallStatus = 'ok';
+  }
+
+  const overallLabel = hasRefreshError
+    ? 'Chưa đo (tải lại quan sát thất bại — không giữ trạng thái xanh cũ)'
+    : snapshotExpired
+      ? 'Chưa đo đủ (dữ liệu trên trang đã quá ngưỡng làm mới)'
+      : overallStatus === 'ok'
+        ? 'Đạt ngưỡng quan sát'
+        : overallStatus === 'error'
+          ? 'Có lỗi vận hành cần xử lý'
+          : overallStatus === 'warn'
+            ? 'Có cảnh báo vận hành'
+            : 'Chưa đo đủ (chưa có hoặc quá hạn quan sát)';
+
+  const alerts = hasRefreshError
+    ? [forceReason!]
+    : snapshotExpired
+      ? [forceReason!]
+      : [...gateway.reasons, ...plugins.reasons, ...outbox.reasons, ...reminders.reasons, ...backup.reasons];
+
+  return {
+    ...snapshot,
+    overallStatus,
+    overallLabel,
+    isGreen: overallStatus === 'ok',
+    alerts,
+    gateway,
+    plugins,
+    outbox,
+    reminders,
+    backup,
+  };
+}
+
 function StatusTag({ status, label }: { status: EffectiveStatus; label: string }) {
   const tone =
     status === 'ok'
@@ -45,27 +189,40 @@ function StatusTag({ status, label }: { status: EffectiveStatus; label: string }
   return <span className={`tag ${tone}`}>{label}</span>;
 }
 
-export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
+export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; nowMs?: number }) {
   const [data, setData] = useState<OpsStatusSnapshot>(initial);
+  const [clientNowMs, setClientNowMs] = useState<number>(() => nowMs ?? Date.parse(initial.evaluatedAt));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (nowMs !== undefined) return;
+    setClientNowMs(Date.now());
+    const timer = window.setInterval(() => setClientNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [nowMs]);
 
   async function refresh() {
     setBusy(true);
     setError('');
     try {
-      setData(await api<OpsStatusSnapshot>('/api/ops/status'));
+      const fresh = await api<OpsStatusSnapshot>('/api/ops/status');
+      setData(fresh);
+      setClientNowMs(Date.parse(fresh.evaluatedAt));
     } catch (e) {
-      setError((e as Error).message);
+      setError((e as Error).message || 'Không tải lại được quan sát vận hành.');
+      setClientNowMs(Date.now());
     } finally {
       setBusy(false);
     }
   }
 
+  const view = deriveClientOpsStatus(data, nowMs ?? clientNowMs, error || null);
+
   const bannerClass =
-    data.overallStatus === 'ok'
+    view.overallStatus === 'ok'
       ? 'notice success'
-      : data.overallStatus === 'error'
+      : view.overallStatus === 'error'
         ? 'notice error'
         : 'notice warning';
 
@@ -77,7 +234,7 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
           <div className="eyebrow" style={{ marginTop: 12 }}>VẬN HÀNH › TRẠNG THÁI</div>
           <h1>Trạng thái vận hành</h1>
           <p className="muted">
-            Đọc trực tiếp từ bảng <code>ops.observations</code> (vai ghi chỉ-ghi-một-bảng). Số quá ngưỡng {Math.round(data.thresholds.observationMaxAgeSeconds / 60)} phút luôn hiện «chưa đo», không bao giờ hiện xanh.
+            Đọc trực tiếp từ bảng <code>ops.observations</code> (vai ghi chỉ-ghi-một-bảng). Số quá ngưỡng {Math.round(view.thresholds.observationMaxAgeSeconds / 60)} phút luôn hiện «chưa đo», không bao giờ hiện xanh.
           </p>
         </div>
         <button className="secondary" onClick={refresh} disabled={busy}>
@@ -93,20 +250,20 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
         </div>
       )}
 
-      <div className={bannerClass} role="status" data-overall-status={data.overallStatus} data-is-green={String(data.isGreen)}>
-        {data.overallStatus === 'ok' ? (
+      <div className={bannerClass} role="status" data-overall-status={view.overallStatus} data-is-green={String(view.isGreen)}>
+        {view.overallStatus === 'ok' ? (
           <CheckCircle2 size={20} />
-        ) : data.overallStatus === 'error' ? (
+        ) : view.overallStatus === 'error' ? (
           <ShieldAlert size={20} />
         ) : (
           <AlertTriangle size={20} />
         )}
         <div>
-          <strong>{data.overallLabel}</strong>
-          <div className="ops-meta">Đánh giá lúc {vnTime(data.evaluatedAt)} (giờ Việt Nam)</div>
-          {data.alerts.length > 0 && (
+          <strong>{view.overallLabel}</strong>
+          <div className="ops-meta">Đánh giá lúc {vnTime(view.evaluatedAt)} (giờ Việt Nam)</div>
+          {view.alerts.length > 0 && (
             <ul className="ops-alerts">
-              {data.alerts.map((msg, i) => (
+              {view.alerts.map((msg, i) => (
                 <li key={i}>{msg}</li>
               ))}
             </ul>
@@ -119,13 +276,13 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
         <article className="panel ops-card">
           <div className="ops-card-head">
             <h2><Activity size={16} /> Gateway Hermes</h2>
-            <StatusTag status={data.gateway.effectiveStatus} label={data.gateway.label} />
+            <StatusTag status={view.gateway.effectiveStatus} label={view.gateway.label} />
           </div>
           <dl>
-            <div><dt>Tiến trình</dt><dd>{data.gateway.stale || data.gateway.missing ? 'chưa đo' : data.gateway.processActive === true ? 'Đang chạy' : data.gateway.processActive === false ? 'Đã dừng' : 'chưa đo'} ({data.gateway.unitState ?? '—'})</dd></div>
-            <div><dt>Hồ sơ kết nối</dt><dd>{data.gateway.stale || data.gateway.missing || data.gateway.connectedProfiles === null ? 'chưa đo' : `${data.gateway.connectedProfiles}/${data.gateway.expectedProfiles ?? '?'}`}</dd></div>
-            <div><dt>Nguồn đo</dt><dd><code>{data.gateway.measurementSource ?? 'chưa đo'}</code></dd></div>
-            <div><dt>Lần quan sát</dt><dd>{vnTime(data.gateway.observedAt)} · {ageText(data.gateway.ageSeconds)}</dd></div>
+            <div><dt>Tiến trình</dt><dd>{view.gateway.stale || view.gateway.missing ? 'chưa đo' : view.gateway.processActive === true ? 'Đang chạy' : view.gateway.processActive === false ? 'Đã dừng' : 'chưa đo'} ({view.gateway.unitState ?? '—'})</dd></div>
+            <div><dt>Hồ sơ kết nối</dt><dd>{view.gateway.stale || view.gateway.missing || view.gateway.connectedProfiles === null ? 'chưa đo' : `${view.gateway.connectedProfiles}/${view.gateway.expectedProfiles ?? '?'}`}</dd></div>
+            <div><dt>Nguồn đo</dt><dd><code>{view.gateway.measurementSource ?? 'chưa đo'}</code></dd></div>
+            <div><dt>Lần quan sát</dt><dd>{vnTime(view.gateway.observedAt)} · {ageText(view.gateway.ageSeconds)}</dd></div>
           </dl>
         </article>
 
@@ -133,13 +290,13 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
         <article className="panel ops-card">
           <div className="ops-card-head">
             <h2><Clock3 size={16} /> Outbox Telegram</h2>
-            <StatusTag status={data.outbox.effectiveStatus} label={data.outbox.label} />
+            <StatusTag status={view.outbox.effectiveStatus} label={view.outbox.label} />
           </div>
           <dl>
-            <div><dt>Timer / Unit</dt><dd>{data.outbox.stale || data.outbox.missing ? 'chưa đo' : data.outbox.timerEnabled ? 'Đang bật' : data.outbox.timerEnabled === false ? 'Đang tắt' : 'chưa đo'} ({data.outbox.unitState ?? '—'})</dd></div>
-            <div><dt>Lần chạy gần nhất</dt><dd>{data.outbox.stale || data.outbox.missing ? 'chưa đo' : vnTime(data.outbox.lastRunAt)}</dd></div>
-            <div><dt>Mã thoát</dt><dd>{data.outbox.stale || data.outbox.missing || data.outbox.lastExitCode === null ? 'chưa đo' : String(data.outbox.lastExitCode)}</dd></div>
-            <div><dt>Lần quan sát</dt><dd>{vnTime(data.outbox.observedAt)} · {ageText(data.outbox.ageSeconds)}</dd></div>
+            <div><dt>Timer / Unit</dt><dd>{view.outbox.stale || view.outbox.missing ? 'chưa đo' : view.outbox.timerEnabled ? 'Đang bật' : view.outbox.timerEnabled === false ? 'Đang tắt' : 'chưa đo'} ({view.outbox.unitState ?? '—'})</dd></div>
+            <div><dt>Lần chạy gần nhất</dt><dd>{view.outbox.stale || view.outbox.missing ? 'chưa đo' : vnTime(view.outbox.lastRunAt)}</dd></div>
+            <div><dt>Mã thoát / Thư lỗi</dt><dd>{view.outbox.stale || view.outbox.missing ? 'chưa đo' : `exit=${view.outbox.lastExitCode === null ? 'chưa đo' : view.outbox.lastExitCode} · dead=${view.outbox.deadCount === null ? 'chưa đo' : view.outbox.deadCount} · uncertain=${view.outbox.uncertainCount === null ? 'chưa đo' : view.outbox.uncertainCount}`}</dd></div>
+            <div><dt>Lần quan sát</dt><dd>{vnTime(view.outbox.observedAt)} · {ageText(view.outbox.ageSeconds)}</dd></div>
           </dl>
         </article>
 
@@ -147,13 +304,13 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
         <article className="panel ops-card">
           <div className="ops-card-head">
             <h2><Clock3 size={16} /> Lịch nhắc (031)</h2>
-            <StatusTag status={data.reminders.effectiveStatus} label={data.reminders.label} />
+            <StatusTag status={view.reminders.effectiveStatus} label={view.reminders.label} />
           </div>
           <dl>
-            <div><dt>Trạng thái timer</dt><dd>{data.reminders.stale || data.reminders.missing ? 'chưa đo' : data.reminders.timerEnabled === false ? 'Đang tắt (chủ đích)' : data.reminders.timerEnabled ? 'Đang bật' : 'chưa đo'}</dd></div>
-            <div><dt>Lần chạy gần nhất</dt><dd>{data.reminders.stale || data.reminders.missing ? 'chưa đo' : data.reminders.lastRunAt ? vnTime(data.reminders.lastRunAt) : 'Chưa chạy'}</dd></div>
-            <div><dt>Đích đang bật</dt><dd>{data.reminders.stale || data.reminders.missing || data.reminders.enabledTargets === null ? 'chưa đo' : String(data.reminders.enabledTargets)}</dd></div>
-            <div><dt>Lần quan sát</dt><dd>{vnTime(data.reminders.observedAt)} · {ageText(data.reminders.ageSeconds)}</dd></div>
+            <div><dt>Trạng thái timer</dt><dd>{view.reminders.stale || view.reminders.missing ? 'chưa đo' : view.reminders.effectiveStatus === 'disabled' ? 'Đang tắt (chủ đích)' : view.reminders.timerEnabled ? 'Đang bật' : 'chưa cài / chưa đo'}</dd></div>
+            <div><dt>Lần chạy gần nhất</dt><dd>{view.reminders.stale || view.reminders.missing ? 'chưa đo' : view.reminders.lastRunAt ? vnTime(view.reminders.lastRunAt) : 'Chưa chạy'}</dd></div>
+            <div><dt>Đích đang bật</dt><dd>{view.reminders.stale || view.reminders.missing || view.reminders.enabledTargets === null ? 'chưa đo' : String(view.reminders.enabledTargets)}</dd></div>
+            <div><dt>Lần quan sát</dt><dd>{vnTime(view.reminders.observedAt)} · {ageText(view.reminders.ageSeconds)}</dd></div>
           </dl>
         </article>
 
@@ -161,14 +318,14 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
         <article className="panel ops-card">
           <div className="ops-card-head">
             <h2><Database size={16} /> Sao lưu gần nhất</h2>
-            <StatusTag status={data.backup.effectiveStatus} label={data.backup.label} />
+            <StatusTag status={view.backup.effectiveStatus} label={view.backup.label} />
           </div>
           <dl>
-            <div><dt>Thời điểm sao lưu</dt><dd>{data.backup.stale || data.backup.missing ? 'chưa đo' : vnTime(data.backup.lastBackupAt)}</dd></div>
-            <div><dt>Tên tệp</dt><dd><code>{data.backup.stale || data.backup.missing ? 'chưa đo' : (data.backup.archiveName ?? 'chưa đo')}</code></dd></div>
-            <div><dt>SHA-256</dt><dd><code className="doc-wrap">{data.backup.stale || data.backup.missing ? 'chưa đo' : (data.backup.archiveSha256 ?? 'chưa có SHA')}</code></dd></div>
-            <div><dt>Kích thước / Phục hồi thử</dt><dd>{data.backup.stale || data.backup.missing ? 'chưa đo' : `${sizeText(data.backup.sizeBytes)} · ${data.backup.restoreVerified === true ? `Đã diễn tập (${data.backup.matchedTables ?? '?'} bảng)` : data.backup.restoreVerified === false ? 'Diễn tập lỗi' : 'Chưa có biên nhận'}`}</dd></div>
-            <div><dt>Lần quan sát</dt><dd>{vnTime(data.backup.observedAt)} · {ageText(data.backup.ageSeconds)}</dd></div>
+            <div><dt>Thời điểm sao lưu</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : vnTime(view.backup.lastBackupAt)}</dd></div>
+            <div><dt>Tên tệp</dt><dd><code>{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveName ?? 'chưa đo')}</code></dd></div>
+            <div><dt>SHA-256</dt><dd><code className="doc-wrap">{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveSha256 ?? 'chưa có SHA')}</code></dd></div>
+            <div><dt>Kích thước / Phục hồi thử</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : `${sizeText(view.backup.sizeBytes)} · ${view.backup.restoreVerified === true ? `Đã diễn tập (${view.backup.matchedTables ?? '?'} bảng)` : view.backup.restoreVerified === false ? 'Diễn tập lỗi' : view.backup.shaVerified === true ? 'Đã khớp SHA nội dung' : 'Chưa xác minh'}`}</dd></div>
+            <div><dt>Lần quan sát</dt><dd>{vnTime(view.backup.observedAt)} · {ageText(view.backup.ageSeconds)}</dd></div>
           </dl>
         </article>
       </section>
@@ -180,12 +337,12 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
             <div className="eyebrow">CHỐNG LẶP SỰ CỐ 27–28/11</div>
             <h2>Phiên bản plugin ĐANG NẠP theo hồ sơ</h2>
           </div>
-          <StatusTag status={data.plugins.effectiveStatus} label={data.plugins.label} />
+          <StatusTag status={view.plugins.effectiveStatus} label={view.plugins.label} />
         </div>
         <p className="muted ops-note">
           Chỉ tính xanh khi có bằng chứng runtime của bản đang nạp khớp bản kỳ vọng và còn trong ngưỡng làm mới. Tệp trên đĩa khớp SHA hoặc <code>/api/health</code> không đủ để kết luận xanh.
         </p>
-        {data.plugins.profiles.length === 0 ? (
+        {view.plugins.profiles.length === 0 ? (
           <div className="empty"><p>Chưa có quan sát plugin đang nạp — trạng thái: <strong>chưa đo</strong>.</p></div>
         ) : (
           <div className="table-scroll">
@@ -203,11 +360,11 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
                 </tr>
               </thead>
               <tbody>
-                {data.plugins.profiles.map(p => (
+                {view.plugins.profiles.map(p => (
                   <tr key={p.targetKey}>
                     <td><strong>{p.profile}</strong></td>
                     <td><code>{p.pluginName}</code></td>
-                    <td><code>{p.stale ? 'chưa đo' : (p.loadedVersion ?? 'chưa đo')}</code></td>
+                    <td><code>{p.stale || p.missing ? 'chưa đo' : (p.loadedVersion ?? 'chưa đo')}</code></td>
                     <td><code>{p.expectedVersion ?? '—'}</code></td>
                     <td><code>{p.diskVersion ?? '—'}</code></td>
                     <td><code>{p.verificationMethod ?? 'none'}</code></td>
@@ -222,7 +379,7 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
       </section>
 
       {/* Self-reported web config (explicitly separated from observed runtime state) */}
-      {data.selfReportedWebConfig && (
+      {view.selfReportedWebConfig && (
         <section className="panel ops-section">
           <div className="panel-heading">
             <div>
@@ -232,11 +389,11 @@ export function OpsStatusView({ initial }: { initial: OpsStatusSnapshot }) {
             <span className="tag neutral"><ShieldCheck size={12} style={{ marginRight: 4 }} />Không phải bằng chứng runtime</span>
           </div>
           <dl>
-            <div><dt>Phiên bản web</dt><dd><code>{data.selfReportedWebConfig.version}</code></dd></div>
-            <div><dt>Lưu trữ</dt><dd><code>{data.selfReportedWebConfig.storage}</code></dd></div>
-            <div><dt>Cầu nối đọc/duyệt (bot)</dt><dd><code>{data.selfReportedWebConfig.integrations.bot}</code></dd></div>
-            <div><dt>Luồng ghi cầu nối (intake/outbox)</dt><dd><code>{data.selfReportedWebConfig.integrations.botWriteFlow}</code></dd></div>
-            <div><dt>Lịch nhắc</dt><dd><code>{data.selfReportedWebConfig.integrations.reminders}</code></dd></div>
+            <div><dt>Phiên bản web</dt><dd><code>{view.selfReportedWebConfig.version}</code></dd></div>
+            <div><dt>Lưu trữ</dt><dd><code>{view.selfReportedWebConfig.storage}</code></dd></div>
+            <div><dt>Cầu nối đọc/duyệt (bot)</dt><dd><code>{view.selfReportedWebConfig.integrations.bot}</code></dd></div>
+            <div><dt>Luồng ghi cầu nối (intake/outbox)</dt><dd><code>{view.selfReportedWebConfig.integrations.botWriteFlow}</code></dd></div>
+            <div><dt>Lịch nhắc</dt><dd><code>{view.selfReportedWebConfig.integrations.reminders}</code></dd></div>
           </dl>
         </section>
       )}

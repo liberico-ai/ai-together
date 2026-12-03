@@ -3,12 +3,15 @@
 -- Idempotent (safe to run twice). No CASCADE.
 -- Cluster-wide roles libetech_ops_observer and libetech_ops_observer_svc stay without any grants.
 BEGIN;
+-- A login that row level security binds would count 0 rows and drop history: with row_security off it errors instead.
+SET LOCAL row_security = off;
 
 DO $$ DECLARE n bigint; BEGIN
  IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > '033') THEN
   RAISE EXCEPTION 'Roll back the later migrations before 033.';
  END IF;
  IF to_regclass('ops.observations') IS NOT NULL THEN
+  EXECUTE 'LOCK TABLE ops.observations IN ACCESS EXCLUSIVE MODE';
   EXECUTE 'SELECT count(*) FROM ops.observations' INTO n;
   IF n > 0 THEN
    RAISE EXCEPTION 'ops.observations holds recorded history: 033 only goes forward once observations exist.';

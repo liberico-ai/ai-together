@@ -14,14 +14,21 @@ const expectedProfiles = Number.isInteger(expectedProfilesRaw) && expectedProfil
   ? expectedProfilesRaw
   : 20;
 
+const requiredPluginProfiles = (process.env.OPS_REQUIRED_PLUGIN_PROFILES ?? 'libetech')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
 const config: OpsCollectorConfig = {
   gatewayUnit: process.env.OPS_GATEWAY_UNIT ?? 'hermes-gateway.service',
   outboxUnit: process.env.OPS_OUTBOX_UNIT ?? 'libetech-ai-os-outbox',
   remindersUnit: process.env.OPS_REMINDERS_UNIT ?? 'libetech-ai-os-reminders',
-  expectedPluginVersion: process.env.OPS_EXPECTED_PLUGIN_VERSION ?? '0.3.6',
+  expectedPluginVersion: process.env.OPS_EXPECTED_PLUGIN_VERSION?.trim() || null,
   expectedProfiles,
+  requiredPluginProfiles: requiredPluginProfiles.length ? requiredPluginProfiles : ['libetech'],
   gatewayStatusFile: process.env.OPS_GATEWAY_STATUS_FILE || undefined,
   pluginRuntimeFile: process.env.OPS_PLUGIN_RUNTIME_FILE || undefined,
+  outboxStatusFile: process.env.OPS_OUTBOX_STATUS_FILE || undefined,
   backupDir: process.env.OPS_BACKUP_DIR || undefined,
   backupVerifyReceiptFile: process.env.OPS_BACKUP_VERIFY_RECEIPT || undefined,
   pluginDiskManifestPath: process.env.OPS_PLUGIN_DISK_MANIFEST || undefined,

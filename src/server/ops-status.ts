@@ -31,7 +31,7 @@ export type OpsThresholds = {
   remindersRunMaxAgeSeconds: number;
   /** Max age of latest PostgreSQL backup archive before warning (default 93600s = 26h). */
   backupMaxAgeSeconds: number;
-  /** Max allowed clock skew into the future for observed_at (default 60s). */
+  /** Max allowed clock skew into the future for observed_at vs DB created_at / now (default 60s). */
   futureSkewToleranceSeconds: number;
 };
 
@@ -42,6 +42,33 @@ export const DEFAULT_OPS_THRESHOLDS: OpsThresholds = {
   backupMaxAgeSeconds: 26 * 3600,
   futureSkewToleranceSeconds: 60,
 };
+
+export type OpsExpectations = {
+  /** Required plugin profile names that must be present & verified in the latest run (default: ['libetech']). */
+  requiredPluginProfiles: string[];
+  /** Optional expected gateway connected profile count from operator config. */
+  expectedGatewayProfiles?: number;
+};
+
+export const DEFAULT_OPS_EXPECTATIONS: OpsExpectations = {
+  requiredPluginProfiles: ['libetech'],
+};
+
+export function readOpsExpectationsFromEnv(): OpsExpectations {
+  const profilesRaw = (process.env.OPS_REQUIRED_PLUGIN_PROFILES ?? 'libetech')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  const expectedProfilesEnv = process.env.OPS_EXPECTED_PROFILES;
+  const parsedExpected = expectedProfilesEnv ? Number(expectedProfilesEnv) : NaN;
+  return {
+    requiredPluginProfiles: profilesRaw.length ? profilesRaw : ['libetech'],
+    expectedGatewayProfiles:
+      Number.isInteger(parsedExpected) && parsedExpected >= 1 && parsedExpected <= 1000
+        ? parsedExpected
+        : undefined,
+  };
+}
 
 export type BaseCheckView = {
   effectiveStatus: EffectiveStatus;
@@ -61,6 +88,7 @@ export type GatewayCheckView = BaseCheckView & {
   unitState: string | null;
   connectedProfiles: number | null;
   expectedProfiles: number | null;
+  reportedExpectedProfiles?: number | null;
   measurementSource: string | null;
   evidenceObservedAt: string | null;
 };
@@ -98,6 +126,7 @@ export type OutboxCheckView = BaseCheckView & {
 
 export type RemindersCheckView = BaseCheckView & {
   unitState: string | null;
+  loadState?: string | null;
   timerEnabled: boolean | null;
   enabledTargets: number | null;
   lastRunAt: string | null;
@@ -108,6 +137,7 @@ export type BackupCheckView = BaseCheckView & {
   lastBackupAt: string | null;
   archiveName: string | null;
   archiveSha256: string | null;
+  shaVerified?: boolean | null;
   sizeBytes: number | null;
   restoreVerifiedAt: string | null;
   restoreVerified: boolean | null;
@@ -116,6 +146,7 @@ export type BackupCheckView = BaseCheckView & {
 
 export type OpsStatusEvaluation = {
   evaluatedAt: string;
+  runId?: string | null;
   overallStatus: OverallOpsStatus;
   overallLabel: string;
   isGreen: boolean;
@@ -181,6 +212,113 @@ function freshnessOf(iso: string | null, nowMs: number, maxAgeSeconds: number, f
   return { ageSeconds: clamped, stale: clamped > maxAgeSeconds, futureSkew: false };
 }
 
+type RowClockCheck = {
+  ok: boolean;
+  createdAt: string | null;
+  observedAt: string | null;
+  ageSeconds: number | null;
+  stale: boolean;
+  skewed: boolean;
+  label: string;
+  reason: string | null;
+};
+
+/**
+ * Default-deny row clock validation:
+ * 1. Freshness is anchored on DB `created_at` (never collector's self-reported clock alone).
+ * 2. Any row with `observed_at > created_at + futureSkewToleranceSeconds` is rejected immediately.
+ * 3. Any row whose `created_at` or `observed_at` is stale/future relative to `nowMs` is rejected.
+ */
+function checkRowClock(row: ObservationRow, nowMs: number, t: OpsThresholds, itemLabel: string): RowClockCheck {
+  const createdAt = asIso(row.created_at);
+  const observedAt = asIso(row.observed_at);
+  if (!createdAt || !observedAt) {
+    return {
+      ok: false,
+      createdAt,
+      observedAt,
+      ageSeconds: null,
+      stale: true,
+      skewed: false,
+      label: 'chưa đo',
+      reason: `Quan sát ${itemLabel} thiếu mốc thời gian hợp lệ — chưa đo.`,
+    };
+  }
+  const createdMs = Date.parse(createdAt);
+  const observedMs = Date.parse(observedAt);
+  const skewVsDbSec = Math.floor((observedMs - createdMs) / 1000);
+  const ageFromDb = Math.max(0, Math.floor((nowMs - createdMs) / 1000));
+  if (skewVsDbSec > t.futureSkewToleranceSeconds) {
+    return {
+      ok: false,
+      createdAt,
+      observedAt,
+      ageSeconds: ageFromDb,
+      stale: true,
+      skewed: true,
+      label: 'chưa đo (lệch giờ)',
+      reason: `Quan sát ${itemLabel} có mốc observed_at lệch về tương lai so với giờ CSDL (+${skewVsDbSec}s > ${t.futureSkewToleranceSeconds}s) — bị loại, chưa đo.`,
+    };
+  }
+  const cf = freshnessOf(createdAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  if (cf.stale) {
+    return {
+      ok: false,
+      createdAt,
+      observedAt,
+      ageSeconds: cf.ageSeconds,
+      stale: true,
+      skewed: cf.futureSkew,
+      label: cf.futureSkew ? 'chưa đo (lệch giờ)' : 'chưa đo (quá hạn)',
+      reason: cf.futureSkew
+        ? `Mốc thời gian CSDL của ${itemLabel} lệch về tương lai — chưa đo.`
+        : `Quan sát ${itemLabel} đã quá ngưỡng ${t.observationMaxAgeSeconds}s (theo giờ CSDL) — chưa đo.`,
+    };
+  }
+  const of = freshnessOf(observedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  if (of.stale) {
+    return {
+      ok: false,
+      createdAt,
+      observedAt,
+      ageSeconds: cf.ageSeconds,
+      stale: true,
+      skewed: of.futureSkew,
+      label: of.futureSkew ? 'chưa đo (lệch giờ)' : 'chưa đo (quá hạn)',
+      reason: of.futureSkew
+        ? `Mốc observed_at của ${itemLabel} lệch về tương lai — chưa đo.`
+        : `Mốc observed_at của ${itemLabel} đã quá ngưỡng ${t.observationMaxAgeSeconds}s — chưa đo.`,
+    };
+  }
+  return {
+    ok: true,
+    createdAt,
+    observedAt,
+    ageSeconds: cf.ageSeconds,
+    stale: false,
+    skewed: false,
+    label: '',
+    reason: null,
+  };
+}
+
+function checkEvidenceClock(
+  evidenceIso: string | null,
+  createdAtIso: string,
+  nowMs: number,
+  maxAgeSeconds: number,
+  futureSkewSeconds: number,
+): { ok: boolean; missing: boolean; skewed: boolean; stale: boolean } {
+  if (!evidenceIso) return { ok: false, missing: true, skewed: false, stale: true };
+  const evMs = Date.parse(evidenceIso);
+  const createdMs = Date.parse(createdAtIso);
+  if (Math.floor((evMs - createdMs) / 1000) > futureSkewSeconds) {
+    return { ok: false, missing: false, skewed: true, stale: true };
+  }
+  const f = freshnessOf(evidenceIso, nowMs, maxAgeSeconds, futureSkewSeconds);
+  return { ok: !f.stale, missing: false, skewed: f.futureSkew, stale: f.stale };
+}
+
 function statusLabel(status: EffectiveStatus): string {
   switch (status) {
     case 'ok':
@@ -211,36 +349,43 @@ function baseMissing(maxAgeSeconds: number, message: string): BaseCheckView {
   };
 }
 
-function evaluateGateway(row: ObservationRow | undefined, nowMs: number, t: OpsThresholds): GatewayCheckView {
+function evaluateGateway(
+  row: ObservationRow | undefined,
+  nowMs: number,
+  t: OpsThresholds,
+  expectations: OpsExpectations,
+): GatewayCheckView {
   if (!row) {
     return {
-      ...baseMissing(t.observationMaxAgeSeconds, 'Chưa có quan sát gateway trong ops.observations.'),
+      ...baseMissing(t.observationMaxAgeSeconds, 'Thiếu quan sát gateway trong lần đo mới nhất.'),
       processActive: null,
       unitState: null,
       connectedProfiles: null,
       expectedProfiles: null,
+      reportedExpectedProfiles: null,
       measurementSource: null,
       evidenceObservedAt: null,
     };
   }
-  const observedAt = asIso(row.observed_at);
-  const f = freshnessOf(observedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const clk = checkRowClock(row, nowMs, t, 'gateway');
   const p = row.payload ?? {};
   const processActive = asBoolean(p.processActive);
   const unitState = asString(p.unitState);
+  const loadState = asString(p.loadState);
   const connectedProfiles = asNonNegInt(p.connectedProfiles);
   const expectedProfiles = asNonNegInt(p.expectedProfiles);
+  const reportedExpectedProfiles = asNonNegInt(p.reportedExpectedProfiles);
   const measurementSource = asString(p.measurementSource);
   const evidenceObservedAt = asIso(p.evidenceObservedAt);
   const reasons: string[] = [];
 
-  if (f.stale) {
-    reasons.push(f.futureSkew ? 'Mốc thời gian quan sát lệch về tương lai — chưa đo.' : `Quan sát gateway đã quá ngưỡng ${t.observationMaxAgeSeconds}s — chưa đo.`);
+  if (!clk.ok) {
+    reasons.push(clk.reason!);
     return {
       effectiveStatus: 'unmeasured',
-      label: 'chưa đo (quá hạn)',
-      observedAt,
-      ageSeconds: f.ageSeconds,
+      label: clk.label,
+      observedAt: clk.createdAt ?? clk.observedAt,
+      ageSeconds: clk.ageSeconds,
       maxAgeSeconds: t.observationMaxAgeSeconds,
       stale: true,
       missing: false,
@@ -251,43 +396,64 @@ function evaluateGateway(row: ObservationRow | undefined, nowMs: number, t: OpsT
       unitState,
       connectedProfiles,
       expectedProfiles,
+      reportedExpectedProfiles,
       measurementSource,
       evidenceObservedAt,
     };
   }
 
-  let effectiveStatus: EffectiveStatus = 'ok';
+  let effectiveStatus: EffectiveStatus = 'unmeasured';
   if (processActive === false || unitState === 'failed' || unitState === 'inactive' || row.status === 'error') {
     effectiveStatus = 'error';
     reasons.push(`Tiến trình gateway không hoạt động (${unitState ?? 'không rõ'}).`);
+  } else if (loadState === 'not-found' || unitState === 'not-found') {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Unit gateway chưa được cài đặt (LoadState=not-found) — chưa đo.');
   } else if (processActive !== true) {
     effectiveStatus = 'unmeasured';
     reasons.push('Chưa đo được trạng thái tiến trình gateway.');
   } else {
-    const inner = freshnessOf(evidenceObservedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+    const ev = checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
     if (connectedProfiles === null || expectedProfiles === null || expectedProfiles <= 0) {
       effectiveStatus = 'unmeasured';
-      reasons.push('Chưa đo được số hồ sơ kết nối thực tế trên gateway.');
-    } else if (inner.stale) {
+      reasons.push('Chưa đo được số hồ sơ kết nối thực tế trên gateway hoặc thiếu mẫu số kỳ vọng.');
+    } else if (ev.missing) {
       effectiveStatus = 'unmeasured';
-      reasons.push('Dữ liệu số hồ sơ kết nối từ nguồn gateway đã cũ — chưa đo.');
+      reasons.push('Bằng chứng gateway thiếu mốc thời gian observedAt do runtime sinh — chưa đo.');
+    } else if (!ev.ok) {
+      effectiveStatus = 'unmeasured';
+      reasons.push(ev.skewed ? 'Mốc thời gian bằng chứng gateway lệch tương lai — chưa đo.' : 'Dữ liệu số hồ sơ kết nối từ nguồn gateway đã cũ — chưa đo.');
+    } else if (
+      expectations.expectedGatewayProfiles !== undefined &&
+      expectedProfiles !== expectations.expectedGatewayProfiles
+    ) {
+      effectiveStatus = 'warn';
+      reasons.push(`Mẫu số hồ sơ gateway kỳ vọng không khớp cấu hình (${expectedProfiles} ≠ ${expectations.expectedGatewayProfiles}).`);
     } else if (connectedProfiles < expectedProfiles) {
       effectiveStatus = 'warn';
       reasons.push(`Số hồ sơ gateway kết nối thấp hơn kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
+    } else if (reportedExpectedProfiles !== null && reportedExpectedProfiles !== expectedProfiles) {
+      effectiveStatus = 'warn';
+      reasons.push(`Tệp nguồn gateway khai mẫu số ${reportedExpectedProfiles}, lệch cấu hình kỳ vọng ${expectedProfiles}.`);
     } else if (row.status === 'warn') {
       effectiveStatus = 'warn';
       reasons.push(row.summary || 'Gateway có cảnh báo.');
     } else if (row.status === 'unmeasured') {
       effectiveStatus = 'unmeasured';
       reasons.push(row.summary || 'Chưa đo đủ trạng thái gateway.');
+    } else if (row.status === 'ok') {
+      effectiveStatus = 'ok';
+    } else {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Trạng thái gateway không xác định — chưa đo.');
     }
   }
 
   return {
     effectiveStatus,
     label: effectiveStatus === 'ok' ? `Đang chạy (${connectedProfiles}/${expectedProfiles})` : statusLabel(effectiveStatus),
-    observedAt,
-    ageSeconds: f.ageSeconds,
+    observedAt: clk.createdAt,
+    ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
     stale: false,
     missing: false,
@@ -298,14 +464,14 @@ function evaluateGateway(row: ObservationRow | undefined, nowMs: number, t: OpsT
     unitState,
     connectedProfiles,
     expectedProfiles,
+    reportedExpectedProfiles,
     measurementSource,
     evidenceObservedAt,
   };
 }
 
 function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresholds): PluginProfileView {
-  const observedAt = asIso(row.observed_at);
-  const f = freshnessOf(observedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const clk = checkRowClock(row, nowMs, t, `plugin ${row.target_key}`);
   const p = row.payload ?? {};
   const profile = asString(p.profile) ?? row.target_key.replace(/^profile:/, '');
   const pluginName = asString(p.pluginName) ?? 'libetech-ai-os-bridge';
@@ -319,8 +485,8 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
   const versionMismatch = Boolean(loadedVersion && expectedVersion && loadedVersion !== expectedVersion);
   const reasons: string[] = [];
 
-  if (f.stale) {
-    reasons.push(`Quan sát plugin hồ sơ ${profile} đã quá ngưỡng ${t.observationMaxAgeSeconds}s — chưa đo.`);
+  if (!clk.ok) {
+    reasons.push(clk.reason!);
     return {
       targetKey: row.target_key,
       profile,
@@ -334,9 +500,9 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
       versionMismatch,
       evidenceObservedAt,
       effectiveStatus: 'unmeasured',
-      label: 'chưa đo (quá hạn)',
-      observedAt,
-      ageSeconds: f.ageSeconds,
+      label: clk.label,
+      observedAt: clk.createdAt ?? clk.observedAt,
+      ageSeconds: clk.ageSeconds,
       maxAgeSeconds: t.observationMaxAgeSeconds,
       stale: true,
       missing: false,
@@ -346,9 +512,9 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
     };
   }
 
-  let effectiveStatus: EffectiveStatus = 'ok';
+  let effectiveStatus: EffectiveStatus = 'unmeasured';
   const runtimeVerified = Boolean(verificationMethod && VERIFIED_RUNTIME_METHODS.has(verificationMethod));
-  const inner = freshnessOf(evidenceObservedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const ev = checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
 
   // Independently verify loaded runtime version (27-28/11 lesson: never trust collector's 'ok' or disk SHA alone!)
   if (versionMismatch) {
@@ -357,16 +523,22 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
     reasons.push(`Hồ sơ ${profile}: plugin ${pluginName} đang nạp bản ${loadedVersion}, lệch bản kỳ vọng ${expectedVersion}${splitNote}.`);
   }
   if (duplicateDetected) {
-    if (effectiveStatus === 'ok') effectiveStatus = 'warn';
+    effectiveStatus = 'warn';
     reasons.push(`Hồ sơ ${profile}: phát hiện bản sao trùng tên của ${pluginName} trong vùng quét runtime.`);
   }
   if (!versionMismatch && !duplicateDetected) {
-    if (!runtimeVerified || !loadedVersion || !expectedVersion) {
+    if (!expectedVersion) {
+      effectiveStatus = 'unmeasured';
+      reasons.push(`Hồ sơ ${profile}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`);
+    } else if (!runtimeVerified || !loadedVersion) {
       effectiveStatus = 'unmeasured';
       reasons.push(`Hồ sơ ${profile}: chưa đo được phiên bản đang nạp thực tế trong runtime (${verificationMethod ?? 'none'}; SHA đĩa và /api/health không đủ).`);
-    } else if (inner.stale) {
+    } else if (ev.missing) {
       effectiveStatus = 'unmeasured';
-      reasons.push(`Hồ sơ ${profile}: bằng chứng bản plugin đang nạp đã cũ — chưa đo.`);
+      reasons.push(`Hồ sơ ${profile}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`);
+    } else if (!ev.ok) {
+      effectiveStatus = 'unmeasured';
+      reasons.push(ev.skewed ? `Hồ sơ ${profile}: mốc thời gian bằng chứng plugin lệch tương lai — chưa đo.` : `Hồ sơ ${profile}: bằng chứng bản plugin đang nạp đã cũ — chưa đo.`);
     } else if (row.status === 'error') {
       effectiveStatus = 'error';
       reasons.push(row.summary || `Hồ sơ ${profile}: lỗi kiểm tra plugin runtime.`);
@@ -376,6 +548,11 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
     } else if (row.status === 'unmeasured') {
       effectiveStatus = 'unmeasured';
       reasons.push(row.summary || `Hồ sơ ${profile}: chưa đo plugin runtime.`);
+    } else if (row.status === 'ok') {
+      effectiveStatus = 'ok';
+    } else {
+      effectiveStatus = 'unmeasured';
+      reasons.push(`Hồ sơ ${profile}: trạng thái plugin không xác định — chưa đo.`);
     }
   }
 
@@ -400,8 +577,8 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
     evidenceObservedAt,
     effectiveStatus,
     label,
-    observedAt,
-    ageSeconds: f.ageSeconds,
+    observedAt: clk.createdAt,
+    ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
     stale: false,
     missing: false,
@@ -411,21 +588,52 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
   };
 }
 
-function evaluatePlugins(rows: ObservationRow[], nowMs: number, t: OpsThresholds): PluginsCheckView {
-  if (!rows.length) {
-    return {
-      effectiveStatus: 'unmeasured',
-      label: 'chưa đo',
-      profiles: [],
-      reasons: ['Chưa có quan sát phiên bản plugin đang nạp theo hồ sơ.'],
-    };
+function evaluatePlugins(
+  rows: ObservationRow[],
+  nowMs: number,
+  t: OpsThresholds,
+  requiredProfiles: string[],
+): PluginsCheckView {
+  const required = requiredProfiles.length ? requiredProfiles : ['libetech'];
+  const profiles = rows.map(r => evaluatePluginProfile(r, nowMs, t));
+  const seen = new Set(profiles.map(p => p.profile));
+
+  for (const reqProf of required) {
+    if (!seen.has(reqProf)) {
+      const msg = `Thiếu quan sát plugin runtime cho hồ sơ bắt buộc ${reqProf} trong lần đo mới nhất.`;
+      profiles.push({
+        targetKey: `profile:${reqProf}`,
+        profile: reqProf,
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: null,
+        expectedVersion: null,
+        diskVersion: null,
+        loadedPath: null,
+        verificationMethod: null,
+        duplicateDetected: false,
+        versionMismatch: false,
+        evidenceObservedAt: null,
+        effectiveStatus: 'unmeasured',
+        label: 'chưa đo (thiếu hồ sơ)',
+        observedAt: null,
+        ageSeconds: null,
+        maxAgeSeconds: t.observationMaxAgeSeconds,
+        stale: false,
+        missing: true,
+        collectorHost: null,
+        summary: msg,
+        reasons: [msg],
+      });
+    }
   }
-  const profiles = rows.map(r => evaluatePluginProfile(r, nowMs, t)).sort((a, b) => a.profile.localeCompare(b.profile));
+
+  profiles.sort((a, b) => a.profile.localeCompare(b.profile));
   const reasons = profiles.flatMap(p => p.reasons);
-  let effectiveStatus: EffectiveStatus = 'ok';
+  let effectiveStatus: EffectiveStatus = 'unmeasured';
   if (profiles.some(p => p.effectiveStatus === 'error')) effectiveStatus = 'error';
   else if (profiles.some(p => p.effectiveStatus === 'warn')) effectiveStatus = 'warn';
   else if (profiles.some(p => p.effectiveStatus === 'unmeasured')) effectiveStatus = 'unmeasured';
+  else if (profiles.length > 0 && profiles.every(p => p.effectiveStatus === 'ok')) effectiveStatus = 'ok';
 
   return {
     effectiveStatus,
@@ -438,7 +646,7 @@ function evaluatePlugins(rows: ObservationRow[], nowMs: number, t: OpsThresholds
 function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsThresholds): OutboxCheckView {
   if (!row) {
     return {
-      ...baseMissing(t.observationMaxAgeSeconds, 'Chưa có quan sát outbox trong ops.observations.'),
+      ...baseMissing(t.observationMaxAgeSeconds, 'Thiếu quan sát outbox trong lần đo mới nhất.'),
       unitState: null,
       timerEnabled: null,
       lastRunAt: null,
@@ -448,10 +656,10 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
       deadCount: null,
     };
   }
-  const observedAt = asIso(row.observed_at);
-  const f = freshnessOf(observedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const clk = checkRowClock(row, nowMs, t, 'outbox');
   const p = row.payload ?? {};
   const unitState = asString(p.unitState);
+  const loadState = asString(p.loadState);
   const timerEnabled = asBoolean(p.timerEnabled);
   const lastRunAt = asIso(p.lastRunAt);
   const lastExitCode = asInt(p.lastExitCode);
@@ -460,13 +668,13 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   const deadCount = asNonNegInt(p.deadCount);
   const reasons: string[] = [];
 
-  if (f.stale) {
-    reasons.push(`Quan sát outbox đã quá ngưỡng ${t.observationMaxAgeSeconds}s — chưa đo.`);
+  if (!clk.ok) {
+    reasons.push(clk.reason!);
     return {
       effectiveStatus: 'unmeasured',
-      label: 'chưa đo (quá hạn)',
-      observedAt,
-      ageSeconds: f.ageSeconds,
+      label: clk.label,
+      observedAt: clk.createdAt ?? clk.observedAt,
+      ageSeconds: clk.ageSeconds,
       maxAgeSeconds: t.observationMaxAgeSeconds,
       stale: true,
       missing: false,
@@ -483,33 +691,51 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     };
   }
 
-  let effectiveStatus: EffectiveStatus = 'ok';
+  let effectiveStatus: EffectiveStatus = 'unmeasured';
   const runFresh = freshnessOf(lastRunAt, nowMs, t.outboxRunMaxAgeSeconds, t.futureSkewToleranceSeconds);
   if (unitState === 'failed' || (lastExitCode !== null && lastExitCode !== 0) || row.status === 'error') {
     effectiveStatus = 'error';
     reasons.push(`Outbox chạy lỗi (unit=${unitState ?? 'không rõ'}, exit=${lastExitCode ?? 'không rõ'}).`);
+  } else if (loadState === 'not-found' || unitState === 'not-found') {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Unit outbox chưa được cài đặt (LoadState=not-found) — chưa đo.');
   } else if (timerEnabled === false) {
     effectiveStatus = 'warn';
     reasons.push('Timer outbox đang tắt.');
+  } else if (timerEnabled !== true) {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Chưa đo được trạng thái bật/tắt của timer outbox.');
   } else if (!lastRunAt || runFresh.stale) {
     effectiveStatus = 'warn';
     reasons.push('Lần chạy gần nhất của outbox không có hoặc đã quá ngưỡng làm mới.');
-  } else if ((deadCount ?? 0) > 0 || (uncertainCount ?? 0) > 0) {
+  } else if (lastExitCode !== 0) {
+    // Explicit positive exit code (0) is mandatory; null exit code NEVER passes as green.
+    effectiveStatus = 'unmeasured';
+    reasons.push('Outbox có mốc chạy mới nhưng thiếu mã thoát xác định (lastExitCode=null) — chưa đo.');
+  } else if ((deadCount !== null && deadCount > 0) || (uncertainCount !== null && uncertainCount > 0)) {
     effectiveStatus = 'warn';
-    reasons.push(`Outbox còn tin lỗi/chưa xác nhận (dead=${deadCount ?? 0}, uncertain=${uncertainCount ?? 0}).`);
+    reasons.push(`Outbox còn tin lỗi/chưa xác nhận (dead=${deadCount ?? 'chưa đo'}, uncertain=${uncertainCount ?? 'chưa đo'}).`);
+  } else if (deadCount === null || uncertainCount === null) {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Chưa đo được số thư chết/bất định (deadCount/uncertainCount=null) của outbox — chưa đo.');
   } else if (row.status === 'warn') {
     effectiveStatus = 'warn';
     reasons.push(row.summary || 'Outbox có cảnh báo.');
   } else if (row.status === 'unmeasured') {
     effectiveStatus = 'unmeasured';
     reasons.push(row.summary || 'Chưa đo được outbox.');
+  } else if (row.status === 'ok') {
+    effectiveStatus = 'ok';
+  } else {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Trạng thái outbox không xác định — chưa đo.');
   }
 
   return {
     effectiveStatus,
-    label: statusLabel(effectiveStatus),
-    observedAt,
-    ageSeconds: f.ageSeconds,
+    label: loadState === 'not-found' || unitState === 'not-found' ? 'chưa cài / chưa đo' : statusLabel(effectiveStatus),
+    observedAt: clk.createdAt,
+    ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
     stale: false,
     missing: false,
@@ -529,31 +755,32 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
 function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: OpsThresholds): RemindersCheckView {
   if (!row) {
     return {
-      ...baseMissing(t.observationMaxAgeSeconds, 'Chưa có quan sát lịch nhắc (031) trong ops.observations.'),
+      ...baseMissing(t.observationMaxAgeSeconds, 'Thiếu quan sát lịch nhắc (031) trong lần đo mới nhất.'),
       unitState: null,
+      loadState: null,
       timerEnabled: null,
       enabledTargets: null,
       lastRunAt: null,
       lastExitCode: null,
     };
   }
-  const observedAt = asIso(row.observed_at);
-  const f = freshnessOf(observedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const clk = checkRowClock(row, nowMs, t, 'lịch nhắc');
   const p = row.payload ?? {};
   const unitState = asString(p.unitState);
+  const loadState = asString(p.loadState);
   const timerEnabled = asBoolean(p.timerEnabled);
   const enabledTargets = asNonNegInt(p.enabledTargets);
   const lastRunAt = asIso(p.lastRunAt);
   const lastExitCode = asInt(p.lastExitCode);
   const reasons: string[] = [];
 
-  if (f.stale) {
-    reasons.push(`Quan sát lịch nhắc đã quá ngưỡng ${t.observationMaxAgeSeconds}s — chưa đo.`);
+  if (!clk.ok) {
+    reasons.push(clk.reason!);
     return {
       effectiveStatus: 'unmeasured',
-      label: 'chưa đo (quá hạn)',
-      observedAt,
-      ageSeconds: f.ageSeconds,
+      label: clk.label,
+      observedAt: clk.createdAt ?? clk.observedAt,
+      ageSeconds: clk.ageSeconds,
       maxAgeSeconds: t.observationMaxAgeSeconds,
       stale: true,
       missing: false,
@@ -561,6 +788,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
       summary: row.summary,
       reasons,
       unitState,
+      loadState,
       timerEnabled,
       enabledTargets,
       lastRunAt,
@@ -568,11 +796,15 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
     };
   }
 
-  let effectiveStatus: EffectiveStatus = 'disabled';
+  let effectiveStatus: EffectiveStatus = 'unmeasured';
+  const unitNotFound = loadState === 'not-found' || unitState === 'not-found';
   if (unitState === 'failed' || row.status === 'error') {
     effectiveStatus = 'error';
     reasons.push(`Unit lịch nhắc đang lỗi (${unitState ?? 'failed'}).`);
-  } else if (timerEnabled === false) {
+  } else if (unitNotFound) {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Unit lịch nhắc (031) chưa được cài đặt (LoadState=not-found) — chưa đo.');
+  } else if (timerEnabled === false && row.status !== 'unmeasured') {
     effectiveStatus = 'disabled';
   } else if (timerEnabled === true) {
     const runFresh = freshnessOf(lastRunAt, nowMs, t.remindersRunMaxAgeSeconds, t.futureSkewToleranceSeconds);
@@ -582,11 +814,20 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
     } else if (!lastRunAt || runFresh.stale) {
       effectiveStatus = 'warn';
       reasons.push('Lịch nhắc đang bật nhưng chưa thấy lần chạy mới trong ngưỡng.');
+    } else if (lastExitCode !== 0) {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Lịch nhắc đang bật nhưng thiếu mã thoát xác định (lastExitCode=null) — chưa đo.');
     } else if (row.status === 'warn') {
       effectiveStatus = 'warn';
       reasons.push(row.summary || 'Lịch nhắc có cảnh báo.');
-    } else {
+    } else if (row.status === 'unmeasured') {
+      effectiveStatus = 'unmeasured';
+      reasons.push(row.summary || 'Chưa đo được lịch nhắc.');
+    } else if (row.status === 'ok') {
       effectiveStatus = 'ok';
+    } else {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Trạng thái lịch nhắc không xác định — chưa đo.');
     }
   } else {
     effectiveStatus = 'unmeasured';
@@ -595,9 +836,9 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
 
   return {
     effectiveStatus,
-    label: statusLabel(effectiveStatus),
-    observedAt,
-    ageSeconds: f.ageSeconds,
+    label: unitNotFound ? 'chưa cài / chưa đo' : statusLabel(effectiveStatus),
+    observedAt: clk.createdAt,
+    ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
     stale: false,
     missing: false,
@@ -605,6 +846,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
     summary: row.summary,
     reasons,
     unitState,
+    loadState,
     timerEnabled,
     enabledTargets,
     lastRunAt,
@@ -615,36 +857,37 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
 function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsThresholds): BackupCheckView {
   if (!row) {
     return {
-      ...baseMissing(t.observationMaxAgeSeconds, 'Chưa có quan sát bản sao lưu gần nhất trong ops.observations.'),
+      ...baseMissing(t.observationMaxAgeSeconds, 'Thiếu quan sát bản sao lưu gần nhất trong lần đo mới nhất.'),
       lastBackupAt: null,
       archiveName: null,
       archiveSha256: null,
+      shaVerified: null,
       sizeBytes: null,
       restoreVerifiedAt: null,
       restoreVerified: null,
       matchedTables: null,
     };
   }
-  const observedAt = asIso(row.observed_at);
-  const f = freshnessOf(observedAt, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const clk = checkRowClock(row, nowMs, t, 'sao lưu');
   const p = row.payload ?? {};
   const lastBackupAt = asIso(p.lastBackupAt);
   const archiveName = asString(p.archiveName);
   const rawSha = asString(p.archiveSha256);
   const archiveSha256 = rawSha && SHA256_RE.test(rawSha) ? rawSha : null;
+  const shaVerified = asBoolean(p.shaVerified);
   const sizeBytes = asNonNegInt(p.sizeBytes);
   const restoreVerifiedAt = asIso(p.restoreVerifiedAt);
   const restoreVerified = asBoolean(p.restoreVerified);
   const matchedTables = asNonNegInt(p.matchedTables);
   const reasons: string[] = [];
 
-  if (f.stale) {
-    reasons.push(`Quan sát sao lưu đã quá ngưỡng ${t.observationMaxAgeSeconds}s — chưa đo.`);
+  if (!clk.ok) {
+    reasons.push(clk.reason!);
     return {
       effectiveStatus: 'unmeasured',
-      label: 'chưa đo (quá hạn)',
-      observedAt,
-      ageSeconds: f.ageSeconds,
+      label: clk.label,
+      observedAt: clk.createdAt ?? clk.observedAt,
+      ageSeconds: clk.ageSeconds,
       maxAgeSeconds: t.observationMaxAgeSeconds,
       stale: true,
       missing: false,
@@ -654,6 +897,7 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
       lastBackupAt,
       archiveName,
       archiveSha256,
+      shaVerified,
       sizeBytes,
       restoreVerifiedAt,
       restoreVerified,
@@ -661,7 +905,7 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     };
   }
 
-  let effectiveStatus: EffectiveStatus = 'ok';
+  let effectiveStatus: EffectiveStatus = 'unmeasured';
   const backupFresh = freshnessOf(lastBackupAt, nowMs, t.backupMaxAgeSeconds, t.futureSkewToleranceSeconds);
   if (row.status === 'error') {
     effectiveStatus = 'error';
@@ -669,28 +913,42 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   } else if (!lastBackupAt || !archiveName) {
     effectiveStatus = 'unmeasured';
     reasons.push('Chưa thấy bản sao lưu CSDL gần nhất.');
+  } else if (sizeBytes === null || sizeBytes <= 0) {
+    effectiveStatus = 'warn';
+    reasons.push('Bản sao lưu rỗng (0 byte) hoặc thiếu kích thước hợp lệ.');
   } else if (backupFresh.stale) {
     effectiveStatus = 'warn';
     reasons.push('Bản sao lưu gần nhất đã quá ngưỡng 26 giờ.');
   } else if (!archiveSha256) {
     effectiveStatus = 'warn';
     reasons.push('Bản sao lưu thiếu SHA-256 hợp lệ.');
+  } else if (shaVerified === false) {
+    effectiveStatus = 'warn';
+    reasons.push('SHA-256 thực tế của bản sao lưu không khớp tệp .sha256 đi kèm.');
   } else if (restoreVerified === false && restoreVerifiedAt !== null) {
     effectiveStatus = 'warn';
     reasons.push('Biên nhận phục hồi thử gần nhất không đạt.');
+  } else if (shaVerified !== true && restoreVerified !== true) {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Bản sao lưu chưa được xác minh SHA-256 nội dung hoặc chưa có biên nhận phục hồi thử khớp SHA — chưa đo.');
   } else if (row.status === 'warn') {
     effectiveStatus = 'warn';
     reasons.push(row.summary || 'Sao lưu có cảnh báo.');
   } else if (row.status === 'unmeasured') {
     effectiveStatus = 'unmeasured';
     reasons.push(row.summary || 'Chưa đo đủ thông tin sao lưu.');
+  } else if (row.status === 'ok') {
+    effectiveStatus = 'ok';
+  } else {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Trạng thái sao lưu không xác định — chưa đo.');
   }
 
   return {
     effectiveStatus,
     label: statusLabel(effectiveStatus),
-    observedAt,
-    ageSeconds: f.ageSeconds,
+    observedAt: clk.createdAt,
+    ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
     stale: false,
     missing: false,
@@ -700,6 +958,7 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     lastBackupAt,
     archiveName,
     archiveSha256,
+    shaVerified,
     sizeBytes,
     restoreVerifiedAt,
     restoreVerified,
@@ -708,40 +967,42 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
 }
 
 /**
- * Pure server-side evaluation of latest observation rows.
- * Never trusts collector status blindly: enforces staleness («chưa đo»),
- * loaded plugin version verification (27-28/11 lesson), and fail-closed overall status.
+ * Pure server-side default-deny evaluation of the SINGLE LATEST observation run (chosen by DB `created_at`).
+ * Green (`isGreen = true`) requires every mandatory item present in that latest run, fresh by DB clock,
+ * non-skewed, with positive runtime evidence matching operator configuration.
  */
 export function evaluateOpsStatus(
   rows: ObservationRow[],
   now: Date = new Date(),
   thresholds: OpsThresholds = DEFAULT_OPS_THRESHOLDS,
+  expectations: OpsExpectations = DEFAULT_OPS_EXPECTATIONS,
 ): OpsStatusEvaluation {
   const nowMs = now.getTime();
-  // Deduplicate to latest row per (kind, target_key) by observed_at DESC, created_at DESC, id DESC
-  const latest = new Map<string, ObservationRow>();
-  const sorted = [...rows].sort((a, b) => {
-    const oa = Date.parse(asIso(a.observed_at) ?? '') || 0;
-    const ob = Date.parse(asIso(b.observed_at) ?? '') || 0;
-    if (ob !== oa) return ob - oa;
+  // Select the single latest run_id strictly by DB created_at DESC, id DESC (never collector observed_at!)
+  const sortedByDbClock = [...rows].sort((a, b) => {
     const ca = Date.parse(asIso(a.created_at) ?? '') || 0;
     const cb = Date.parse(asIso(b.created_at) ?? '') || 0;
     if (cb !== ca) return cb - ca;
     return b.id.localeCompare(a.id);
   });
-  for (const r of sorted) {
+
+  const latestRunId = sortedByDbClock[0]?.run_id ?? null;
+  const runRows = latestRunId ? sortedByDbClock.filter(r => r.run_id === latestRunId) : [];
+
+  const latest = new Map<string, ObservationRow>();
+  for (const r of runRows) {
     const k = `${r.kind}::${r.target_key}`;
     if (!latest.has(k)) latest.set(k, r);
   }
 
   const pickSingle = (kind: ObservationKind) => {
-    for (const r of latest.values()) if (r.kind === kind) return r;
-    return undefined;
+    const matches = [...latest.values()].filter(r => r.kind === kind);
+    return matches[0];
   };
   const pluginRows = [...latest.values()].filter(r => r.kind === 'plugin_runtime');
 
-  const gateway = evaluateGateway(pickSingle('gateway'), nowMs, thresholds);
-  const plugins = evaluatePlugins(pluginRows, nowMs, thresholds);
+  const gateway = evaluateGateway(pickSingle('gateway'), nowMs, thresholds, expectations);
+  const plugins = evaluatePlugins(pluginRows, nowMs, thresholds, expectations.requiredPluginProfiles);
   const outbox = evaluateOutbox(pickSingle('outbox'), nowMs, thresholds);
   const reminders = evaluateReminders(pickSingle('reminders'), nowMs, thresholds);
   const backup = evaluateBackup(pickSingle('backup'), nowMs, thresholds);
@@ -753,10 +1014,19 @@ export function evaluateOpsStatus(
     reminders.effectiveStatus,
     backup.effectiveStatus,
   ];
-  let overallStatus: OverallOpsStatus = 'ok';
+  let overallStatus: OverallOpsStatus = 'unmeasured';
   if (statuses.includes('error')) overallStatus = 'error';
   else if (statuses.includes('warn')) overallStatus = 'warn';
   else if (statuses.includes('unmeasured')) overallStatus = 'unmeasured';
+  else if (
+    gateway.effectiveStatus === 'ok' &&
+    plugins.effectiveStatus === 'ok' &&
+    outbox.effectiveStatus === 'ok' &&
+    (reminders.effectiveStatus === 'ok' || reminders.effectiveStatus === 'disabled') &&
+    backup.effectiveStatus === 'ok'
+  ) {
+    overallStatus = 'ok';
+  }
 
   const alerts = [
     ...gateway.reasons,
@@ -777,6 +1047,7 @@ export function evaluateOpsStatus(
 
   return {
     evaluatedAt: now.toISOString(),
+    runId: latestRunId,
     overallStatus,
     overallLabel,
     isGreen: overallStatus === 'ok',
@@ -795,7 +1066,7 @@ export class OpsStatusService {
 
   async snapshot(
     principal: Principal,
-    opts: { now?: Date; thresholds?: OpsThresholds } = {},
+    opts: { now?: Date; thresholds?: OpsThresholds; expectations?: OpsExpectations } = {},
   ): Promise<OpsStatusEvaluation> {
     if (!principal?.id || !principal.tenantId) {
       throw new AppError('UNAUTHENTICATED', 'Cần đăng nhập để xem trạng thái vận hành.', 401);
@@ -804,20 +1075,37 @@ export class OpsStatusService {
       throw new AppError('FORBIDDEN', 'Cần quyền quản trị tài khoản hoặc BoM Tech để xem trạng thái vận hành.', 403);
     }
 
-    const rows = await this.db.transaction(async tx => {
+    const { dbNow, rows } = await this.db.transaction(async tx => {
       await tx.query('SET LOCAL ROLE libetech_runtime');
       await tx.query("SELECT set_config('app.tenant_id', $1, true)", [principal.tenantId]);
+      const nowRes = await tx.query<{ db_now: Date | string }>('SELECT now() AS db_now');
       const result = await tx.query<ObservationRow>(
-        `SELECT DISTINCT ON (kind, target_key)
-           id, observed_at, created_at, collector_host, collector_version, run_id, kind, target_key, status, summary, payload
-         FROM ops.observations
-         WHERE tenant_id = $1
-         ORDER BY kind, target_key, observed_at DESC, created_at DESC, id DESC`,
+        `WITH latest_run AS (
+           SELECT run_id
+           FROM ops.observations
+           WHERE tenant_id = $1
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1
+         )
+         SELECT o.id, o.observed_at, o.created_at, o.collector_host, o.collector_version,
+                o.run_id, o.kind, o.target_key, o.status, o.summary, o.payload
+         FROM ops.observations o
+         JOIN latest_run lr ON lr.run_id = o.run_id
+         WHERE o.tenant_id = $1
+         ORDER BY o.kind, o.target_key, o.created_at DESC, o.id DESC`,
         [principal.tenantId],
       );
-      return result.rows;
+      return {
+        dbNow: new Date(nowRes.rows[0].db_now),
+        rows: result.rows,
+      };
     });
 
-    return evaluateOpsStatus(rows, opts.now ?? new Date(), opts.thresholds ?? DEFAULT_OPS_THRESHOLDS);
+    return evaluateOpsStatus(
+      rows,
+      opts.now ?? dbNow,
+      opts.thresholds ?? DEFAULT_OPS_THRESHOLDS,
+      opts.expectations ?? readOpsExpectationsFromEnv(),
+    );
   }
 }

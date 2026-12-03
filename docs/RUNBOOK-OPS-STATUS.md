@@ -41,16 +41,22 @@ LIBETECH_TENANT_ID=<UUID tenant>
 OPS_GATEWAY_UNIT=hermes-gateway.service
 OPS_OUTBOX_UNIT=libetech-ai-os-outbox
 OPS_REMINDERS_UNIT=libetech-ai-os-reminders
-OPS_EXPECTED_PLUGIN_VERSION=0.3.6
+OPS_EXPECTED_PLUGIN_VERSION=<phiên bản plugin lấy từ manifest bản phát hành — bắt buộc khai, không có mặc định>
 OPS_EXPECTED_PROFILES=20
+OPS_REQUIRED_PLUGIN_PROFILES=libetech
 OPS_GATEWAY_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/gateway-status.json
 OPS_PLUGIN_RUNTIME_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/plugin-runtime.json
+OPS_OUTBOX_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/outbox-status.json
 OPS_PLUGIN_DISK_MANIFEST=/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge/plugin.yaml
 OPS_BACKUP_DIR=/home/iptech/.local/share/libetech-ai-os/backups
 OPS_BACKUP_VERIFY_RECEIPT=/home/iptech/.local/share/libetech-ai-os/backups/latest-restore-receipt.json
 ```
 
-> Lưu ý: các tệp JSON runtime (`OPS_GATEWAY_STATUS_FILE`, `OPS_PLUGIN_RUNTIME_FILE`, `OPS_BACKUP_VERIFY_RECEIPT`) không được là symlink hay world-writable (`chmod 0600`), và phải mang `observedAt` mới (nếu tệp cũ quá 15 phút, màn hình tự động hiện «chưa đo», không bao giờ hiện xanh). Xem `docs/OPEN-QUESTIONS.md` OQ-67 và OQ-68 để xác nhận nguồn xuất JSON từ Hermes trên `d1-ai1`.
+> Lưu ý:
+> - **Mặc định từ chối xanh:** mọi đánh giá chỉ lấy trên **lần đo mới nhất** (`run_id` có `created_at` mới nhất theo giờ CSDL); các tệp JSON runtime (`OPS_GATEWAY_STATUS_FILE`, `OPS_PLUGIN_RUNTIME_FILE`, `OPS_OUTBOX_STATUS_FILE`, `OPS_BACKUP_VERIFY_RECEIPT`) không được là symlink hay world-writable (`chmod 0600`), và **bắt buộc** mang `observedAt` do runtime sinh (không dùng giờ sửa tệp `mtime`).
+> - **Mẫu số gateway và bản plugin kỳ vọng:** mẫu số `OPS_EXPECTED_PROFILES` chỉ lấy từ cấu hình người vận hành (tệp nguồn không thể tự hạ mẫu số); `OPS_EXPECTED_PLUGIN_VERSION` không có mặc định viết cứng — thiếu sẽ báo «chưa đo».
+> - **Sao lưu:** bộ thu thập tự băm SHA-256 theo luồng (trần mặc định 512 MiB) để đối chiếu với tệp `.sha256` đi kèm và từ chối tệp `0` byte hoặc lệch SHA; với tệp vượt trần, chỉ xanh khi có biên nhận phục hồi thử khớp `archiveName` và `archiveSha256`.
+> - Xem `docs/OPEN-QUESTIONS.md` OQ-67 và OQ-68 để xác nhận nguồn xuất JSON từ Hermes trên `d1-ai1`.
 
 ## 3 · Thử `--dry-run` trước khi bật timer
 
@@ -77,7 +83,8 @@ systemctl --user enable --now libetech-ai-os-ops-observe.timer
 3. Thử tắt timer quá 15 phút: màn hình `/ops/status` phải chuyển sang **«chưa đo»**, không hiện xanh.
 4. Nếu một hồ sơ nạp bản plugin cũ (ví dụ `0.3.2` trong khi kỳ vọng `0.3.6`): màn hình phải hiện **cảnh báo lệch bản**, không hiện xanh.
 
-## 6 · Quay lại
+## 6 · Quay lại và phục hồi bản sao lưu trước 033
 
-- Tắt timer: `systemctl --user disable --now libetech-ai-os-ops-observe.timer`.
-- Giữ migration `033` và lịch sử `ops.observations` trên CSDL thật. Tệp `migrations/rollback/033_ops_observations.sql` chỉ dùng cho bản thử trắng (từ chối khi đã có dòng trong `ops.observations` hoặc có migration sau `033`).
+- **Tắt timer:** `systemctl --user disable --now libetech-ai-os-ops-observe.timer`.
+- **Giữ migration `033` và lịch sử `ops.observations` trên CSDL thật.** Tệp `migrations/rollback/033_ops_observations.sql` chỉ dùng cho bản thử trắng (đặt `SET LOCAL row_security = off`, khoá bảng `ACCESS EXCLUSIVE`, từ chối khi đã có dòng trong `ops.observations`, khi có migration sau `033`, hoặc khi chạy bằng vai chủ bảng không có `BYPASSRLS`).
+- **Phục hồi từ bản sao lưu cũ (`001`–`032`) sau khi gói đã có `033`:** theo hợp đồng có sẵn trong `docs/RUNBOOK-RESTORE-AFTER-023.md` §3.1 và `deploy/restore-plan.py` (tương tự bản lưu trước `024`/`031`), `restore-plan.py` từ chối nạp thẳng bản lưu `001`–`032` vào đích đã áp `033` vì thiếu bảng `ops.observations`. Đường phục hồi đúng: tạo CSDL đích chỉ với migration `001`–`032`, chạy các bước kiểm và nạp (`restore-plan.py`, `pre-restore.sql`, `pg_restore`, `post-restore.sql`), sau đó mới áp `migrations/033_ops_observations.sql` lên tiếp. Xem thêm `docs/OPEN-QUESTIONS.md` OQ-69.

@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS ops.observations (
 
 CREATE INDEX IF NOT EXISTS idx_ops_observations_latest ON ops.observations(tenant_id, kind, target_key, observed_at DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ops_observations_created ON ops.observations(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ops_observations_tenant_created ON ops.observations(tenant_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ops_observations_run ON ops.observations(tenant_id, run_id);
 
 DROP TRIGGER IF EXISTS immutable_history ON ops.observations;

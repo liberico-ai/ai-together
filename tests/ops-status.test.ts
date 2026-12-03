@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
@@ -164,6 +164,7 @@ function healthyBundle(observedAt: string, overrides: {
         lastBackupAt: overrides.backupLastAt !== undefined ? overrides.backupLastAt : observedAt,
         archiveName: 'libetech-20261203T000000Z.dump',
         archiveSha256: overrides.backupSha !== undefined ? overrides.backupSha : 'a'.repeat(64),
+        shaVerified: true,
         sizeBytes: 102400,
         restoreVerifiedAt: observedAt,
         restoreVerified: true,
@@ -521,15 +522,18 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
     expect(snap.backup.effectiveStatus).toBe('unmeasured');
   });
 
+  const dbNowMs = async () => Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+
   test('timer off: fresh healthy observations turn «chưa đo» (NOT green) once age exceeds threshold', async () => {
     const { OpsStatusService, DEFAULT_OPS_THRESHOLDS } = await import('../src/server/ops-status');
     const { writeOpsObservations } = await import('../src/server/ops-observer');
-    const observedAt = '2026-12-03T01:00:00.000Z';
+    const t0 = await dbNowMs();
+    const observedAt = new Date(t0).toISOString();
     await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt));
     const svc = new OpsStatusService(h.db);
 
     // Control: 2 minutes later -> GREEN (with reminders honestly disabled)
-    const fresh = await svc.snapshot(adminPrincipal, { now: new Date('2026-12-03T01:02:00.000Z') });
+    const fresh = await svc.snapshot(adminPrincipal, { now: new Date(t0 + 2 * 60 * 1000) });
     expect(fresh.overallStatus).toBe('ok');
     expect(fresh.isGreen).toBe(true);
     expect(fresh.gateway.effectiveStatus).toBe('ok');
@@ -538,8 +542,8 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
     expect(fresh.reminders.effectiveStatus).toBe('disabled');
     expect(fresh.backup.effectiveStatus).toBe('ok');
 
-    // Timer stopped: 15m + 1s later -> EVERY check becomes unmeasured («chưa đo»), NOT green!
-    const staleNow = new Date(Date.parse(observedAt) + (DEFAULT_OPS_THRESHOLDS.observationMaxAgeSeconds + 1) * 1000);
+    // Timer stopped: 15m + 5s later -> EVERY check becomes unmeasured («chưa đo»), NOT green!
+    const staleNow = new Date(t0 + (DEFAULT_OPS_THRESHOLDS.observationMaxAgeSeconds + 5) * 1000);
     const stale = await svc.snapshot(adminPrincipal, { now: staleNow });
     expect(stale.overallStatus).toBe('unmeasured');
     expect(stale.isGreen).toBe(false);
@@ -555,7 +559,8 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
   test('27-28/11 regression: loaded plugin 0.3.2 vs expected 0.3.6 triggers warning (NEVER green) even when disk is 0.3.6 and collector wrote status=ok', async () => {
     const { OpsStatusService } = await import('../src/server/ops-status');
     const { writeOpsObservations } = await import('../src/server/ops-observer');
-    const observedAt = '2026-12-03T01:00:00.000Z';
+    const t0 = await dbNowMs();
+    const observedAt = new Date(t0).toISOString();
     await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt, {
       pluginLoadedVersion: '0.3.2',
       pluginExpectedVersion: '0.3.6',
@@ -563,7 +568,7 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
       pluginMethod: 'runtime_probe',
     }));
     const svc = new OpsStatusService(h.db);
-    const snap = await svc.snapshot(bomPrincipal, { now: new Date('2026-12-03T01:01:00.000Z') });
+    const snap = await svc.snapshot(bomPrincipal, { now: new Date(t0 + 60 * 1000) });
     expect(snap.isGreen).toBe(false);
     expect(snap.overallStatus).toBe('warn');
     expect(snap.plugins.effectiveStatus).toBe('warn');
@@ -578,24 +583,26 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
   test('disk-only plugin check or stale evidenceObservedAt never yields green', async () => {
     const { OpsStatusService } = await import('../src/server/ops-status');
     const { writeOpsObservations } = await import('../src/server/ops-observer');
-    const observedAt = '2026-12-03T01:00:00.000Z';
+    const t0 = await dbNowMs();
+    const observedAt = new Date(t0).toISOString();
     await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt, {
       pluginLoadedVersion: null,
       pluginDiskVersion: '0.3.6',
       pluginMethod: 'disk_only',
     }));
     const svc = new OpsStatusService(h.db);
-    const diskOnly = await svc.snapshot(adminPrincipal, { now: new Date('2026-12-03T01:01:00.000Z') });
+    const diskOnly = await svc.snapshot(adminPrincipal, { now: new Date(t0 + 60 * 1000) });
     expect(diskOnly.isGreen).toBe(false);
     expect(diskOnly.plugins.effectiveStatus).toBe('unmeasured');
     expect(diskOnly.overallStatus).toBe('unmeasured');
 
     // Fresh row observed_at, but stale inner evidenceObservedAt (stale file recopied by timer)
     await h.reset();
-    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt, {
-      pluginEvidenceAt: '2026-12-03T00:10:00.000Z',
+    const t1 = await dbNowMs();
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(new Date(t1).toISOString(), {
+      pluginEvidenceAt: new Date(t1 - 50 * 60 * 1000).toISOString(),
     }));
-    const staleInner = await svc.snapshot(adminPrincipal, { now: new Date('2026-12-03T01:01:00.000Z') });
+    const staleInner = await svc.snapshot(adminPrincipal, { now: new Date(t1 + 60 * 1000) });
     expect(staleInner.isGreen).toBe(false);
     expect(staleInner.plugins.effectiveStatus).toBe('unmeasured');
   });
@@ -603,17 +610,19 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
   test('gateway degraded (18/20) warns; gateway inactive errors; neither is green', async () => {
     const { OpsStatusService } = await import('../src/server/ops-status');
     const { writeOpsObservations } = await import('../src/server/ops-observer');
-    const observedAt = '2026-12-03T01:00:00.000Z';
+    const t0 = await dbNowMs();
+    const observedAt = new Date(t0).toISOString();
     await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt, { gatewayConnected: 18, gatewayExpected: 20 }));
     const svc = new OpsStatusService(h.db);
-    const deg = await svc.snapshot(adminPrincipal, { now: new Date('2026-12-03T01:01:00.000Z') });
+    const deg = await svc.snapshot(adminPrincipal, { now: new Date(t0 + 60 * 1000) });
     expect(deg.isGreen).toBe(false);
     expect(deg.gateway.effectiveStatus).toBe('warn');
     expect(deg.overallStatus).toBe('warn');
 
     await h.reset();
-    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt, { gatewayActive: false, gatewayConnected: 0 }));
-    const down = await svc.snapshot(adminPrincipal, { now: new Date('2026-12-03T01:01:00.000Z') });
+    const t1 = await dbNowMs();
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(new Date(t1).toISOString(), { gatewayActive: false, gatewayConnected: 0 }));
+    const down = await svc.snapshot(adminPrincipal, { now: new Date(t1 + 60 * 1000) });
     expect(down.isGreen).toBe(false);
     expect(down.gateway.effectiveStatus).toBe('error');
     expect(down.overallStatus).toBe('error');
@@ -622,17 +631,17 @@ describe('V2-4 & V2-5: Staleness («chưa đo»), 0.3.2 mismatch alert, and auth
   test('unauthorized roles are denied (403) and tenants are strictly isolated', async () => {
     const { OpsStatusService } = await import('../src/server/ops-status');
     const { writeOpsObservations } = await import('../src/server/ops-observer');
-    const observedAt = '2026-12-03T01:00:00.000Z';
-    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(observedAt));
+    const t0 = await dbNowMs();
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(new Date(t0).toISOString()));
     const svc = new OpsStatusService(h.db);
 
     for (const p of [regularMember, viewerPrincipal, botPrincipal]) {
-      await expect(svc.snapshot(p, { now: new Date('2026-12-03T01:01:00.000Z') })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+      await expect(svc.snapshot(p, { now: new Date(t0 + 60 * 1000) })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
     }
 
     // Other tenant's admin sees ZERO rows from tenant 1
     const otherAdmin: Principal = { ...otherPrincipal, accountAdmin: true };
-    const otherSnap = await svc.snapshot(otherAdmin, { now: new Date('2026-12-03T01:01:00.000Z') });
+    const otherSnap = await svc.snapshot(otherAdmin, { now: new Date(t0 + 60 * 1000) });
     expect(otherSnap.overallStatus).toBe('unmeasured');
     expect(otherSnap.isGreen).toBe(false);
   });
@@ -698,12 +707,15 @@ describe('V2-6: Observer collector, secret scrubber, symlink guard, and systemd 
         duplicateDetected: true,
       }],
     }), { mode: 0o600 });
-    await writeFile(bkFile, 'synthetic-archive-placeholder', { mode: 0o600 });
-    await writeFile(bkShaFile, `${'b'.repeat(64)}  libetech-20261203T000000Z.dump\n`, { mode: 0o600 });
+    const bkBytes = Buffer.from('synthetic-archive-placeholder');
+    const bkRealSha = createHash('sha256').update(bkBytes).digest('hex');
+    await writeFile(bkFile, bkBytes, { mode: 0o600 });
+    await utimes(bkFile, now, now);
+    await writeFile(bkShaFile, `${bkRealSha}  libetech-20261203T000000Z.dump\n`, { mode: 0o600 });
     await writeFile(bkReceipt, JSON.stringify({
       verifiedAt: now.toISOString(),
       archiveName: 'libetech-20261203T000000Z.dump',
-      archiveSha256: 'b'.repeat(64),
+      archiveSha256: bkRealSha,
       passed: true,
       matchedTables: 38,
     }), { mode: 0o600 });
@@ -808,5 +820,405 @@ describe('V2-6: Observer collector, secret scrubber, symlink guard, and systemd 
     expect(svc).not.toMatch(/^\s*(User|Group)=/m);
     expect(tmr).toContain('Installed disabled');
     expect(tmr).toContain('Unit=libetech-ai-os-ops-observe.service');
+  });
+});
+
+describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
+  let tmpDir: string;
+  let h: Harness;
+
+  beforeAll(async () => {
+    tmpDir = await mkdtemp(path.join(tmpdir(), 'v2-r2-'));
+    h = await openHarness();
+  });
+
+  afterAll(async () => {
+    await h.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    await h.reset();
+    if (!h.native && (await h.operator.query<{ t: string | null }>("SELECT to_regclass('ops.observations')::text AS t")).rows[0]?.t) {
+      await h.operator.query('TRUNCATE ops.observations');
+    }
+  });
+
+  const toRows = (
+    obs: {
+      runId: string;
+      observedAt: string;
+      collectorHost: string;
+      collectorVersion: string;
+      kind: 'gateway' | 'plugin_runtime' | 'outbox' | 'reminders' | 'backup';
+      targetKey: string;
+      status: 'ok' | 'warn' | 'error' | 'disabled' | 'unmeasured';
+      summary: string;
+      payload: Record<string, unknown>;
+    }[],
+    createdAtIso?: string,
+  ) =>
+    obs.map(o => ({
+      id: randomUUID(),
+      observed_at: o.observedAt,
+      created_at: createdAtIso ?? o.observedAt,
+      collector_host: o.collectorHost,
+      collector_version: o.collectorVersion,
+      run_id: o.runId,
+      kind: o.kind,
+      target_key: o.targetKey,
+      status: o.status,
+      summary: o.summary,
+      payload: o.payload,
+    }));
+
+  test('B1: latest run missing an item (backup) cannot inherit previous run; non-libetech profile cannot substitute missing libetech', async () => {
+    const { evaluateOpsStatus, OpsStatusService } = await import('../src/server/ops-status');
+    const { writeOpsObservations } = await import('../src/server/ops-observer');
+
+    const t0 = new Date('2026-12-03T03:00:00.000Z');
+    const tRun1 = new Date(t0.getTime() - 10 * 60 * 1000).toISOString();
+    const tRun2 = new Date(t0.getTime() - 60 * 1000).toISOString();
+
+    // Pure evaluator: Run 1 complete & fresh, Run 2 missing backup -> MUST NOT be green
+    const run1 = toRows(healthyBundle(tRun1), tRun1);
+    const run2NoBackup = toRows(healthyBundle(tRun2).filter(o => o.kind !== 'backup'), tRun2);
+    const evMissingBackup = evaluateOpsStatus([...run1, ...run2NoBackup], t0);
+    expect(evMissingBackup.isGreen).toBe(false);
+    expect(evMissingBackup.overallStatus).toBe('unmeasured');
+    expect(evMissingBackup.backup.missing).toBe(true);
+    expect(evMissingBackup.backup.effectiveStatus).toBe('unmeasured');
+
+    // Pure evaluator: latest run has valid profile:other 0.3.6 but lacks required profile:libetech -> MUST NOT be green
+    const onlyOtherProfile = toRows(
+      healthyBundle(tRun2).map(o =>
+        o.kind === 'plugin_runtime'
+          ? { ...o, targetKey: 'profile:other', payload: { ...o.payload, profile: 'other' } }
+          : o,
+      ),
+      tRun2,
+    );
+    const evMissingLibetech = evaluateOpsStatus(onlyOtherProfile, t0);
+    expect(evMissingLibetech.isGreen).toBe(false);
+    expect(evMissingLibetech.plugins.effectiveStatus).toBe('unmeasured');
+    expect(evMissingLibetech.plugins.profiles.some(p => p.profile === 'libetech' && p.missing)).toBe(true);
+
+    // End-to-end DB query in OpsStatusService: older full run + newer run missing backup -> NOT green
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const r1Iso = new Date(dbNowMs - 60_000).toISOString();
+    const r2Iso = new Date(dbNowMs).toISOString();
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(r1Iso));
+    await new Promise(r => setTimeout(r, 25));
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(r2Iso).filter(o => o.kind !== 'backup'));
+    const svcSnap = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 5_000) });
+    expect(svcSnap.isGreen).toBe(false);
+    expect(svcSnap.backup.missing).toBe(true);
+  });
+
+  test('B2: future-skewed observed_at (> created_at + tolerance) is rejected as unmeasured and does not override or lock later real runs', async () => {
+    const { evaluateOpsStatus, OpsStatusService } = await import('../src/server/ops-status');
+    const { writeOpsObservations } = await import('../src/server/ops-observer');
+
+    const t0 = new Date('2026-12-03T03:00:00.000Z');
+    const tFuture31m = new Date(t0.getTime() + 31 * 60 * 1000).toISOString();
+    const tReal30m = new Date(t0.getTime() + 30 * 60 * 1000).toISOString();
+    const tEval30m30s = new Date(t0.getTime() + (30 * 60 + 30) * 1000);
+
+    // 1. Skewed run created at T0 with observed_at = T0+31m -> rejected immediately at T0+30s AND at T0+30m30s
+    const skewedRows = toRows(healthyBundle(tFuture31m), t0.toISOString());
+    const atStart = evaluateOpsStatus(skewedRows, new Date(t0.getTime() + 30_000));
+    expect(atStart.isGreen).toBe(false);
+    expect(atStart.overallStatus).toBe('unmeasured');
+
+    // 2. Skewed healthy run (created T0, observed T0+31m) + real failed run (created T0+30m) -> real failure wins (error, NOT green)
+    const realFailedRows = toRows(healthyBundle(tReal30m, { gatewayActive: false, gatewayConnected: 0 }), tReal30m);
+    const evSkewPlusFail = evaluateOpsStatus([...skewedRows, ...realFailedRows], tEval30m30s);
+    expect(evSkewPlusFail.isGreen).toBe(false);
+    expect(evSkewPlusFail.overallStatus).toBe('error');
+    expect(evSkewPlusFail.gateway.effectiveStatus).toBe('error');
+
+    // 3. Skewed run at T0 does NOT lock later healthy run at T0+5m
+    const tReal5m = new Date(t0.getTime() + 5 * 60 * 1000).toISOString();
+    const realHealthyRows = toRows(healthyBundle(tReal5m), tReal5m);
+    const evRecovered = evaluateOpsStatus([...skewedRows, ...realHealthyRows], new Date(t0.getTime() + (5 * 60 + 30) * 1000));
+    expect(evRecovered.isGreen).toBe(true);
+    expect(evRecovered.overallStatus).toBe('ok');
+
+    // 4. Real PG16 check: write skewed future observed_at run, then real healthy run -> later run by created_at is NOT locked
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const futureIso = new Date(dbNowMs + 31 * 60 * 1000).toISOString();
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(futureIso));
+    const snapWhileSkewed = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 10_000) });
+    expect(snapWhileSkewed.isGreen).toBe(false);
+    expect(snapWhileSkewed.overallStatus).toBe('unmeasured');
+
+    await new Promise(r => setTimeout(r, 25));
+    const realIso = new Date(dbNowMs + 1_000).toISOString();
+    await writeOpsObservations(h.operator, ids.tenant, healthyBundle(realIso));
+    const snapAfterReal = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 10_000) });
+    expect(snapAfterReal.isGreen).toBe(true);
+  });
+
+  test('B3: gateway source file reporting 5/5 or 1/1 while config expects 20 warns and NEVER turns green', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const now = new Date('2026-12-03T03:00:00.000Z');
+    const plFile = path.join(tmpDir, 'b3-plugins.json');
+    const bkDir = path.join(tmpDir, 'b3-backups');
+    const obFile = path.join(tmpDir, 'b3-outbox.json');
+    await mkdir(bkDir, { recursive: true });
+    const dumpBytes = Buffer.alloc(4096, 7);
+    const dumpSha = createHash('sha256').update(dumpBytes).digest('hex');
+    const bkFile = path.join(bkDir, 'libetech-b3.dump');
+    await writeFile(bkFile, dumpBytes, { mode: 0o600 });
+    await utimes(bkFile, now, now);
+    await writeFile(bkFile + '.sha256', `${dumpSha}  libetech-b3.dump\n`, { mode: 0o600 });
+    await writeFile(plFile, JSON.stringify({
+      observedAt: now.toISOString(),
+      profiles: [{ profile: 'libetech', loadedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe' }],
+    }), { mode: 0o600 });
+    await writeFile(obFile, JSON.stringify({ observedAt: now.toISOString(), pendingCount: 0, uncertainCount: 0, deadCount: 0 }), { mode: 0o600 });
+
+    const mockUnits = async (unit: string) => {
+      if (unit === 'hermes-gateway.service') return { loadState: 'loaded', activeState: 'active', subState: 'running', unitFileState: 'enabled', result: 'success', execMainStatus: 0, execMainExitTimestampUs: null };
+      if (unit === 'libetech-ai-os-outbox.timer') return { loadState: 'loaded', activeState: 'active', subState: 'waiting', unitFileState: 'enabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      if (unit === 'libetech-ai-os-outbox.service') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: 0, execMainExitTimestampUs: String(now.getTime() * 1000) };
+      if (unit === 'libetech-ai-os-reminders.timer') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'disabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      if (unit === 'libetech-ai-os-reminders.service') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      return null;
+    };
+
+    for (const reported of [5, 1]) {
+      const gwFile = path.join(tmpDir, `b3-gw-${reported}.json`);
+      await writeFile(gwFile, JSON.stringify({ connectedProfiles: reported, expectedProfiles: reported, observedAt: now.toISOString() }), { mode: 0o600 });
+      const obs = await collectOpsObservations({
+        gatewayUnit: 'hermes-gateway.service',
+        outboxUnit: 'libetech-ai-os-outbox',
+        remindersUnit: 'libetech-ai-os-reminders',
+        expectedPluginVersion: '0.3.6',
+        expectedProfiles: 20,
+        gatewayStatusFile: gwFile,
+        pluginRuntimeFile: plFile,
+        outboxStatusFile: obFile,
+        backupDir: bkDir,
+      }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
+
+      const ev = evaluateOpsStatus(toRows(obs as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
+      expect(ev.isGreen, `reported ${reported}/${reported} with config 20`).toBe(false);
+      expect(ev.gateway.effectiveStatus).toBe('warn');
+      expect(ev.gateway.expectedProfiles).toBe(20);
+      expect(ev.gateway.connectedProfiles).toBe(reported);
+      expect(ev.overallStatus).toBe('warn');
+    }
+  });
+
+  test('B4: missing runtime observedAt (mtime only), outbox null exit/dead/uncertain, and reminders LoadState=not-found NEVER turn green', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const now = new Date('2026-12-03T03:00:00.000Z');
+    const gwNoTs = path.join(tmpDir, 'b4-gw-nots.json');
+    const plNoTs = path.join(tmpDir, 'b4-pl-nots.json');
+    await writeFile(gwNoTs, JSON.stringify({ connectedProfiles: 20, expectedProfiles: 20 }), { mode: 0o600 });
+    await writeFile(plNoTs, JSON.stringify({
+      profiles: [{ profile: 'libetech', loadedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe' }],
+    }), { mode: 0o600 });
+
+    const obsNoTs = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: 20,
+      gatewayStatusFile: gwNoTs,
+      pluginRuntimeFile: plNoTs,
+    }, {
+      now: () => now,
+      hostname: () => 'd1-ai1',
+      readSystemdUnit: async (unit: string) => {
+        if (unit === 'hermes-gateway.service') return { loadState: 'loaded', activeState: 'active', subState: 'running', unitFileState: 'enabled', result: 'success', execMainStatus: 0, execMainExitTimestampUs: null };
+        if (unit === 'libetech-ai-os-outbox.timer') return { loadState: 'loaded', activeState: 'active', subState: 'waiting', unitFileState: 'enabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+        if (unit === 'libetech-ai-os-outbox.service') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: String(now.getTime() * 1000) };
+        if (unit === 'libetech-ai-os-reminders.timer') return { loadState: 'not-found', activeState: 'inactive', subState: 'dead', unitFileState: '', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+        if (unit === 'libetech-ai-os-reminders.service') return { loadState: 'not-found', activeState: 'inactive', subState: 'dead', unitFileState: '', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+        return null;
+      },
+    });
+
+    const ev = evaluateOpsStatus(toRows(obsNoTs as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(ev.isGreen).toBe(false);
+    expect(ev.gateway.effectiveStatus).toBe('unmeasured');
+    expect(ev.gateway.evidenceObservedAt).toBeNull();
+    expect(ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(ev.plugins.profiles[0].evidenceObservedAt).toBeNull();
+    expect(ev.outbox.effectiveStatus).toBe('unmeasured');
+    expect(ev.reminders.effectiveStatus).toBe('unmeasured');
+    expect(ev.reminders.effectiveStatus).not.toBe('disabled');
+    expect(ev.reminders.label).not.toContain('tắt chủ đích');
+
+    // Outbox with fresh lastRunAt + lastExitCode=null -> NOT green
+    const obNullExit = evaluateOpsStatus(toRows(healthyBundle(now.toISOString(), { outboxExitCode: null }), now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(obNullExit.isGreen).toBe(false);
+    expect(obNullExit.outbox.effectiveStatus).toBe('unmeasured');
+
+    // Outbox with fresh lastRunAt + lastExitCode=0 + deadCount=null or uncertainCount=null -> NOT green
+    const obNullDead = evaluateOpsStatus(
+      toRows(healthyBundle(now.toISOString()).map(o => o.kind === 'outbox' ? { ...o, payload: { ...o.payload, deadCount: null } } : o), now.toISOString()),
+      new Date(now.getTime() + 10_000),
+    );
+    expect(obNullDead.isGreen).toBe(false);
+    expect(obNullDead.outbox.effectiveStatus).toBe('unmeasured');
+
+    const obNullUncertain = evaluateOpsStatus(
+      toRows(healthyBundle(now.toISOString()).map(o => o.kind === 'outbox' ? { ...o, payload: { ...o.payload, uncertainCount: null } } : o), now.toISOString()),
+      new Date(now.getTime() + 10_000),
+    );
+    expect(obNullUncertain.isGreen).toBe(false);
+    expect(obNullUncertain.outbox.effectiveStatus).toBe('unmeasured');
+  });
+
+  test('B5: backup archive with 0 bytes or mismatched SHA-256 sidecar NEVER turns green', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const now = new Date('2026-12-03T03:00:00.000Z');
+    const gwFile = path.join(tmpDir, 'b5-gw.json');
+    const plFile = path.join(tmpDir, 'b5-pl.json');
+    const obFile = path.join(tmpDir, 'b5-ob.json');
+    await writeFile(gwFile, JSON.stringify({ connectedProfiles: 20, expectedProfiles: 20, observedAt: now.toISOString() }), { mode: 0o600 });
+    await writeFile(plFile, JSON.stringify({ observedAt: now.toISOString(), profiles: [{ profile: 'libetech', loadedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe' }] }), { mode: 0o600 });
+    await writeFile(obFile, JSON.stringify({ observedAt: now.toISOString(), pendingCount: 0, uncertainCount: 0, deadCount: 0 }), { mode: 0o600 });
+
+    const mockUnits = async (unit: string) => {
+      if (unit === 'hermes-gateway.service') return { loadState: 'loaded', activeState: 'active', subState: 'running', unitFileState: 'enabled', result: 'success', execMainStatus: 0, execMainExitTimestampUs: null };
+      if (unit === 'libetech-ai-os-outbox.timer') return { loadState: 'loaded', activeState: 'active', subState: 'waiting', unitFileState: 'enabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      if (unit === 'libetech-ai-os-outbox.service') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: 0, execMainExitTimestampUs: String(now.getTime() * 1000) };
+      if (unit === 'libetech-ai-os-reminders.timer') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'disabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      if (unit === 'libetech-ai-os-reminders.service') return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      return null;
+    };
+
+    // Case 5a: 0-byte archive with SHA-256 of empty bytes
+    const bkZeroDir = path.join(tmpDir, 'b5-zero');
+    await mkdir(bkZeroDir, { recursive: true });
+    const zeroDump = path.join(bkZeroDir, 'libetech-zero.dump');
+    await writeFile(zeroDump, Buffer.alloc(0), { mode: 0o600 });
+    await utimes(zeroDump, now, now);
+    const emptySha = createHash('sha256').update(Buffer.alloc(0)).digest('hex');
+    await writeFile(zeroDump + '.sha256', `${emptySha}  libetech-zero.dump\n`, { mode: 0o600 });
+
+    const obsZero = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service', outboxUnit: 'libetech-ai-os-outbox', remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6', expectedProfiles: 20, gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkZeroDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
+    const evZero = evaluateOpsStatus(toRows(obsZero as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(evZero.isGreen).toBe(false);
+    expect(evZero.backup.effectiveStatus).not.toBe('ok');
+
+    // Case 5b: 4096-byte archive with mismatched .sha256 sidecar
+    const bkBadShaDir = path.join(tmpDir, 'b5-badsha');
+    await mkdir(bkBadShaDir, { recursive: true });
+    const badDump = path.join(bkBadShaDir, 'libetech-badsha.dump');
+    await writeFile(badDump, Buffer.alloc(4096, 9), { mode: 0o600 });
+    await utimes(badDump, now, now);
+    await writeFile(badDump + '.sha256', `${'f'.repeat(64)}  libetech-badsha.dump\n`, { mode: 0o600 });
+
+    const obsBadSha = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service', outboxUnit: 'libetech-ai-os-outbox', remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6', expectedProfiles: 20, gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkBadShaDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
+    const evBadSha = evaluateOpsStatus(toRows(obsBadSha as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(evBadSha.isGreen).toBe(false);
+    expect(evBadSha.backup.effectiveStatus).not.toBe('ok');
+
+    // Control 5c: 4096-byte archive with matching real SHA-256 -> GREEN
+    const bkGoodDir = path.join(tmpDir, 'b5-good');
+    await mkdir(bkGoodDir, { recursive: true });
+    const goodBytes = Buffer.alloc(4096, 5);
+    const goodSha = createHash('sha256').update(goodBytes).digest('hex');
+    const goodDump = path.join(bkGoodDir, 'libetech-good.dump');
+    await writeFile(goodDump, goodBytes, { mode: 0o600 });
+    await utimes(goodDump, now, now);
+    await writeFile(goodDump + '.sha256', `${goodSha}  libetech-good.dump\n`, { mode: 0o600 });
+
+    const obsGood = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service', outboxUnit: 'libetech-ai-os-outbox', remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6', expectedProfiles: 20, gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkGoodDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
+    const evGood = evaluateOpsStatus(toRows(obsGood as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(evGood.isGreen).toBe(true);
+    expect(evGood.backup.effectiveStatus).toBe('ok');
+  });
+
+  test('B7: expectedPluginVersion has no hardcoded 0.3.6 default and omitting it marks plugin unmeasured', async () => {
+    const scriptSrc = await readFile(path.join(process.cwd(), 'scripts/observe-ops.ts'), 'utf8');
+    expect(scriptSrc).not.toContain("'0.3.6'");
+    expect(scriptSrc).not.toContain('"0.3.6"');
+
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+    const now = new Date('2026-12-03T03:00:00.000Z');
+    const plFile = path.join(tmpDir, 'b7-pl.json');
+    await writeFile(plFile, JSON.stringify({
+      observedAt: now.toISOString(),
+      profiles: [{ profile: 'libetech', loadedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe' }],
+    }), { mode: 0o600 });
+
+    const obs = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: undefined as unknown as string,
+      expectedProfiles: 20,
+      pluginRuntimeFile: plFile,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: async () => null });
+
+    const ev = evaluateOpsStatus(toRows(obs as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(ev.isGreen).toBe(false);
+    expect(ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(ev.plugins.profiles[0].expectedVersion).toBeNull();
+  });
+
+  describe.skipIf(!native)('B8: rollback 033 refuses non-BYPASSRLS table owner when ops.observations holds rows', () => {
+    test('B8: NOSUPERUSER NOBYPASSRLS owner running rollback/033_ops_observations.sql is refused and table + rows survive intact', async () => {
+      const { writeOpsObservations } = await import('../src/server/ops-observer');
+      const nowIso = new Date().toISOString();
+      const batch = healthyBundle(nowIso).slice(0, 2);
+      await writeOpsObservations(h.operator, ids.tenant, batch);
+
+      const ownerRole = 'v2_r2_owner_' + randomUUID().slice(0, 8);
+      const pw = 'Pw_' + randomUUID().replace(/-/g, '');
+      const currentSuper = (await h.operator.query<{ u: string }>('SELECT current_user AS u')).rows[0].u;
+      const u = new URL(process.env.SLICE1_TEST_DATABASE_URL!);
+      u.username = ownerRole;
+      u.password = pw;
+
+      await h.operator.query(`CREATE ROLE ${ownerRole} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '${pw}'`);
+      await h.operator.query(`ALTER SCHEMA ops OWNER TO ${ownerRole}`);
+      await h.operator.query(`ALTER TABLE ops.observations OWNER TO ${ownerRole}`);
+      await h.operator.query(`GRANT SELECT, DELETE ON public.schema_migrations TO ${ownerRole}`);
+
+      const ownerDb = pooledDatabase(u.toString());
+      try {
+        const rbSql = await sqlFile('rollback/033_ops_observations.sql');
+        await expect(ownerDb.query(rbSql)).rejects.toThrow(/row-level security|history|rows/i);
+        // Table and both rows MUST remain completely intact!
+        expect((await h.operator.query<{ r: string | null }>("SELECT to_regclass('ops.observations')::text AS r")).rows[0].r).toBe('ops.observations');
+        expect((await h.operator.query<{ n: number }>('SELECT count(*)::int AS n FROM ops.observations')).rows[0].n).toBe(2);
+      } finally {
+        await ownerDb.close();
+        const tableExists = (await h.operator.query<{ r: string | null }>("SELECT to_regclass('ops.observations')::text AS r")).rows[0].r !== null;
+        if (tableExists) {
+          await h.operator.query(`ALTER TABLE ops.observations OWNER TO "${currentSuper}"`);
+          await h.operator.query(`ALTER SCHEMA ops OWNER TO "${currentSuper}"`);
+        }
+        await h.operator.query(`REVOKE SELECT, DELETE ON public.schema_migrations FROM ${ownerRole}`).catch(() => {});
+        await h.operator.query(`DROP ROLE ${ownerRole}`).catch(() => {});
+        if (!tableExists) {
+          await h.exec(await sqlFile('033_ops_observations.sql'));
+        }
+      }
+    });
   });
 });
