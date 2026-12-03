@@ -14,7 +14,7 @@ Runbook này quy định bước kiểm bắt buộc **trước mọi lần cài
 
 ## 1 · Năm phép kiểm của `deploy/preflight.py`
 
-Kịch bản chỉ dùng thư viện chuẩn Python (**tối thiểu Python 3.11**; đã kiểm tương thích Python 3.11–3.14, gồm Python 3.12 của Ubuntu 24.04 trên `d1-ai1`) và chạy bằng `python3 -I` (chế độ cô lập, không nạp mô-đun từ thư mục làm việc). Kết quả là một khối JSON trên stdout; mã thoát `0` chỉ khi `"ok": true`, khác `0` ⇒ **dừng, không cài và không nâng tiếp**.
+Kịch bản chỉ dùng thư viện chuẩn Python (**tối thiểu Python 3.11**; đã kiểm tương thích Python 3.11–3.14, gồm Python 3.12 (Ubuntu 24.04 — bản trên `d1-ai1` chưa đo, OQ-65)) và chạy bằng `python3 -I` (chế độ cô lập, không nạp mô-đun từ thư mục làm việc). Kết quả là một khối JSON trên stdout; mã thoát `0` chỉ khi `"ok": true`, khác `0` ⇒ **dừng, không cài và không nâng tiếp**.
 
 | Mục | Kiểm gì | Khi nào đỏ (dừng) |
 |---|---|---|

@@ -1157,6 +1157,8 @@ def _validate_worker_output(
     expected_gid: int,
     expected_groups: list[int],
     expected_precedence: str,
+    expected_scan_specs: list[tuple[str, bool, str]] | None = None,
+    resolve_context: dict | None = None,
 ) -> tuple[dict, dict, list[dict], list[dict], list[dict], list[Path]]:
     """Strictly validate dropped-privilege worker JSON output down to nested fields and canonical scan roots."""
     if not isinstance(data, dict) or set(data.keys()) != EXPECTED_WORKER_OUTPUT_KEYS:
@@ -1286,6 +1288,57 @@ def _validate_worker_output(
         or raw_roots != expected_roots
     ):
         raise ValueError("malformed canonical_scan_roots")
+
+    if expected_scan_specs is not None:
+        actual_scan_specs = [(sd["path"], sd["required"], sd["source"]) for sd in plugin_info["scan_dirs"]]
+        if actual_scan_specs != expected_scan_specs:
+            raise ValueError("scan_dirs mismatch against sent scan_specs")
+    elif resolve_context is not None:
+        scan_dirs = plugin_info["scan_dirs"]
+        if len(scan_dirs) < 1:
+            raise ValueError("empty scan_dirs from resolve worker")
+        explicit = resolve_context["explicit_dirs"]
+        projects = resolve_context["project_dirs"]
+        r_mode = resolve_context["mode"]
+        bundled_p = str(Path(resolve_context["hermes_root"]) / "hermes-agent/plugins")
+        user_p = str(Path(resolve_context["hermes_profile"]) / "plugins")
+        if explicit:
+            allowed_paths = {str(Path(d)) for d in explicit}
+            allowed_sources = {"bundled", "user", "custom"}
+        else:
+            allowed_paths = {bundled_p, user_p}
+            allowed_sources = {"bundled", "user"}
+        if projects:
+            allowed_paths |= {str(Path(d)) for d in projects}
+            allowed_sources.add("project")
+        seen_paths: set[str] = set()
+        for sd in scan_dirs:
+            p_str = sd["path"]
+            if p_str not in allowed_paths or p_str in seen_paths or sd["source"] not in allowed_sources:
+                raise ValueError("unexpected scan_dir path or source from resolve worker")
+            seen_paths.add(p_str)
+        if explicit:
+            if not all(sd["required"] for sd in scan_dirs):
+                raise ValueError("explicit scan_dir missing required flag")
+            if projects and not any(sd["source"] == "project" for sd in scan_dirs):
+                raise ValueError("project scan_dir missing from resolve worker")
+        elif projects:
+            if not any(sd["source"] == "project" and sd["required"] for sd in scan_dirs):
+                raise ValueError("required project scan_dir missing from resolve worker")
+            for sd in scan_dirs:
+                if sd["source"] == "project" and not sd["required"]:
+                    raise ValueError("project scan_dir must be required")
+                elif sd["source"] == "user" and sd["required"] != (r_mode == "upgrade"):
+                    raise ValueError("user scan_dir required flag mismatch")
+                elif sd["source"] == "bundled" and sd["required"]:
+                    raise ValueError("bundled scan_dir must not be required")
+        else:
+            user_entries = [sd for sd in scan_dirs if sd["path"] == user_p]
+            if len(user_entries) != 1 or user_entries[0]["source"] != "user" or user_entries[0]["required"] != (r_mode == "upgrade"):
+                raise ValueError("user scan_dir missing or mismatched from resolve worker")
+            for sd in scan_dirs:
+                if sd["path"] != user_p and (sd["source"] != "bundled" or sd["required"]):
+                    raise ValueError("bundled scan_dir mismatched from resolve worker")
 
     return (
         plugin_info,
@@ -1436,12 +1489,29 @@ def _run_plugins_dropped_to_hermes(
 
     try:
         data = json.loads(proc.stdout)
+        if worker_payload["use_resolve"]:
+            expected_specs_check = None
+            resolve_ctx_check: dict | None = {
+                "mode": mode,
+                "hermes_root": worker_payload["hermes_root"],
+                "hermes_profile": worker_payload["hermes_profile"],
+                "explicit_dirs": worker_payload["explicit_dirs"],
+                "project_dirs": worker_payload["project_dirs"],
+            }
+        else:
+            expected_specs_check = [
+                (str(p), req, src)
+                for p, req, src in (_normalize_scan_spec((p, req, src)) for p, req, src in worker_payload["scan_specs"])
+            ]
+            resolve_ctx_check = None
         plugin_info, verified_ident, w_errors, w_warnings, artifacts_in_scan, canonical_roots = _validate_worker_output(
             data,
             expected_uid=uid,
             expected_gid=gid,
             expected_groups=extra_groups,
             expected_precedence=precedence,
+            expected_scan_specs=expected_specs_check,
+            resolve_context=resolve_ctx_check,
         )
     except (ValueError, RecursionError):
         add_error(
@@ -1464,6 +1534,23 @@ def _run_plugins_dropped_to_hermes(
     }
     errors.extend(w_errors)
     warnings.extend(w_warnings)
+    if plugin_info["duplicates"] and not any(e["code"] == "PREFLIGHT-PLUGIN-DUPLICATE" for e in w_errors):
+        dup_keys = ", ".join(d["key"] for d in plugin_info["duplicates"])
+        add_error(
+            errors,
+            "PREFLIGHT-PLUGIN-DUPLICATE",
+            "plugins",
+            f"Duplicate plugin(s) reported by worker without corresponding error: {dup_keys}.",
+        )
+    if plugin_info["stray_root_bridge_copies"]:
+        stray_code = "PREFLIGHT-PLUGIN-ALREADY-EXISTS" if mode == "install" else "PREFLIGHT-BRIDGE-NONCANONICAL"
+        if not any(e["code"] == stray_code for e in w_errors):
+            add_error(
+                errors,
+                stray_code,
+                "plugins",
+                f"Stray bridge copy reported by worker without corresponding error ({len(plugin_info['stray_root_bridge_copies'])} copy/copies).",
+            )
     return plugin_info, artifacts_in_scan, canonical_roots or fallback_roots
 
 
@@ -1620,7 +1707,7 @@ def _parse_manifest_file(manifest_path: Path) -> tuple[dict[str, str | None], li
     if manifest_path.name == "plugin.json":
         try:
             raw = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return {}, ["invalid JSON in plugin.json"], False
         if not isinstance(raw, dict):
             return {}, ["plugin.json must be a JSON object"], False
@@ -1807,12 +1894,31 @@ def _record_plugin_manifest(
     init_is_regular = False
     try:
         init_st = os.stat(init_path)
-        init_is_regular = stat.S_ISREG(init_st.st_mode)
+        if stat.S_ISREG(init_st.st_mode):
+            init_is_regular = True
+        elif stat.S_ISDIR(init_st.st_mode):
+            warnings.append({
+                "code": "PREFLIGHT-BROKEN-SYMLINK",
+                "check": "plugins",
+                "message": f"Plugin __init__.py is a directory, not a regular file: {init_path}",
+            })
     except (FileNotFoundError, NotADirectoryError):
+        if os.path.lexists(init_path):
+            warnings.append({
+                "code": "PREFLIGHT-BROKEN-SYMLINK",
+                "check": "plugins",
+                "message": f"Unreadable entry or broken symlink for plugin __init__.py: {init_path}",
+            })
         init_is_regular = False
     except OSError as exc:
         if exc.errno in (errno.EACCES, errno.EPERM):
             add_error(errors, "PREFLIGHT-PLUGIN-FILE-UNREADABLE", "plugins", f"Cannot read plugin file: {init_path}")
+        else:
+            warnings.append({
+                "code": "PREFLIGHT-BROKEN-SYMLINK",
+                "check": "plugins",
+                "message": f"Unreadable entry or broken symlink for plugin __init__.py: {init_path}",
+            })
         init_is_regular = False
     if init_is_regular:
         try:
@@ -2287,9 +2393,14 @@ def _parse_systemd_service(unit_path: Path) -> dict:
 
 def _list_unit_dir(unit_dir: Path, *, explicit: bool, scope: str, errors: list[dict]) -> list[Path]:
     """List libetech-*.service files fail-closed: unreadable or explicitly missing directories raise errors."""
-    if not os.path.lexists(unit_dir):
-        if explicit:
-            add_error(errors, "PREFLIGHT-UNIT-DIR-MISSING", "units", f"Explicit {scope} unit directory does not exist: {unit_dir}")
+    try:
+        os.lstat(unit_dir)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            if explicit:
+                add_error(errors, "PREFLIGHT-UNIT-DIR-MISSING", "units", f"Explicit {scope} unit directory does not exist: {unit_dir}")
+            return []
+        add_error(errors, "PREFLIGHT-UNIT-DIR-UNREADABLE", "units", f"Cannot access {scope} unit directory: {unit_dir}")
         return []
     try:
         unit_dir_st = os.stat(unit_dir)
