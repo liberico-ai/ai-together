@@ -3375,6 +3375,62 @@ class PreflightChecks(unittest.TestCase):
         self.assertEqual(c_ok, 0)
         self.assertNotIn("PREFLIGHT-BROKEN-SYMLINK", {w["code"] for w in d_ok["warnings"]})
 
+    def test_v1d_r2_init_py_eio_fails_unreadable_while_eloop_warns(self):
+        """PR #63 small fix: os.stat(__init__.py) raising EIO on bridge (0.3.6/0.3.2, upgrade) fails PREFLIGHT-PLUGIN-FILE-UNREADABLE; ELOOP warns only."""
+        import errno
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("preflight_v1d_eio", PREFLIGHT)
+        pf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pf)
+
+        hr = self.root / "v1d-init-eio-hr"
+        prof = hr / "profiles/libetech"
+        u = prof / "plugins"
+        bridge = u / "libetech-ai-os-bridge"
+        write_plugin(bridge, name="libetech-ai-os-bridge", version="0.3.6", init_version="0.3.2")
+        bridge_init = bridge / "__init__.py"
+        real_stat = os.stat
+
+        def stat_raises(err_no: int):
+            def _wrapped(path, *args, **kwargs):
+                if os.fspath(path) == str(bridge_init):
+                    raise OSError(err_no, os.strerror(err_no), os.fspath(path))
+                return real_stat(path, *args, **kwargs)
+            return _wrapped
+
+        # 1. EIO on bridge __init__.py in upgrade mode MUST fail closed with PREFLIGHT-PLUGIN-FILE-UNREADABLE (not hide 0.3.6 vs 0.3.2)
+        errs_eio: list[dict] = []
+        warns_eio: list[dict] = []
+        with mock.patch.object(pf.os, "stat", side_effect=stat_raises(errno.EIO)):
+            pf._check_plugins_local(
+                pf.resolve_scan_dirs(None, hr, prof, "upgrade"),
+                mode="upgrade",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                hermes_root=hr,
+                errors=errs_eio,
+                warnings=warns_eio,
+            )
+        self.assertIn("PREFLIGHT-PLUGIN-FILE-UNREADABLE", {e["code"] for e in errs_eio}, f"EIO must fail red, got errs={errs_eio} warns={warns_eio}")
+
+        # 2. ELOOP on __init__.py MUST still only warn PREFLIGHT-BROKEN-SYMLINK (no red error)
+        errs_eloop: list[dict] = []
+        warns_eloop: list[dict] = []
+        with mock.patch.object(pf.os, "stat", side_effect=stat_raises(errno.ELOOP)):
+            pf._check_plugins_local(
+                pf.resolve_scan_dirs(None, hr, prof, "upgrade"),
+                mode="upgrade",
+                precedence="last-wins",
+                bundle_plugin_name="libetech-ai-os-bridge",
+                hermes_root=hr,
+                errors=errs_eloop,
+                warnings=warns_eloop,
+            )
+        self.assertEqual(errs_eloop, [], f"ELOOP must warn only, got errs={errs_eloop}")
+        self.assertIn("PREFLIGHT-BROKEN-SYMLINK", {w["code"] for w in warns_eloop})
+
     def test_v1d_r2_nit5_both_realpath_and_root_with_dot_segment_rejected(self):
         """V1d R2 #7 (nit-5): changing BOTH scan_dirs[0].realpath AND canonical_scan_roots[0] to '/tmp/./b' must still fail (kills N_h_canon_dot)."""
         import importlib.util

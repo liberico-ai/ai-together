@@ -1911,14 +1911,14 @@ def _record_plugin_manifest(
             })
         init_is_regular = False
     except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EPERM):
-            add_error(errors, "PREFLIGHT-PLUGIN-FILE-UNREADABLE", "plugins", f"Cannot read plugin file: {init_path}")
-        else:
+        if exc.errno == errno.ELOOP:
             warnings.append({
                 "code": "PREFLIGHT-BROKEN-SYMLINK",
                 "check": "plugins",
                 "message": f"Unreadable entry or broken symlink for plugin __init__.py: {init_path}",
             })
+        else:
+            add_error(errors, "PREFLIGHT-PLUGIN-FILE-UNREADABLE", "plugins", f"Cannot read plugin file: {init_path}")
         init_is_regular = False
     if init_is_regular:
         try:
