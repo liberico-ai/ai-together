@@ -1,8 +1,10 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Clock3, Database, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { BaseCheckView, EffectiveStatus, OpsStatusSnapshot, OverallOpsStatus, PluginProfileView } from '../server/ops-status';
 import { api } from './api';
+
+export const OPS_REFRESH_TIMEOUT_MS = 15_000;
 
 const vnTime = (iso: string | null) =>
   iso
@@ -56,8 +58,9 @@ function expireCheck<T extends BaseCheckView>(
 }
 
 /**
- * Pure client-side default-deny view derivation (B6):
- * - Any refresh failure (e.g. HTTP 503) immediately clears stale green state -> «chưa đo» (isGreen=false).
+ * Pure client-side default-deny view derivation (B6 + F3):
+ * - Any refresh failure (e.g. HTTP 503 or timeout) immediately clears stale green state -> «chưa đo» (isGreen=false).
+ * - `invalidated=true` keeps the old snapshot invalidated across subsequent pending retries until a NEW snapshot SUCCEEDS.
  * - A tab left open past `observationMaxAgeSeconds` (or individual check maxAgeSeconds) automatically
  *   downgrades to «chưa đo» (isGreen=false) without waiting for a manual refresh.
  */
@@ -65,6 +68,7 @@ export function deriveClientOpsStatus(
   snapshot: OpsStatusSnapshot,
   nowMs: number,
   refreshError: string | null = null,
+  invalidated: boolean = false,
 ): OpsStatusSnapshot {
   const evalMs = Date.parse(snapshot.evaluatedAt);
   const maxAge = snapshot.thresholds.observationMaxAgeSeconds;
@@ -73,14 +77,21 @@ export function deriveClientOpsStatus(
   const snapshotExpired = Number.isNaN(evalMs) || elapsedSec > maxAge || elapsedSec < -skewTol;
 
   const hasRefreshError = Boolean(refreshError && refreshError.trim());
+  const isInvalidated = invalidated || hasRefreshError;
   const forceReason = hasRefreshError
     ? `Tải lại quan sát thất bại (${refreshError!.trim()}) — trạng thái xanh trước đó không còn hiệu lực.`
-    : snapshotExpired
-      ? `Dữ liệu trên trang đã quá ngưỡng ${maxAge}s — cần tải lại quan sát mới.`
-      : null;
-  const forceLabel = hasRefreshError ? 'chưa đo (tải lại lỗi)' : 'chưa đo (quá hạn)';
+    : invalidated
+      ? 'Lần tải lại trước đó thất bại — trạng thái xanh cũ vẫn mất hiệu lực cho tới khi nhận ảnh chụp mới thành công.'
+      : snapshotExpired
+        ? `Dữ liệu trên trang đã quá ngưỡng ${maxAge}s — cần tải lại quan sát mới.`
+        : null;
+  const forceLabel = hasRefreshError
+    ? 'chưa đo (tải lại lỗi)'
+    : invalidated
+      ? 'chưa đo (mất hiệu lực)'
+      : 'chưa đo (quá hạn)';
 
-  if (!hasRefreshError && !snapshotExpired && elapsedSec <= 0) {
+  if (!isInvalidated && !snapshotExpired && elapsedSec <= 0) {
     return snapshot;
   }
 
@@ -93,7 +104,7 @@ export function deriveClientOpsStatus(
   );
 
   let pluginsStatus: EffectiveStatus = 'unmeasured';
-  if (hasRefreshError || snapshotExpired) {
+  if (isInvalidated || snapshotExpired) {
     pluginsStatus = 'unmeasured';
   } else if (profiles.some(p => p.effectiveStatus === 'error')) {
     pluginsStatus = 'error';
@@ -111,7 +122,7 @@ export function deriveClientOpsStatus(
     label:
       pluginsStatus === 'ok'
         ? `Khớp bản đang nạp (${profiles.length} hồ sơ)`
-        : hasRefreshError || snapshotExpired
+        : isInvalidated || snapshotExpired
           ? forceLabel
           : snapshot.plugins.label,
     profiles,
@@ -127,7 +138,7 @@ export function deriveClientOpsStatus(
   ];
 
   let overallStatus: OverallOpsStatus = 'unmeasured';
-  if (hasRefreshError || snapshotExpired) {
+  if (isInvalidated || snapshotExpired) {
     overallStatus = 'unmeasured';
   } else if (statuses.includes('error')) {
     overallStatus = 'error';
@@ -147,17 +158,19 @@ export function deriveClientOpsStatus(
 
   const overallLabel = hasRefreshError
     ? 'Chưa đo (tải lại quan sát thất bại — không giữ trạng thái xanh cũ)'
-    : snapshotExpired
-      ? 'Chưa đo đủ (dữ liệu trên trang đã quá ngưỡng làm mới)'
-      : overallStatus === 'ok'
-        ? 'Đạt ngưỡng quan sát'
-        : overallStatus === 'error'
-          ? 'Có lỗi vận hành cần xử lý'
-          : overallStatus === 'warn'
-            ? 'Có cảnh báo vận hành'
-            : 'Chưa đo đủ (chưa có hoặc quá hạn quan sát)';
+    : invalidated
+      ? 'Chưa đo (trạng thái cũ đã mất hiệu lực — đang chờ ảnh chụp mới thành công)'
+      : snapshotExpired
+        ? 'Chưa đo đủ (dữ liệu trên trang đã quá ngưỡng làm mới)'
+        : overallStatus === 'ok'
+          ? 'Đạt ngưỡng quan sát'
+          : overallStatus === 'error'
+            ? 'Có lỗi vận hành cần xử lý'
+            : overallStatus === 'warn'
+              ? 'Có cảnh báo vận hành'
+              : 'Chưa đo đủ (chưa có hoặc quá hạn quan sát)';
 
-  const alerts = hasRefreshError
+  const alerts = isInvalidated
     ? [forceReason!]
     : snapshotExpired
       ? [forceReason!]
@@ -177,6 +190,91 @@ export function deriveClientOpsStatus(
   };
 }
 
+export type OpsRefreshState = {
+  data: OpsStatusSnapshot;
+  clientNowMs: number;
+  busy: boolean;
+  error: string;
+  /** F3: stays true after any refresh error until a subsequent refresh SUCCEEDS with a new snapshot. */
+  invalidated: boolean;
+};
+
+export function createOpsRefreshState(initial: OpsStatusSnapshot, nowMs?: number): OpsRefreshState {
+  const initialEvalMs = Date.parse(initial.evaluatedAt);
+  return {
+    data: initial,
+    clientNowMs: nowMs ?? (Number.isNaN(initialEvalMs) ? Date.now() : initialEvalMs),
+    busy: false,
+    error: '',
+    invalidated: false,
+  };
+}
+
+/** Starts a refresh while preserving `invalidated` and `error` so an invalidated green banner never flashes back while pending. */
+export function beginOpsRefresh(prev: OpsRefreshState): OpsRefreshState {
+  return {
+    ...prev,
+    busy: true,
+  };
+}
+
+export function completeOpsRefreshSuccess(
+  prev: OpsRefreshState,
+  fresh: OpsStatusSnapshot,
+  fallbackNowMs: number = Date.now(),
+): OpsRefreshState {
+  const parsed = Date.parse(fresh.evaluatedAt);
+  return {
+    ...prev,
+    data: fresh,
+    clientNowMs: Number.isNaN(parsed) ? fallbackNowMs : parsed,
+    busy: false,
+    error: '',
+    invalidated: false,
+  };
+}
+
+export function completeOpsRefreshFailure(
+  prev: OpsRefreshState,
+  err: unknown,
+  nowMs: number = Date.now(),
+): OpsRefreshState {
+  const message =
+    err instanceof Error && err.message.trim()
+      ? err.message.trim()
+      : 'Không tải lại được quan sát vận hành.';
+  return {
+    ...prev,
+    clientNowMs: nowMs,
+    busy: false,
+    error: message,
+    invalidated: true,
+  };
+}
+
+export function deriveViewFromRefreshState(state: OpsRefreshState, overrideNowMs?: number): OpsStatusSnapshot {
+  return deriveClientOpsStatus(
+    state.data,
+    overrideNowMs ?? state.clientNowMs,
+    state.error || null,
+    state.invalidated,
+  );
+}
+
+export async function executeOpsRefresh(
+  fetcher: () => Promise<OpsStatusSnapshot>,
+  update: (updater: (prev: OpsRefreshState) => OpsRefreshState) => void,
+  now: () => number = () => Date.now(),
+): Promise<void> {
+  update(beginOpsRefresh);
+  try {
+    const fresh = await fetcher();
+    update(prev => completeOpsRefreshSuccess(prev, fresh, now()));
+  } catch (e) {
+    update(prev => completeOpsRefreshFailure(prev, e, now()));
+  }
+}
+
 function StatusTag({ status, label }: { status: EffectiveStatus; label: string }) {
   const tone =
     status === 'ok'
@@ -190,34 +288,32 @@ function StatusTag({ status, label }: { status: EffectiveStatus; label: string }
 }
 
 export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; nowMs?: number }) {
-  const [data, setData] = useState<OpsStatusSnapshot>(initial);
-  const [clientNowMs, setClientNowMs] = useState<number>(() => nowMs ?? Date.parse(initial.evaluatedAt));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [state, setState] = useState<OpsRefreshState>(() => createOpsRefreshState(initial, nowMs));
+  const busyRef = useRef(false);
 
   useEffect(() => {
     if (nowMs !== undefined) return;
-    setClientNowMs(Date.now());
-    const timer = window.setInterval(() => setClientNowMs(Date.now()), 15_000);
+    setState(prev => ({ ...prev, clientNowMs: Date.now() }));
+    const timer = window.setInterval(() => {
+      setState(prev => ({ ...prev, clientNowMs: Date.now() }));
+    }, 15_000);
     return () => window.clearInterval(timer);
   }, [nowMs]);
 
   async function refresh() {
-    setBusy(true);
-    setError('');
+    if (busyRef.current) return;
+    busyRef.current = true;
     try {
-      const fresh = await api<OpsStatusSnapshot>('/api/ops/status');
-      setData(fresh);
-      setClientNowMs(Date.parse(fresh.evaluatedAt));
-    } catch (e) {
-      setError((e as Error).message || 'Không tải lại được quan sát vận hành.');
-      setClientNowMs(Date.now());
+      await executeOpsRefresh(
+        () => api<OpsStatusSnapshot>('/api/ops/status', undefined, 'GET', { timeoutMs: OPS_REFRESH_TIMEOUT_MS }),
+        setState,
+      );
     } finally {
-      setBusy(false);
+      busyRef.current = false;
     }
   }
 
-  const view = deriveClientOpsStatus(data, nowMs ?? clientNowMs, error || null);
+  const view = deriveViewFromRefreshState(state, nowMs);
 
   const bannerClass =
     view.overallStatus === 'ok'
@@ -237,16 +333,16 @@ export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; 
             Đọc trực tiếp từ bảng <code>ops.observations</code> (vai ghi chỉ-ghi-một-bảng). Số quá ngưỡng {Math.round(view.thresholds.observationMaxAgeSeconds / 60)} phút luôn hiện «chưa đo», không bao giờ hiện xanh.
           </p>
         </div>
-        <button className="secondary" onClick={refresh} disabled={busy}>
-          <RefreshCw size={15} className={busy ? 'spin' : ''} />
-          {busy ? 'Đang tải…' : 'Tải lại quan sát'}
+        <button className="secondary" onClick={refresh} disabled={state.busy}>
+          <RefreshCw size={15} className={state.busy ? 'spin' : ''} />
+          {state.busy ? 'Đang tải…' : 'Tải lại quan sát'}
         </button>
       </div>
 
-      {error && (
+      {state.error && (
         <div className="notice error" role="alert">
           <ShieldAlert size={18} />
-          <span>{error}</span>
+          <span>{state.error}</span>
         </div>
       )}
 
@@ -307,7 +403,7 @@ export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; 
             <StatusTag status={view.reminders.effectiveStatus} label={view.reminders.label} />
           </div>
           <dl>
-            <div><dt>Trạng thái timer</dt><dd>{view.reminders.stale || view.reminders.missing ? 'chưa đo' : view.reminders.effectiveStatus === 'disabled' ? 'Đang tắt (chủ đích)' : view.reminders.timerEnabled ? 'Đang bật' : 'chưa cài / chưa đo'}</dd></div>
+            <div><dt>Trạng thái timer</dt><dd>{view.reminders.stale || view.reminders.missing ? 'chưa đo' : view.reminders.effectiveStatus === 'disabled' ? 'Đang tắt (đúng cấu hình)' : view.reminders.timerEnabled === true ? 'Đang bật' : view.reminders.timerEnabled === false ? 'Đang tắt' : 'chưa cài / chưa đo'}</dd></div>
             <div><dt>Lần chạy gần nhất</dt><dd>{view.reminders.stale || view.reminders.missing ? 'chưa đo' : view.reminders.lastRunAt ? vnTime(view.reminders.lastRunAt) : 'Chưa chạy'}</dd></div>
             <div><dt>Đích đang bật</dt><dd>{view.reminders.stale || view.reminders.missing || view.reminders.enabledTargets === null ? 'chưa đo' : String(view.reminders.enabledTargets)}</dd></div>
             <div><dt>Lần quan sát</dt><dd>{vnTime(view.reminders.observedAt)} · {ageText(view.reminders.ageSeconds)}</dd></div>
@@ -324,7 +420,7 @@ export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; 
             <div><dt>Thời điểm sao lưu</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : vnTime(view.backup.lastBackupAt)}</dd></div>
             <div><dt>Tên tệp</dt><dd><code>{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveName ?? 'chưa đo')}</code></dd></div>
             <div><dt>SHA-256</dt><dd><code className="doc-wrap">{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveSha256 ?? 'chưa có SHA')}</code></dd></div>
-            <div><dt>Kích thước / Phục hồi thử</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : `${sizeText(view.backup.sizeBytes)} · ${view.backup.restoreVerified === true ? `Đã diễn tập (${view.backup.matchedTables ?? '?'} bảng)` : view.backup.restoreVerified === false ? 'Diễn tập lỗi' : view.backup.shaVerified === true ? 'Đã khớp SHA nội dung' : 'Chưa xác minh'}`}</dd></div>
+            <div><dt>Kích thước / Phục hồi thử</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : `${sizeText(view.backup.sizeBytes)} · ${view.backup.shaVerified === true ? (view.backup.restoreVerified === true ? `Đã khớp SHA · Diễn tập (${view.backup.matchedTables ?? '?'} bảng)` : view.backup.restoreVerified === false ? 'Đã khớp SHA · Diễn tập lỗi' : 'Đã khớp SHA nội dung') : view.backup.shaVerified === false ? 'Lệch hoặc thiếu SHA' : 'Chưa tự băm xác minh (vượt trần / chưa đo)'}`}</dd></div>
             <div><dt>Lần quan sát</dt><dd>{vnTime(view.backup.observedAt)} · {ageText(view.backup.ageSeconds)}</dd></div>
           </dl>
         </article>

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
@@ -69,6 +69,9 @@ function healthyBundle(observedAt: string, overrides: {
   outboxExitCode?: number | null;
   outboxLastRunAt?: string | null;
   outboxDeadCount?: number;
+  outboxEvidenceAt?: string | null;
+  remindersExpected?: 'disabled' | 'enabled' | null;
+  remindersLoadState?: string;
   remindersTimerEnabled?: boolean;
   remindersUnitState?: string;
   backupLastAt?: string | null;
@@ -132,6 +135,7 @@ function healthyBundle(observedAt: string, overrides: {
         pendingCount: 0,
         uncertainCount: 0,
         deadCount: overrides.outboxDeadCount ?? 0,
+        evidenceObservedAt: overrides.outboxEvidenceAt !== undefined ? overrides.outboxEvidenceAt : observedAt,
       },
     },
     {
@@ -142,8 +146,10 @@ function healthyBundle(observedAt: string, overrides: {
       kind: 'reminders' as const,
       targetKey: 'libetech-ai-os-reminders',
       status: 'disabled' as const,
-      summary: 'Reminders intentionally disabled (031)',
+      summary: 'Reminders disabled as configured (031)',
       payload: {
+        expectedState: overrides.remindersExpected !== undefined ? overrides.remindersExpected : 'disabled',
+        loadState: overrides.remindersLoadState ?? 'loaded',
         unitState: overrides.remindersUnitState ?? 'inactive',
         timerEnabled: overrides.remindersTimerEnabled ?? false,
         enabledTargets: 0,
@@ -726,6 +732,7 @@ describe('V2-6: Observer collector, secret scrubber, symlink guard, and systemd 
       remindersUnit: 'libetech-ai-os-reminders',
       expectedPluginVersion: '0.3.6',
       expectedProfiles: 20,
+      remindersExpected: 'disabled',
       gatewayStatusFile: gwFile,
       pluginRuntimeFile: plFile,
       backupDir: bkDir,
@@ -998,6 +1005,7 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
         remindersUnit: 'libetech-ai-os-reminders',
         expectedPluginVersion: '0.3.6',
         expectedProfiles: 20,
+        remindersExpected: 'disabled',
         gatewayStatusFile: gwFile,
         pluginRuntimeFile: plFile,
         outboxStatusFile: obFile,
@@ -1110,7 +1118,7 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
 
     const obsZero = await collectOpsObservations({
       gatewayUnit: 'hermes-gateway.service', outboxUnit: 'libetech-ai-os-outbox', remindersUnit: 'libetech-ai-os-reminders',
-      expectedPluginVersion: '0.3.6', expectedProfiles: 20, gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkZeroDir,
+      expectedPluginVersion: '0.3.6', expectedProfiles: 20, remindersExpected: 'disabled', gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkZeroDir,
     }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
     const evZero = evaluateOpsStatus(toRows(obsZero as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
     expect(evZero.isGreen).toBe(false);
@@ -1126,7 +1134,7 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
 
     const obsBadSha = await collectOpsObservations({
       gatewayUnit: 'hermes-gateway.service', outboxUnit: 'libetech-ai-os-outbox', remindersUnit: 'libetech-ai-os-reminders',
-      expectedPluginVersion: '0.3.6', expectedProfiles: 20, gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkBadShaDir,
+      expectedPluginVersion: '0.3.6', expectedProfiles: 20, remindersExpected: 'disabled', gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkBadShaDir,
     }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
     const evBadSha = evaluateOpsStatus(toRows(obsBadSha as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
     expect(evBadSha.isGreen).toBe(false);
@@ -1144,7 +1152,7 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
 
     const obsGood = await collectOpsObservations({
       gatewayUnit: 'hermes-gateway.service', outboxUnit: 'libetech-ai-os-outbox', remindersUnit: 'libetech-ai-os-reminders',
-      expectedPluginVersion: '0.3.6', expectedProfiles: 20, gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkGoodDir,
+      expectedPluginVersion: '0.3.6', expectedProfiles: 20, remindersExpected: 'disabled', gatewayStatusFile: gwFile, pluginRuntimeFile: plFile, outboxStatusFile: obFile, backupDir: bkGoodDir,
     }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: mockUnits });
     const evGood = evaluateOpsStatus(toRows(obsGood as ReturnType<typeof healthyBundle>, now.toISOString()), new Date(now.getTime() + 10_000));
     expect(evGood.isGreen).toBe(true);
@@ -1220,5 +1228,446 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
         }
       }
     });
+  });
+});
+
+describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
+  let tmpDir: string;
+  let h: Harness;
+
+  beforeAll(async () => {
+    tmpDir = await mkdtemp(path.join(tmpdir(), 'v2-r3-'));
+    h = await openHarness();
+  });
+
+  afterAll(async () => {
+    await h.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    await h.reset();
+    if (!h.native && (await h.operator.query<{ t: string | null }>("SELECT to_regclass('ops.observations')::text AS t")).rows[0]?.t) {
+      await h.operator.query('TRUNCATE ops.observations');
+    }
+  });
+
+  const toRows = (
+    obs: {
+      runId: string;
+      observedAt: string;
+      collectorHost: string;
+      collectorVersion: string;
+      kind: 'gateway' | 'plugin_runtime' | 'outbox' | 'reminders' | 'backup';
+      targetKey: string;
+      status: 'ok' | 'warn' | 'error' | 'disabled' | 'unmeasured';
+      summary: string;
+      payload: Record<string, unknown>;
+    }[],
+    createdAtIso?: string,
+  ) =>
+    obs.map(o => ({
+      id: randomUUID(),
+      observed_at: o.observedAt,
+      created_at: createdAtIso ?? o.observedAt,
+      collector_host: o.collectorHost,
+      collector_version: o.collectorVersion,
+      run_id: o.runId,
+      kind: o.kind,
+      target_key: o.targetKey,
+      status: o.status,
+      summary: o.summary,
+      payload: o.payload,
+    }));
+
+  const makeMockUnits = (
+    now: Date,
+    remMode:
+      | 'not-found'
+      | 'disabled'
+      | 'enabled-ok'
+      | 'enabled-stale'
+      | 'enabled-exit1'
+      | 'enabled-exit-null'
+      | 'enabled-no-run'
+      | 'enabled-svc-not-found',
+  ) => async (unit: string) => {
+    if (unit === 'hermes-gateway.service') {
+      return { loadState: 'loaded', activeState: 'active', subState: 'running', unitFileState: 'enabled', result: 'success', execMainStatus: 0, execMainExitTimestampUs: null };
+    }
+    if (unit === 'libetech-ai-os-outbox.timer') {
+      return { loadState: 'loaded', activeState: 'active', subState: 'waiting', unitFileState: 'enabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    if (unit === 'libetech-ai-os-outbox.service') {
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: 0, execMainExitTimestampUs: String((now.getTime() - 30_000) * 1000) };
+    }
+    if (remMode === 'not-found') {
+      return { loadState: 'not-found', activeState: 'inactive', subState: 'dead', unitFileState: '', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    if (remMode === 'disabled') {
+      if (unit.endsWith('.timer')) return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'disabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    if (unit.endsWith('.timer')) {
+      return { loadState: 'loaded', activeState: 'active', subState: 'waiting', unitFileState: 'enabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    if (remMode === 'enabled-svc-not-found') {
+      return { loadState: 'not-found', activeState: 'inactive', subState: 'dead', unitFileState: '', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    if (remMode === 'enabled-stale') {
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: 0, execMainExitTimestampUs: String((now.getTime() - 45 * 60 * 1000) * 1000) };
+    }
+    if (remMode === 'enabled-exit1') {
+      return { loadState: 'loaded', activeState: 'failed', subState: 'failed', unitFileState: 'static', result: 'exit-code', execMainStatus: 1, execMainExitTimestampUs: String((now.getTime() - 60_000) * 1000) };
+    }
+    if (remMode === 'enabled-exit-null') {
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: String((now.getTime() - 60_000) * 1000) };
+    }
+    if (remMode === 'enabled-no-run') {
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: 0, execMainExitTimestampUs: String((now.getTime() - 60_000) * 1000) };
+  };
+
+  async function writeFixtureFiles(prefix: string, now: Date, archiveBytes = Buffer.alloc(4096, 7)) {
+    const dir = path.join(tmpDir, prefix);
+    const bkDir = path.join(dir, 'backups');
+    await mkdir(bkDir, { recursive: true });
+    const gwFile = path.join(dir, 'gw.json');
+    const plFile = path.join(dir, 'pl.json');
+    const obFile = path.join(dir, 'ob.json');
+    const bkFile = path.join(bkDir, 'libetech-20261203.dump');
+    const rcFile = path.join(dir, 'receipt.json');
+    const at = now.toISOString();
+    const sha = createHash('sha256').update(archiveBytes).digest('hex');
+
+    await writeFile(gwFile, JSON.stringify({ connectedProfiles: 20, expectedProfiles: 20, observedAt: at }), { mode: 0o600 });
+    await writeFile(plFile, JSON.stringify({
+      observedAt: at,
+      profiles: [{ profile: 'libetech', loadedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe' }],
+    }), { mode: 0o600 });
+    await writeFile(obFile, JSON.stringify({ observedAt: at, pendingCount: 0, uncertainCount: 0, deadCount: 0 }), { mode: 0o600 });
+    await writeFile(bkFile, archiveBytes, { mode: 0o600 });
+    await utimes(bkFile, now, now);
+    await writeFile(bkFile + '.sha256', `${sha}  libetech-20261203.dump\n`, { mode: 0o600 });
+    await writeFile(rcFile, JSON.stringify({
+      verifiedAt: at,
+      archiveName: 'libetech-20261203.dump',
+      archiveSha256: sha,
+      passed: true,
+      matchedTables: 38,
+    }), { mode: 0o600 });
+    return { dir, bkDir, gwFile, plFile, obFile, bkFile, rcFile, sha };
+  }
+
+  test('F1: outbox status file with stale observedAt (60m old) and zero dead/uncertain counts reports «chưa đo», NEVER green', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const now = new Date('2026-12-03T06:00:00.000Z');
+    const fx = await writeFixtureFiles('f1', now);
+
+    // Control: fresh observedAt -> GREEN
+    const freshObs = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: 20,
+      remindersExpected: 'disabled',
+      gatewayStatusFile: fx.gwFile,
+      pluginRuntimeFile: fx.plFile,
+      outboxStatusFile: fx.obFile,
+      backupDir: fx.bkDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, 'disabled') });
+    const freshEv = evaluateOpsStatus(toRows(freshObs, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(freshEv.isGreen).toBe(true);
+    expect(freshEv.outbox.effectiveStatus).toBe('ok');
+    expect(freshEv.outbox.evidenceObservedAt).toBe(now.toISOString());
+
+    // F1: outbox observedAt 60 minutes old, counts still 0 -> collector & evaluator both «chưa đo», NOT green
+    const oldAt = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+    await writeFile(fx.obFile, JSON.stringify({ observedAt: oldAt, pendingCount: 0, uncertainCount: 0, deadCount: 0 }), { mode: 0o600 });
+    const staleObs = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: 20,
+      remindersExpected: 'disabled',
+      gatewayStatusFile: fx.gwFile,
+      pluginRuntimeFile: fx.plFile,
+      outboxStatusFile: fx.obFile,
+      backupDir: fx.bkDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, 'disabled') });
+    expect(staleObs.find(o => o.kind === 'outbox')?.status).toBe('unmeasured');
+    const staleEv = evaluateOpsStatus(toRows(staleObs, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(staleEv.isGreen).toBe(false);
+    expect(staleEv.overallStatus).toBe('unmeasured');
+    expect(staleEv.outbox.effectiveStatus).toBe('unmeasured');
+    expect(staleEv.outbox.label).toContain('chưa đo');
+
+    // Evaluator-side guard: even if row status='ok', stale evidenceObservedAt is downgraded to «chưa đo»
+    const directEv = evaluateOpsStatus(
+      toRows(healthyBundle(now.toISOString(), { outboxEvidenceAt: oldAt }), now.toISOString()),
+      new Date(now.getTime() + 10_000),
+    );
+    expect(directEv.isGreen).toBe(false);
+    expect(directEv.outbox.effectiveStatus).toBe('unmeasured');
+  });
+
+  test('F2: backup archive over hash cap reports «chưa đo» even with matching .sha256 + receipt and mutated content; raising cap hashes and detects integrity', async () => {
+    const { buildOpsCollectorConfigFromEnv, collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const now = new Date('2026-12-03T06:00:00.000Z');
+    const origBytes = Buffer.alloc(4096, 7);
+    const fx = await writeFixtureFiles('f2', now, origBytes);
+
+    // Mutate bytes inside archive AFTER .sha256 and receipt were written
+    const fh = await open(fx.bkFile, 'r+');
+    try {
+      await fh.write(Buffer.from('changed'), 0, 7, 128);
+    } finally {
+      await fh.close();
+    }
+    await utimes(fx.bkFile, now, now);
+
+    // Over cap (cap=1024 < 4096) with matching .sha256 + receipt -> MUST be unmeasured, NEVER green!
+    const overCapObs = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: 20,
+      remindersExpected: 'disabled',
+      gatewayStatusFile: fx.gwFile,
+      pluginRuntimeFile: fx.plFile,
+      outboxStatusFile: fx.obFile,
+      backupDir: fx.bkDir,
+      backupVerifyReceiptFile: fx.rcFile,
+      maxBackupHashBytes: 1024,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, 'disabled') });
+    expect(overCapObs.find(o => o.kind === 'backup')?.status).toBe('unmeasured');
+    const overCapEv = evaluateOpsStatus(toRows(overCapObs, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(overCapEv.isGreen).toBe(false);
+    expect(overCapEv.backup.effectiveStatus).toBe('unmeasured');
+    expect(overCapEv.backup.shaVerified).toBeNull();
+
+    // Operator raises cap via collector env config (OPS_BACKUP_MAX_HASH_BYTES=8192):
+    // mutated archive is now hashed and caught as warn (NOT green)!
+    const raisedCfg = buildOpsCollectorConfigFromEnv({
+      OPS_EXPECTED_PLUGIN_VERSION: '0.3.6',
+      OPS_EXPECTED_PROFILES: '20',
+      OPS_REMINDERS_EXPECTED: 'disabled',
+      OPS_GATEWAY_STATUS_FILE: fx.gwFile,
+      OPS_PLUGIN_RUNTIME_FILE: fx.plFile,
+      OPS_OUTBOX_STATUS_FILE: fx.obFile,
+      OPS_BACKUP_DIR: fx.bkDir,
+      OPS_BACKUP_VERIFY_RECEIPT: fx.rcFile,
+      OPS_BACKUP_MAX_HASH_BYTES: '8192',
+    });
+    expect(raisedCfg.maxBackupHashBytes).toBe(8192);
+    const mutatedHashedObs = await collectOpsObservations(raisedCfg, {
+      now: () => now,
+      hostname: () => 'd1-ai1',
+      readSystemdUnit: makeMockUnits(now, 'disabled'),
+    });
+    const mutatedHashedEv = evaluateOpsStatus(toRows(mutatedHashedObs, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(mutatedHashedEv.isGreen).toBe(false);
+    expect(mutatedHashedEv.backup.effectiveStatus).toBe('warn');
+
+    // Restore original intact bytes -> with raised cap, collector hashes current contents and turns GREEN
+    await writeFile(fx.bkFile, origBytes, { mode: 0o600 });
+    await utimes(fx.bkFile, now, now);
+    const intactHashedObs = await collectOpsObservations(raisedCfg, {
+      now: () => now,
+      hostname: () => 'd1-ai1',
+      readSystemdUnit: makeMockUnits(now, 'disabled'),
+    });
+    const intactHashedEv = evaluateOpsStatus(toRows(intactHashedObs, now.toISOString()), new Date(now.getTime() + 10_000));
+    expect(intactHashedEv.isGreen).toBe(true);
+    expect(intactHashedEv.backup.effectiveStatus).toBe('ok');
+    expect(intactHashedEv.backup.shaVerified).toBe(true);
+  });
+
+  test('F4: single source of expectations in collector config — web OPS_EXPECTED_PROFILES=5 is ignored on 20/20 run; omitted collector expectation reports «chưa đo»', async () => {
+    const { buildOpsCollectorConfigFromEnv, collectOpsObservations, writeOpsObservations } = await import('../src/server/ops-observer');
+    const { DEFAULT_OPS_THRESHOLDS, evaluateOpsStatus, OpsStatusService, readOpsExpectationsFromEnv } = await import('../src/server/ops-status');
+
+    // scripts/observe-ops.ts must NOT hardcode '20' fallback
+    const scriptSrc = await readFile(path.join(process.cwd(), 'scripts/observe-ops.ts'), 'utf8');
+    expect(scriptSrc).not.toContain("?? '20'");
+    expect(scriptSrc).not.toContain('?? "20"');
+    expect(buildOpsCollectorConfigFromEnv({}).expectedProfiles).toBeNull();
+    expect(buildOpsCollectorConfigFromEnv({}).expectedPluginVersion).toBeNull();
+    expect(buildOpsCollectorConfigFromEnv({}).remindersExpected).toBeNull();
+
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const fx = await writeFixtureFiles('f4', now);
+
+    // Real 20/20 collector run
+    const obs20 = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: 20,
+      remindersExpected: 'disabled',
+      gatewayStatusFile: fx.gwFile,
+      pluginRuntimeFile: fx.plFile,
+      outboxStatusFile: fx.obFile,
+      backupDir: fx.bkDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, 'not-found') });
+
+    const prevExpectedProfiles = process.env.OPS_EXPECTED_PROFILES;
+    const prevExpectedPlugin = process.env.OPS_EXPECTED_PLUGIN_VERSION;
+    process.env.OPS_EXPECTED_PROFILES = '5';
+    process.env.OPS_EXPECTED_PLUGIN_VERSION = '9.9.9';
+    try {
+      // Pure evaluator with readOpsExpectationsFromEnv(): web env MUST be ignored -> GREEN
+      const ev = evaluateOpsStatus(toRows(obs20, now.toISOString()), new Date(dbNowMs + 5_000), DEFAULT_OPS_THRESHOLDS, readOpsExpectationsFromEnv());
+      expect(ev.overallStatus).toBe('ok');
+      expect(ev.isGreen).toBe(true);
+      expect(ev.gateway.expectedProfiles).toBe(20);
+
+      // End-to-end DB OpsStatusService.snapshot(): web env MUST be ignored -> GREEN
+      await writeOpsObservations(h.operator, ids.tenant, obs20);
+      const snap = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 5_000) });
+      expect(snap.overallStatus).toBe('ok');
+      expect(snap.isGreen).toBe(true);
+      expect(snap.gateway.expectedProfiles).toBe(20);
+    } finally {
+      if (prevExpectedProfiles === undefined) delete process.env.OPS_EXPECTED_PROFILES;
+      else process.env.OPS_EXPECTED_PROFILES = prevExpectedProfiles;
+      if (prevExpectedPlugin === undefined) delete process.env.OPS_EXPECTED_PLUGIN_VERSION;
+      else process.env.OPS_EXPECTED_PLUGIN_VERSION = prevExpectedPlugin;
+    }
+
+    // Collector omitting expectedProfiles (even when gateway-status.json claims 20/20) -> «chưa đo», NEVER green
+    const obsNoExp = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: null,
+      remindersExpected: 'disabled',
+      gatewayStatusFile: fx.gwFile,
+      pluginRuntimeFile: fx.plFile,
+      outboxStatusFile: fx.obFile,
+      backupDir: fx.bkDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, 'not-found') });
+    const evNoExp = evaluateOpsStatus(toRows(obsNoExp, now.toISOString()), new Date(dbNowMs + 5_000));
+    expect(evNoExp.isGreen).toBe(false);
+    expect(evNoExp.overallStatus).toBe('unmeasured');
+    expect(evNoExp.gateway.effectiveStatus).toBe('unmeasured');
+    expect(evNoExp.gateway.expectedProfiles).toBeNull();
+  });
+
+  test('F5: OPS_REMINDERS_EXPECTED=disabled|enabled|unset behaves strictly per operator expectation, and healthy run with disabled+not-found is green on DB/PG16', async () => {
+    const { buildOpsCollectorConfigFromEnv, collectOpsObservations, writeOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus, OpsStatusService } = await import('../src/server/ops-status');
+
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const fx = await writeFixtureFiles('f5', now);
+
+    const run = async (
+      remindersExpected: 'disabled' | 'enabled' | null | undefined,
+      remMode: Parameters<typeof makeMockUnits>[1],
+    ) => {
+      const obs = await collectOpsObservations({
+        gatewayUnit: 'hermes-gateway.service',
+        outboxUnit: 'libetech-ai-os-outbox',
+        remindersUnit: 'libetech-ai-os-reminders',
+        expectedPluginVersion: '0.3.6',
+        expectedProfiles: 20,
+        remindersExpected,
+        gatewayStatusFile: fx.gwFile,
+        pluginRuntimeFile: fx.plFile,
+        outboxStatusFile: fx.obFile,
+        backupDir: fx.bkDir,
+      }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, remMode) });
+      return {
+        obs,
+        ev: evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(dbNowMs + 5_000)),
+      };
+    };
+
+    // Case 1: disabled + LoadState=not-found (real d1-ai1 state) -> «Đang tắt (đúng cấu hình)», GREEN
+    const dNotFound = await run('disabled', 'not-found');
+    expect(dNotFound.ev.reminders.effectiveStatus).toBe('disabled');
+    expect(dNotFound.ev.reminders.label).toBe('Đang tắt (đúng cấu hình)');
+    expect(dNotFound.ev.overallStatus).toBe('ok');
+    expect(dNotFound.ev.isGreen).toBe(true);
+
+    // Case 1b: disabled + installed timer disabled -> «Đang tắt (đúng cấu hình)», GREEN
+    const dOff = await run('disabled', 'disabled');
+    expect(dOff.ev.reminders.effectiveStatus).toBe('disabled');
+    expect(dOff.ev.reminders.label).toBe('Đang tắt (đúng cấu hình)');
+    expect(dOff.ev.overallStatus).toBe('ok');
+    expect(dOff.ev.isGreen).toBe(true);
+
+    // Case 1c: disabled + timer unexpectedly enabled -> WARN, NOT green
+    const dOn = await run('disabled', 'enabled-ok');
+    expect(dOn.ev.reminders.effectiveStatus).toBe('warn');
+    expect(dOn.ev.overallStatus).toBe('warn');
+    expect(dOn.ev.isGreen).toBe(false);
+
+    // Case 2: enabled + unit installed + timer on + fresh run + exit 0 -> OK, GREEN
+    const eOk = await run('enabled', 'enabled-ok');
+    expect(eOk.ev.reminders.effectiveStatus).toBe('ok');
+    expect(eOk.ev.overallStatus).toBe('ok');
+    expect(eOk.ev.isGreen).toBe(true);
+
+    // Case 2b: enabled missing ANY ONE condition -> NOT green
+    for (const brokenMode of [
+      'not-found',
+      'enabled-svc-not-found',
+      'disabled',
+      'enabled-stale',
+      'enabled-no-run',
+      'enabled-exit1',
+      'enabled-exit-null',
+    ] as const) {
+      const res = await run('enabled', brokenMode);
+      expect(res.ev.isGreen, `enabled + ${brokenMode} must NOT be green`).toBe(false);
+      expect(res.ev.reminders.effectiveStatus, `enabled + ${brokenMode} must not be ok`).not.toBe('ok');
+    }
+
+    // Case 3: OPS_REMINDERS_EXPECTED unset -> «chưa đo», NEVER green (regardless of unit state)
+    for (const mode of ['not-found', 'disabled', 'enabled-ok'] as const) {
+      const unset = await run(undefined, mode);
+      expect(unset.ev.reminders.effectiveStatus, `unset + ${mode}`).toBe('unmeasured');
+      expect(unset.ev.isGreen, `unset + ${mode}`).toBe(false);
+    }
+
+    // End-to-end DB/PG16 healthy run through buildOpsCollectorConfigFromEnv -> writeOpsObservations -> OpsStatusService.snapshot
+    const envCfg = buildOpsCollectorConfigFromEnv({
+      OPS_EXPECTED_PLUGIN_VERSION: '0.3.6',
+      OPS_EXPECTED_PROFILES: '20',
+      OPS_REMINDERS_EXPECTED: 'disabled',
+      OPS_GATEWAY_STATUS_FILE: fx.gwFile,
+      OPS_PLUGIN_RUNTIME_FILE: fx.plFile,
+      OPS_OUTBOX_STATUS_FILE: fx.obFile,
+      OPS_BACKUP_DIR: fx.bkDir,
+    });
+    const pgObs = await collectOpsObservations(envCfg, {
+      now: () => now,
+      hostname: () => 'd1-ai1',
+      readSystemdUnit: makeMockUnits(now, 'not-found'),
+    });
+    await writeOpsObservations(h.operator, ids.tenant, pgObs);
+    const pgSnap = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 5_000) });
+    expect(pgSnap.overallStatus).toBe('ok');
+    expect(pgSnap.isGreen).toBe(true);
+    expect(pgSnap.gateway.effectiveStatus).toBe('ok');
+    expect(pgSnap.plugins.effectiveStatus).toBe('ok');
+    expect(pgSnap.outbox.effectiveStatus).toBe('ok');
+    expect(pgSnap.reminders.effectiveStatus).toBe('disabled');
+    expect(pgSnap.reminders.label).toBe('Đang tắt (đúng cấu hình)');
+    expect(pgSnap.backup.effectiveStatus).toBe('ok');
+    expect(pgSnap.backup.shaVerified).toBe(true);
   });
 });

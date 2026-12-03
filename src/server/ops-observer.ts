@@ -6,7 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Database } from './db';
-import type { ObservationKind, RawObservationStatus } from './ops-status';
+import {
+  DEFAULT_OPS_THRESHOLDS,
+  type ObservationKind,
+  type RawObservationStatus,
+  type RemindersExpectedState,
+} from './ops-status';
 import { APP_VERSION } from './version';
 
 export type ObservationInput = {
@@ -35,9 +40,12 @@ export type OpsCollectorConfig = {
   gatewayUnit: string;
   outboxUnit: string;
   remindersUnit: string;
-  /** Mandatory expected bridge plugin version from release config; null/missing forces plugin check to «chưa đo». */
+  /** Mandatory expected bridge plugin version from collector config; null/missing forces plugin check to «chưa đo». */
   expectedPluginVersion?: string | null;
-  expectedProfiles: number;
+  /** Mandatory expected gateway connected profile count from collector config; null/missing forces gateway check to «chưa đo». */
+  expectedProfiles?: number | null;
+  /** Mandatory expected state for migration 031 reminders ('disabled' | 'enabled'); null/missing forces reminders check to «chưa đo». */
+  remindersExpected?: RemindersExpectedState | null;
   /** Required plugin profile names that must appear in every observation run (default: ['libetech']). */
   requiredPluginProfiles?: string[];
   gatewayStatusFile?: string;
@@ -46,7 +54,7 @@ export type OpsCollectorConfig = {
   backupDir?: string;
   backupVerifyReceiptFile?: string;
   pluginDiskManifestPath?: string;
-  /** Cap (bytes) for streaming SHA-256 verification of latest backup archive (default: 512 MiB). */
+  /** Cap (bytes) for streaming SHA-256 verification of latest backup archive (default: 512 MiB; operator-configurable via OPS_BACKUP_MAX_HASH_BYTES). */
   maxBackupHashBytes?: number;
 };
 
@@ -62,7 +70,59 @@ const SAFE_ARCHIVE_RE = /^[A-Za-z0-9._-]+\.(?:dump|sql\.gz|tar\.gz)$/;
 const SAFE_VERSION_RE = /^[0-9A-Za-z._-]{1,32}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const MAX_JSON_FILE_BYTES = 256 * 1024;
-const DEFAULT_MAX_BACKUP_HASH_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_MAX_BACKUP_HASH_BYTES = 512 * 1024 * 1024;
+const MAX_ALLOWED_BACKUP_HASH_BYTES = 64 * 1024 * 1024 * 1024;
+
+/**
+ * Single authoritative source of collector expectations & paths (`ops-observe.env`).
+ * Missing expectations (OPS_EXPECTED_PROFILES, OPS_EXPECTED_PLUGIN_VERSION, OPS_REMINDERS_EXPECTED)
+ * stay `null` (fail-closed -> «chưa đo»), never hardcoded defaults.
+ */
+export function buildOpsCollectorConfigFromEnv(env: Record<string, string | undefined> = process.env): OpsCollectorConfig {
+  const rawExpectedProfiles = env.OPS_EXPECTED_PROFILES?.trim();
+  const parsedExpectedProfiles = rawExpectedProfiles && /^\d+$/.test(rawExpectedProfiles)
+    ? Number(rawExpectedProfiles)
+    : NaN;
+  const expectedProfiles =
+    Number.isInteger(parsedExpectedProfiles) && parsedExpectedProfiles >= 1 && parsedExpectedProfiles <= 1000
+      ? parsedExpectedProfiles
+      : null;
+
+  const rawRemindersExpected = env.OPS_REMINDERS_EXPECTED?.trim().toLowerCase();
+  const remindersExpected: RemindersExpectedState | null =
+    rawRemindersExpected === 'disabled' || rawRemindersExpected === 'enabled'
+      ? rawRemindersExpected
+      : null;
+
+  const requiredPluginProfiles = (env.OPS_REQUIRED_PLUGIN_PROFILES ?? 'libetech')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  const rawMaxHash = env.OPS_BACKUP_MAX_HASH_BYTES?.trim();
+  const parsedMaxHash = rawMaxHash && /^\d+$/.test(rawMaxHash) ? Number(rawMaxHash) : NaN;
+  const maxBackupHashBytes =
+    Number.isSafeInteger(parsedMaxHash) && parsedMaxHash >= 1 && parsedMaxHash <= MAX_ALLOWED_BACKUP_HASH_BYTES
+      ? parsedMaxHash
+      : DEFAULT_MAX_BACKUP_HASH_BYTES;
+
+  return {
+    gatewayUnit: env.OPS_GATEWAY_UNIT?.trim() || 'hermes-gateway.service',
+    outboxUnit: env.OPS_OUTBOX_UNIT?.trim() || 'libetech-ai-os-outbox',
+    remindersUnit: env.OPS_REMINDERS_UNIT?.trim() || 'libetech-ai-os-reminders',
+    expectedPluginVersion: env.OPS_EXPECTED_PLUGIN_VERSION?.trim() || null,
+    expectedProfiles,
+    remindersExpected,
+    requiredPluginProfiles: requiredPluginProfiles.length ? requiredPluginProfiles : ['libetech'],
+    gatewayStatusFile: env.OPS_GATEWAY_STATUS_FILE?.trim() || undefined,
+    pluginRuntimeFile: env.OPS_PLUGIN_RUNTIME_FILE?.trim() || undefined,
+    outboxStatusFile: env.OPS_OUTBOX_STATUS_FILE?.trim() || undefined,
+    backupDir: env.OPS_BACKUP_DIR?.trim() || undefined,
+    backupVerifyReceiptFile: env.OPS_BACKUP_VERIFY_RECEIPT?.trim() || undefined,
+    pluginDiskManifestPath: env.OPS_PLUGIN_DISK_MANIFEST?.trim() || undefined,
+    maxBackupHashBytes,
+  };
+}
 
 // Defense-in-depth patterns blocking secrets, connection strings, bot tokens, private keys, and Telegram group chat IDs
 const FORBIDDEN_PATTERNS: { name: string; re: RegExp }[] = [
@@ -251,6 +311,19 @@ function cleanIso(value: unknown): string | null {
   return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }
 
+function checkCollectorEvidenceAge(
+  iso: string | null,
+  nowMs: number,
+  maxAgeSeconds: number = DEFAULT_OPS_THRESHOLDS.observationMaxAgeSeconds,
+  futureSkewSeconds: number = DEFAULT_OPS_THRESHOLDS.futureSkewToleranceSeconds,
+): { ok: boolean; missing: boolean; skewed: boolean; stale: boolean } {
+  if (!iso) return { ok: false, missing: true, skewed: false, stale: true };
+  const diffSec = Math.floor((nowMs - Date.parse(iso)) / 1000);
+  if (diffSec < -futureSkewSeconds) return { ok: false, missing: false, skewed: true, stale: true };
+  const stale = Math.max(0, diffSec) > maxAgeSeconds;
+  return { ok: !stale, missing: false, skewed: false, stale };
+}
+
 const gatewayStatusFileSchema = z.object({
   connectedProfiles: z.number().int().min(0).max(1000),
   expectedProfiles: z.number().int().min(1).max(1000).optional(),
@@ -369,23 +442,29 @@ async function inspectBackupDir(
       if (m) sidecarSha256 = m[1];
     }
 
-    // Stream-hash actual archive contents bounded by maxBackupHashBytes (B5)
-    const computedSha256 = latest.size <= maxBackupHashBytes
-      ? await sha256RegularFileCapped(latest.fullPath, maxBackupHashBytes)
+    // Stream-hash actual archive contents bounded by maxBackupHashBytes (B5 + F2: never green without hashing current bytes)
+    const safeCap = Number.isSafeInteger(maxBackupHashBytes) && maxBackupHashBytes >= 1
+      ? maxBackupHashBytes
+      : DEFAULT_MAX_BACKUP_HASH_BYTES;
+    const overHashCap = latest.size > safeCap;
+    const computedSha256 = !overHashCap
+      ? await sha256RegularFileCapped(latest.fullPath, safeCap)
       : null;
 
     let archiveSha256: string | null = computedSha256 ?? sidecarSha256;
     let shaVerified: boolean | null = null;
     let shaMismatch = false;
-    if (computedSha256 && sidecarSha256) {
-      if (computedSha256 === sidecarSha256) {
-        shaVerified = true;
+    if (computedSha256) {
+      if (sidecarSha256) {
+        if (computedSha256 === sidecarSha256) {
+          shaVerified = true;
+        } else {
+          shaVerified = false;
+          shaMismatch = true;
+        }
       } else {
         shaVerified = false;
-        shaMismatch = true;
       }
-    } else if (!sidecarSha256) {
-      shaVerified = false;
     }
 
     let restoreVerifiedAt: string | null = null;
@@ -415,18 +494,27 @@ async function inspectBackupDir(
     if (shaMismatch) {
       status = 'warn';
       summary = `SHA-256 thực tế của ${latest.name} không khớp tệp .sha256 đi kèm.`;
-    } else if (!sidecarSha256 && restoreVerified !== true) {
+    } else if (!computedSha256) {
+      // F2: Any archive whose current contents the collector could not stream-hash NEVER turns green,
+      // even when .sha256 and a prior restore receipt match.
+      if (restoreVerified === false) {
+        status = 'warn';
+        summary = `Phục hồi thử gần nhất không đạt hoặc lệch SHA cho ${latest.name}.`;
+      } else {
+        status = 'unmeasured';
+        summary = overHashCap
+          ? `Bản sao lưu ${latest.name} vượt trần tự băm (${safeCap} byte) — chưa đo nội dung hiện tại (nâng OPS_BACKUP_MAX_HASH_BYTES nếu cần).`
+          : `Không tự băm được SHA-256 nội dung hiện tại cho bản sao lưu ${latest.name} — chưa đo.`;
+      }
+    } else if (!sidecarSha256) {
       status = 'warn';
       summary = `Thiếu tệp .sha256 hợp lệ cho bản sao lưu ${latest.name}.`;
     } else if (restoreVerified === false) {
       status = 'warn';
       summary = `Phục hồi thử gần nhất không đạt hoặc lệch SHA cho ${latest.name}.`;
-    } else if (shaVerified === true || restoreVerified === true) {
+    } else if (shaVerified === true) {
       status = 'ok';
       summary = `Bản sao lưu gần nhất đã xác minh SHA: ${latest.name}`;
-    } else {
-      status = 'unmeasured';
-      summary = `Bản sao lưu ${latest.name} vượt trần tự băm và chưa có biên nhận phục hồi thử khớp SHA.`;
     }
 
     return {
@@ -474,7 +562,10 @@ export async function collectOpsObservations(
   const gwNotFound = isUnitNotFound(gwUnit);
   const gwActive = gwUnit && !gwNotFound ? gwUnit.activeState === 'active' : null;
   const expectedProfiles =
-    Number.isInteger(config.expectedProfiles) && config.expectedProfiles >= 1 && config.expectedProfiles <= 1000
+    typeof config.expectedProfiles === 'number' &&
+    Number.isInteger(config.expectedProfiles) &&
+    config.expectedProfiles >= 1 &&
+    config.expectedProfiles <= 1000
       ? config.expectedProfiles
       : null;
   let connectedProfiles: number | null = null;
@@ -488,7 +579,7 @@ export async function collectOpsObservations(
       const parsed = gatewayStatusFileSchema.safeParse(safeFile.data);
       if (parsed.success) {
         connectedProfiles = parsed.data.connectedProfiles;
-        // B3: NEVER let the status file override operator-configured expectedProfiles; keep it only for cross-check!
+        // B3 + F4: NEVER let the status file override operator-configured expectedProfiles; keep it only for cross-check!
         reportedExpectedProfiles = parsed.data.expectedProfiles ?? null;
         // B4: NEVER fall back to file mtime when runtime observedAt is absent!
         gwEvidenceAt = cleanIso(parsed.data.observedAt);
@@ -505,6 +596,9 @@ export async function collectOpsObservations(
   } else if (gwActive === false || gwUnit?.activeState === 'failed') {
     gwStatus = 'error';
     gwSummary = `Gateway không chạy (${gwUnit?.activeState ?? 'inactive'}).`;
+  } else if (gwActive === true && expectedProfiles === null) {
+    gwStatus = 'unmeasured';
+    gwSummary = 'Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo.';
   } else if (gwActive === true && connectedProfiles !== null && expectedProfiles !== null && gwEvidenceAt !== null) {
     if (connectedProfiles < expectedProfiles) {
       gwStatus = 'warn';
@@ -646,6 +740,7 @@ export async function collectOpsObservations(
   let pendingCount: number | null = null;
   let uncertainCount: number | null = null;
   let deadCount: number | null = null;
+  let outboxEvidenceAt: string | null = null;
   if (config.outboxStatusFile) {
     const safeOutbox = await readSafeJsonFile(config.outboxStatusFile);
     if (safeOutbox) {
@@ -654,10 +749,12 @@ export async function collectOpsObservations(
         pendingCount = parsed.data.pendingCount;
         uncertainCount = parsed.data.uncertainCount;
         deadCount = parsed.data.deadCount;
+        outboxEvidenceAt = cleanIso(parsed.data.observedAt);
       }
     }
   }
 
+  const outboxEv = checkCollectorEvidenceAge(outboxEvidenceAt, now.getTime());
   let outboxStatus: RawObservationStatus = 'unmeasured';
   let outboxSummary = 'Chưa đo được unit outbox.';
   if (outboxNotFound) {
@@ -675,12 +772,20 @@ export async function collectOpsObservations(
   } else if (outboxEnabled === true && outboxExit !== 0) {
     outboxStatus = 'unmeasured';
     outboxSummary = 'Outbox có mốc chạy gần nhất nhưng thiếu mã thoát xác định — chưa đo.';
-  } else if (outboxEnabled === true && ((deadCount ?? 0) > 0 || (uncertainCount ?? 0) > 0)) {
-    outboxStatus = 'warn';
-    outboxSummary = `Outbox còn tin lỗi/chưa xác nhận (dead=${deadCount ?? 'chưa đo'}, uncertain=${uncertainCount ?? 'chưa đo'}).`;
   } else if (outboxEnabled === true && (deadCount === null || uncertainCount === null)) {
     outboxStatus = 'unmeasured';
     outboxSummary = 'Timer outbox đang chạy nhưng chưa đo được số thư chết/bất định — chưa đo.';
+  } else if (outboxEnabled === true && outboxEv.missing) {
+    outboxStatus = 'unmeasured';
+    outboxSummary = 'Tệp trạng thái outbox thiếu mốc thời gian observedAt — chưa đo.';
+  } else if (outboxEnabled === true && !outboxEv.ok) {
+    outboxStatus = 'unmeasured';
+    outboxSummary = outboxEv.skewed
+      ? 'Mốc thời gian tệp trạng thái outbox lệch về tương lai — chưa đo.'
+      : 'Số đếm outbox trong tệp trạng thái đã quá ngưỡng làm mới — chưa đo.';
+  } else if (outboxEnabled === true && ((deadCount ?? 0) > 0 || (uncertainCount ?? 0) > 0)) {
+    outboxStatus = 'warn';
+    outboxSummary = `Outbox còn tin lỗi/chưa xác nhận (dead=${deadCount ?? 'chưa đo'}, uncertain=${uncertainCount ?? 'chưa đo'}).`;
   } else if (outboxEnabled === true && outboxLastRunAt && outboxExit === 0 && deadCount === 0 && uncertainCount === 0) {
     outboxStatus = 'ok';
     outboxSummary = 'Outbox hoạt động (exit=0, dead=0, uncertain=0).';
@@ -704,50 +809,96 @@ export async function collectOpsObservations(
       pendingCount,
       uncertainCount,
       deadCount,
+      evidenceObservedAt: outboxEvidenceAt,
     },
   });
 
-  // 4. Reminders latest run (read-only; NEVER enables migration 031 reminders; B4: LoadState=not-found -> unmeasured, NOT disabled!)
+  // 4. Reminders latest run (read-only; NEVER enables migration 031 reminders; F5: evaluated against OPS_REMINDERS_EXPECTED)
+  const remindersExpected: RemindersExpectedState | null =
+    config.remindersExpected === 'disabled' || config.remindersExpected === 'enabled'
+      ? config.remindersExpected
+      : null;
   const remTimer = await readUnit(`${config.remindersUnit}.timer`);
   const remSvc = await readUnit(`${config.remindersUnit}.service`);
-  const remNotFound = isUnitNotFound(remTimer);
+  const remTimerNotFound = isUnitNotFound(remTimer);
+  const remSvcNotFound = isUnitNotFound(remSvc);
   const remExplicitlyDisabled = Boolean(
     remTimer &&
-    !remNotFound &&
+    !remTimerNotFound &&
     remTimer.activeState !== 'active' &&
     remTimer.activeState !== 'failed' &&
     ['disabled', 'masked', 'static', 'indirect'].includes(remTimer.unitFileState),
   );
-  const remEnabled = remTimer && !remNotFound
+  const remEnabled = remTimer && !remTimerNotFound
     ? (remTimer.unitFileState === 'enabled' || remTimer.activeState === 'active'
       ? true
       : remExplicitlyDisabled
         ? false
         : null)
     : null;
-  const remLastRunAt = remSvc && !isUnitNotFound(remSvc) ? usToIso(remSvc.execMainExitTimestampUs) : null;
-  const remExit = remSvc && !isUnitNotFound(remSvc) ? remSvc.execMainStatus : null;
+  const remTimerFailed = Boolean(remTimer && !remTimerNotFound && remTimer.activeState === 'failed');
+  const remSvcFailed = Boolean(remSvc && !remSvcNotFound && remSvc.activeState === 'failed');
+  const remLastRunAt = remSvc && !remSvcNotFound ? usToIso(remSvc.execMainExitTimestampUs) : null;
+  const remExit = remSvc && !remSvcNotFound ? remSvc.execMainStatus : null;
 
   let remStatus: RawObservationStatus = 'unmeasured';
   let remSummary = 'Chưa đo được unit lịch nhắc (031).';
-  if (remNotFound) {
-    remStatus = 'unmeasured';
-    remSummary = 'Unit lịch nhắc (031) chưa được cài đặt (LoadState=not-found) — chưa đo.';
-  } else if (remSvc?.activeState === 'failed' || (remEnabled === true && remExit !== null && remExit !== 0)) {
+  if (remSvcFailed || remTimerFailed) {
     remStatus = 'error';
     remSummary = `Unit lịch nhắc lỗi (exit=${remExit ?? 'unknown'}).`;
-  } else if (remEnabled === false) {
-    remStatus = 'disabled';
-    remSummary = 'Lịch nhắc (031) đang tắt chủ đích.';
-  } else if (remEnabled === true && remLastRunAt && remExit === 0) {
-    remStatus = 'ok';
-    remSummary = 'Lịch nhắc đang bật (exit=0).';
-  } else if (remEnabled === true && remLastRunAt && remExit === null) {
+  } else if (!remindersExpected) {
     remStatus = 'unmeasured';
-    remSummary = 'Lịch nhắc đang bật nhưng thiếu mã thoát xác định — chưa đo.';
-  } else if (remEnabled === true) {
-    remStatus = 'warn';
-    remSummary = 'Timer lịch nhắc đang bật nhưng chưa ghi nhận lần chạy.';
+    remSummary = 'Thiếu cấu hình kỳ vọng lịch nhắc (OPS_REMINDERS_EXPECTED=disabled|enabled) — chưa đo.';
+  } else if (remindersExpected === 'disabled') {
+    if (!remTimer) {
+      remStatus = 'unmeasured';
+      remSummary = 'Chưa đo được unit lịch nhắc (031).';
+    } else if (remEnabled === true) {
+      remStatus = 'warn';
+      remSummary = 'Lịch nhắc (031) đang bật nhưng cấu hình kỳ vọng đang tắt (OPS_REMINDERS_EXPECTED=disabled).';
+    } else if (remTimerNotFound) {
+      remStatus = 'disabled';
+      remSummary = 'Unit lịch nhắc (031) chưa cài — đang tắt (đúng cấu hình).';
+    } else if (remEnabled === false) {
+      remStatus = 'disabled';
+      remSummary = 'Timer lịch nhắc (031) đang tắt — đang tắt (đúng cấu hình).';
+    } else {
+      remStatus = 'unmeasured';
+      remSummary = 'Chưa xác định được trạng thái bật/tắt của unit lịch nhắc (031).';
+    }
+  } else {
+    // remindersExpected === 'enabled'
+    const remRunFresh = checkCollectorEvidenceAge(
+      remLastRunAt,
+      now.getTime(),
+      DEFAULT_OPS_THRESHOLDS.remindersRunMaxAgeSeconds,
+      DEFAULT_OPS_THRESHOLDS.futureSkewToleranceSeconds,
+    );
+    if (!remTimer || !remSvc) {
+      remStatus = 'unmeasured';
+      remSummary = 'Chưa đo được unit lịch nhắc (031).';
+    } else if (remTimerNotFound || remSvcNotFound) {
+      remStatus = 'warn';
+      remSummary = 'Kỳ vọng bật lịch nhắc (OPS_REMINDERS_EXPECTED=enabled) nhưng unit chưa được cài đặt (LoadState=not-found).';
+    } else if (remEnabled === false) {
+      remStatus = 'warn';
+      remSummary = 'Kỳ vọng bật lịch nhắc (OPS_REMINDERS_EXPECTED=enabled) nhưng timer đang tắt.';
+    } else if (remEnabled !== true) {
+      remStatus = 'unmeasured';
+      remSummary = 'Chưa đo được trạng thái bật/tắt của timer lịch nhắc (031).';
+    } else if (remExit !== null && remExit !== 0) {
+      remStatus = 'error';
+      remSummary = `Unit lịch nhắc lỗi (exit=${remExit}).`;
+    } else if (!remLastRunAt || !remRunFresh.ok) {
+      remStatus = 'warn';
+      remSummary = 'Timer lịch nhắc đang bật nhưng chưa ghi nhận lần chạy mới trong ngưỡng.';
+    } else if (remExit === null) {
+      remStatus = 'unmeasured';
+      remSummary = 'Lịch nhắc đang bật nhưng thiếu mã thoát xác định — chưa đo.';
+    } else if (remExit === 0) {
+      remStatus = 'ok';
+      remSummary = 'Lịch nhắc đang bật đúng cấu hình (exit=0).';
+    }
   }
 
   out.push({
@@ -760,8 +911,14 @@ export async function collectOpsObservations(
     status: remStatus,
     summary: remSummary,
     payload: {
-      loadState: remNotFound ? 'not-found' : (remTimer?.loadState ?? 'unknown'),
-      unitState: remNotFound ? 'not-found' : (remSvc?.activeState === 'failed' ? 'failed' : (remTimer?.activeState ?? 'unknown')),
+      expectedState: remindersExpected,
+      loadState: remTimerNotFound ? 'not-found' : (remTimer?.loadState ?? 'unknown'),
+      serviceLoadState: remSvcNotFound ? 'not-found' : (remSvc?.loadState ?? 'unknown'),
+      unitState: remTimerFailed || remSvcFailed
+        ? 'failed'
+        : remTimerNotFound
+          ? 'not-found'
+          : (remTimer?.activeState ?? 'unknown'),
       timerEnabled: remEnabled,
       enabledTargets: null,
       lastRunAt: remLastRunAt,

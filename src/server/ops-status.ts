@@ -7,6 +7,7 @@ export type ObservationKind = 'gateway' | 'plugin_runtime' | 'outbox' | 'reminde
 export type RawObservationStatus = 'ok' | 'warn' | 'error' | 'disabled' | 'unmeasured';
 export type EffectiveStatus = 'ok' | 'warn' | 'error' | 'disabled' | 'unmeasured';
 export type OverallOpsStatus = 'ok' | 'warn' | 'error' | 'unmeasured';
+export type RemindersExpectedState = 'disabled' | 'enabled';
 
 export type ObservationRow = {
   id: string;
@@ -46,27 +47,21 @@ export const DEFAULT_OPS_THRESHOLDS: OpsThresholds = {
 export type OpsExpectations = {
   /** Required plugin profile names that must be present & verified in the latest run (default: ['libetech']). */
   requiredPluginProfiles: string[];
-  /** Optional expected gateway connected profile count from operator config. */
-  expectedGatewayProfiles?: number;
 };
 
 export const DEFAULT_OPS_EXPECTATIONS: OpsExpectations = {
   requiredPluginProfiles: ['libetech'],
 };
 
+/**
+ * Single source of truth (F4): expectations live exclusively in the collector config (`ops-observe.env`)
+ * and are written into each observation row by the collector. The web evaluator intentionally ignores
+ * web-process expectation env vars (such as `OPS_EXPECTED_PROFILES` or `OPS_EXPECTED_PLUGIN_VERSION`)
+ * so web and collector cannot drift.
+ */
 export function readOpsExpectationsFromEnv(): OpsExpectations {
-  const profilesRaw = (process.env.OPS_REQUIRED_PLUGIN_PROFILES ?? 'libetech')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
-  const expectedProfilesEnv = process.env.OPS_EXPECTED_PROFILES;
-  const parsedExpected = expectedProfilesEnv ? Number(expectedProfilesEnv) : NaN;
   return {
-    requiredPluginProfiles: profilesRaw.length ? profilesRaw : ['libetech'],
-    expectedGatewayProfiles:
-      Number.isInteger(parsedExpected) && parsedExpected >= 1 && parsedExpected <= 1000
-        ? parsedExpected
-        : undefined,
+    requiredPluginProfiles: [...DEFAULT_OPS_EXPECTATIONS.requiredPluginProfiles],
   };
 }
 
@@ -122,9 +117,11 @@ export type OutboxCheckView = BaseCheckView & {
   pendingCount: number | null;
   uncertainCount: number | null;
   deadCount: number | null;
+  evidenceObservedAt: string | null;
 };
 
 export type RemindersCheckView = BaseCheckView & {
+  expectedState?: RemindersExpectedState | null;
   unitState: string | null;
   loadState?: string | null;
   timerEnabled: boolean | null;
@@ -328,7 +325,7 @@ function statusLabel(status: EffectiveStatus): string {
     case 'error':
       return 'Lỗi cần xử lý';
     case 'disabled':
-      return 'Đang tắt (chủ đích)';
+      return 'Đang tắt (đúng cấu hình)';
     default:
       return 'chưa đo';
   }
@@ -353,7 +350,6 @@ function evaluateGateway(
   row: ObservationRow | undefined,
   nowMs: number,
   t: OpsThresholds,
-  expectations: OpsExpectations,
 ): GatewayCheckView {
   if (!row) {
     return {
@@ -423,12 +419,6 @@ function evaluateGateway(
     } else if (!ev.ok) {
       effectiveStatus = 'unmeasured';
       reasons.push(ev.skewed ? 'Mốc thời gian bằng chứng gateway lệch tương lai — chưa đo.' : 'Dữ liệu số hồ sơ kết nối từ nguồn gateway đã cũ — chưa đo.');
-    } else if (
-      expectations.expectedGatewayProfiles !== undefined &&
-      expectedProfiles !== expectations.expectedGatewayProfiles
-    ) {
-      effectiveStatus = 'warn';
-      reasons.push(`Mẫu số hồ sơ gateway kỳ vọng không khớp cấu hình (${expectedProfiles} ≠ ${expectations.expectedGatewayProfiles}).`);
     } else if (connectedProfiles < expectedProfiles) {
       effectiveStatus = 'warn';
       reasons.push(`Số hồ sơ gateway kết nối thấp hơn kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
@@ -654,6 +644,7 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
       pendingCount: null,
       uncertainCount: null,
       deadCount: null,
+      evidenceObservedAt: null,
     };
   }
   const clk = checkRowClock(row, nowMs, t, 'outbox');
@@ -666,6 +657,7 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   const pendingCount = asNonNegInt(p.pendingCount);
   const uncertainCount = asNonNegInt(p.uncertainCount);
   const deadCount = asNonNegInt(p.deadCount);
+  const evidenceObservedAt = asIso(p.evidenceObservedAt);
   const reasons: string[] = [];
 
   if (!clk.ok) {
@@ -688,11 +680,13 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
       pendingCount,
       uncertainCount,
       deadCount,
+      evidenceObservedAt,
     };
   }
 
   let effectiveStatus: EffectiveStatus = 'unmeasured';
   const runFresh = freshnessOf(lastRunAt, nowMs, t.outboxRunMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const ev = checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
   if (unitState === 'failed' || (lastExitCode !== null && lastExitCode !== 0) || row.status === 'error') {
     effectiveStatus = 'error';
     reasons.push(`Outbox chạy lỗi (unit=${unitState ?? 'không rõ'}, exit=${lastExitCode ?? 'không rõ'}).`);
@@ -712,12 +706,18 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     // Explicit positive exit code (0) is mandatory; null exit code NEVER passes as green.
     effectiveStatus = 'unmeasured';
     reasons.push('Outbox có mốc chạy mới nhưng thiếu mã thoát xác định (lastExitCode=null) — chưa đo.');
-  } else if ((deadCount !== null && deadCount > 0) || (uncertainCount !== null && uncertainCount > 0)) {
-    effectiveStatus = 'warn';
-    reasons.push(`Outbox còn tin lỗi/chưa xác nhận (dead=${deadCount ?? 'chưa đo'}, uncertain=${uncertainCount ?? 'chưa đo'}).`);
   } else if (deadCount === null || uncertainCount === null) {
     effectiveStatus = 'unmeasured';
     reasons.push('Chưa đo được số thư chết/bất định (deadCount/uncertainCount=null) của outbox — chưa đo.');
+  } else if (ev.missing) {
+    effectiveStatus = 'unmeasured';
+    reasons.push('Bằng chứng số đếm outbox thiếu mốc thời gian observedAt — chưa đo.');
+  } else if (!ev.ok) {
+    effectiveStatus = 'unmeasured';
+    reasons.push(ev.skewed ? 'Mốc thời gian bằng chứng số đếm outbox lệch tương lai — chưa đo.' : 'Dữ liệu số đếm outbox đã cũ quá ngưỡng — chưa đo.');
+  } else if (deadCount > 0 || uncertainCount > 0) {
+    effectiveStatus = 'warn';
+    reasons.push(`Outbox còn tin lỗi/chưa xác nhận (dead=${deadCount}, uncertain=${uncertainCount}).`);
   } else if (row.status === 'warn') {
     effectiveStatus = 'warn';
     reasons.push(row.summary || 'Outbox có cảnh báo.');
@@ -749,6 +749,7 @@ function evaluateOutbox(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     pendingCount,
     uncertainCount,
     deadCount,
+    evidenceObservedAt,
   };
 }
 
@@ -756,6 +757,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
   if (!row) {
     return {
       ...baseMissing(t.observationMaxAgeSeconds, 'Thiếu quan sát lịch nhắc (031) trong lần đo mới nhất.'),
+      expectedState: null,
       unitState: null,
       loadState: null,
       timerEnabled: null,
@@ -766,8 +768,12 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
   }
   const clk = checkRowClock(row, nowMs, t, 'lịch nhắc');
   const p = row.payload ?? {};
+  const rawExpected = asString(p.expectedState);
+  const expectedState: RemindersExpectedState | null =
+    rawExpected === 'disabled' || rawExpected === 'enabled' ? rawExpected : null;
   const unitState = asString(p.unitState);
   const loadState = asString(p.loadState);
+  const serviceLoadState = asString(p.serviceLoadState);
   const timerEnabled = asBoolean(p.timerEnabled);
   const enabledTargets = asNonNegInt(p.enabledTargets);
   const lastRunAt = asIso(p.lastRunAt);
@@ -787,6 +793,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
       collectorHost: row.collector_host,
       summary: row.summary,
       reasons,
+      expectedState,
       unitState,
       loadState,
       timerEnabled,
@@ -798,45 +805,81 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
 
   let effectiveStatus: EffectiveStatus = 'unmeasured';
   const unitNotFound = loadState === 'not-found' || unitState === 'not-found';
+  const serviceNotFound = serviceLoadState === 'not-found';
   if (unitState === 'failed' || row.status === 'error') {
     effectiveStatus = 'error';
     reasons.push(`Unit lịch nhắc đang lỗi (${unitState ?? 'failed'}).`);
-  } else if (unitNotFound) {
+  } else if (!expectedState) {
     effectiveStatus = 'unmeasured';
-    reasons.push('Unit lịch nhắc (031) chưa được cài đặt (LoadState=not-found) — chưa đo.');
-  } else if (timerEnabled === false && row.status !== 'unmeasured') {
-    effectiveStatus = 'disabled';
-  } else if (timerEnabled === true) {
-    const runFresh = freshnessOf(lastRunAt, nowMs, t.remindersRunMaxAgeSeconds, t.futureSkewToleranceSeconds);
-    if (lastExitCode !== null && lastExitCode !== 0) {
-      effectiveStatus = 'error';
-      reasons.push(`Lịch nhắc thoát mã lỗi ${lastExitCode}.`);
-    } else if (!lastRunAt || runFresh.stale) {
+    reasons.push('Thiếu cấu hình kỳ vọng lịch nhắc (OPS_REMINDERS_EXPECTED=disabled|enabled) — chưa đo.');
+  } else if (expectedState === 'disabled') {
+    if (timerEnabled === true) {
       effectiveStatus = 'warn';
-      reasons.push('Lịch nhắc đang bật nhưng chưa thấy lần chạy mới trong ngưỡng.');
-    } else if (lastExitCode !== 0) {
-      effectiveStatus = 'unmeasured';
-      reasons.push('Lịch nhắc đang bật nhưng thiếu mã thoát xác định (lastExitCode=null) — chưa đo.');
-    } else if (row.status === 'warn') {
-      effectiveStatus = 'warn';
-      reasons.push(row.summary || 'Lịch nhắc có cảnh báo.');
-    } else if (row.status === 'unmeasured') {
-      effectiveStatus = 'unmeasured';
-      reasons.push(row.summary || 'Chưa đo được lịch nhắc.');
-    } else if (row.status === 'ok') {
-      effectiveStatus = 'ok';
+      reasons.push('Timer lịch nhắc (031) đang bật, lệch cấu hình kỳ vọng đang tắt (OPS_REMINDERS_EXPECTED=disabled).');
+    } else if (unitNotFound || timerEnabled === false) {
+      if (row.status === 'warn') {
+        effectiveStatus = 'warn';
+        reasons.push(row.summary || 'Lịch nhắc có cảnh báo.');
+      } else if (row.status === 'unmeasured') {
+        effectiveStatus = 'unmeasured';
+        reasons.push(row.summary || 'Chưa đo được lịch nhắc.');
+      } else if (row.status === 'disabled' || row.status === 'ok') {
+        effectiveStatus = 'disabled';
+      } else {
+        effectiveStatus = 'unmeasured';
+        reasons.push('Trạng thái lịch nhắc không xác định — chưa đo.');
+      }
     } else {
       effectiveStatus = 'unmeasured';
-      reasons.push('Trạng thái lịch nhắc không xác định — chưa đo.');
+      reasons.push('Chưa đo được trạng thái unit lịch nhắc (031).');
     }
   } else {
-    effectiveStatus = 'unmeasured';
-    reasons.push('Chưa đo được trạng thái bật/tắt của timer lịch nhắc.');
+    // expectedState === 'enabled': unit must exist, timer enabled, recent run fresh and exit 0.
+    if (unitNotFound || serviceNotFound) {
+      effectiveStatus = 'warn';
+      reasons.push('Cấu hình kỳ vọng bật lịch nhắc (OPS_REMINDERS_EXPECTED=enabled) nhưng unit chưa được cài đặt (LoadState=not-found).');
+    } else if (timerEnabled === false) {
+      effectiveStatus = 'warn';
+      reasons.push('Cấu hình kỳ vọng bật lịch nhắc (OPS_REMINDERS_EXPECTED=enabled) nhưng timer đang tắt.');
+    } else if (timerEnabled !== true) {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Chưa đo được trạng thái bật/tắt của timer lịch nhắc.');
+    } else {
+      const runFresh = freshnessOf(lastRunAt, nowMs, t.remindersRunMaxAgeSeconds, t.futureSkewToleranceSeconds);
+      if (lastExitCode !== null && lastExitCode !== 0) {
+        effectiveStatus = 'error';
+        reasons.push(`Lịch nhắc thoát mã lỗi ${lastExitCode}.`);
+      } else if (!lastRunAt || runFresh.stale) {
+        effectiveStatus = 'warn';
+        reasons.push('Lịch nhắc đang bật nhưng chưa thấy lần chạy mới trong ngưỡng.');
+      } else if (lastExitCode !== 0) {
+        effectiveStatus = 'unmeasured';
+        reasons.push('Lịch nhắc đang bật nhưng thiếu mã thoát xác định (lastExitCode=null) — chưa đo.');
+      } else if (row.status === 'warn') {
+        effectiveStatus = 'warn';
+        reasons.push(row.summary || 'Lịch nhắc có cảnh báo.');
+      } else if (row.status === 'unmeasured') {
+        effectiveStatus = 'unmeasured';
+        reasons.push(row.summary || 'Chưa đo được lịch nhắc.');
+      } else if (row.status === 'ok') {
+        effectiveStatus = 'ok';
+      } else {
+        effectiveStatus = 'unmeasured';
+        reasons.push('Trạng thái lịch nhắc không xác định — chưa đo.');
+      }
+    }
   }
+
+  const label =
+    effectiveStatus === 'disabled'
+      ? 'Đang tắt (đúng cấu hình)'
+      : unitNotFound && effectiveStatus === 'unmeasured'
+        ? 'chưa cài / chưa đo'
+        : statusLabel(effectiveStatus);
 
   return {
     effectiveStatus,
-    label: unitNotFound ? 'chưa cài / chưa đo' : statusLabel(effectiveStatus),
+    label,
     observedAt: clk.createdAt,
     ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
@@ -845,6 +888,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
     collectorHost: row.collector_host,
     summary: row.summary,
     reasons,
+    expectedState,
     unitState,
     loadState,
     timerEnabled,
@@ -928,9 +972,9 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   } else if (restoreVerified === false && restoreVerifiedAt !== null) {
     effectiveStatus = 'warn';
     reasons.push('Biên nhận phục hồi thử gần nhất không đạt.');
-  } else if (shaVerified !== true && restoreVerified !== true) {
+  } else if (shaVerified !== true) {
     effectiveStatus = 'unmeasured';
-    reasons.push('Bản sao lưu chưa được xác minh SHA-256 nội dung hoặc chưa có biên nhận phục hồi thử khớp SHA — chưa đo.');
+    reasons.push('Bản sao lưu chưa được bộ thu thập tự băm SHA-256 khớp nội dung hiện tại (vượt trần băm hoặc chưa đo) — chưa đo.');
   } else if (row.status === 'warn') {
     effectiveStatus = 'warn';
     reasons.push(row.summary || 'Sao lưu có cảnh báo.');
@@ -1001,7 +1045,7 @@ export function evaluateOpsStatus(
   };
   const pluginRows = [...latest.values()].filter(r => r.kind === 'plugin_runtime');
 
-  const gateway = evaluateGateway(pickSingle('gateway'), nowMs, thresholds, expectations);
+  const gateway = evaluateGateway(pickSingle('gateway'), nowMs, thresholds);
   const plugins = evaluatePlugins(pluginRows, nowMs, thresholds, expectations.requiredPluginProfiles);
   const outbox = evaluateOutbox(pickSingle('outbox'), nowMs, thresholds);
   const reminders = evaluateReminders(pickSingle('reminders'), nowMs, thresholds);
@@ -1105,7 +1149,7 @@ export class OpsStatusService {
       rows,
       opts.now ?? dbNow,
       opts.thresholds ?? DEFAULT_OPS_THRESHOLDS,
-      opts.expectations ?? readOpsExpectationsFromEnv(),
+      opts.expectations ?? DEFAULT_OPS_EXPECTATIONS,
     );
   }
 }

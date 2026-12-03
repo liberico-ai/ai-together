@@ -1,7 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, test } from 'vitest';
-import { OpsStatusView } from '../src/components/ops-status';
+import {
+  createOpsRefreshState,
+  deriveClientOpsStatus,
+  deriveViewFromRefreshState,
+  executeOpsRefresh,
+  OPS_REFRESH_TIMEOUT_MS,
+  OpsStatusView,
+} from '../src/components/ops-status';
 import { evaluateOpsStatus, type ObservationRow } from '../src/server/ops-status';
 
 function row(kind: ObservationRow['kind'], targetKey: string, observedAt: string, status: ObservationRow['status'], payload: Record<string, unknown>, summary = '', runId = '00000000-0000-4000-8000-000000000001'): ObservationRow {
@@ -27,8 +36,8 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     const evaluated = evaluateOpsStatus([
       row('gateway', 'hermes-gateway', observedAt, 'ok', { processActive: true, unitState: 'active', connectedProfiles: 20, expectedProfiles: 20, measurementSource: 'gateway_runtime_status', evidenceObservedAt: observedAt }),
       row('plugin_runtime', 'profile:libetech', observedAt, 'ok', { profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.6', expectedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe', duplicateDetected: false, evidenceObservedAt: observedAt }),
-      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0 }),
-      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
+      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { expectedState: 'disabled', loadState: 'loaded', unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
       row('backup', 'libetech-ai-os-postgres', observedAt, 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), shaVerified: true, sizeBytes: 4096, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
     ], staleNow);
 
@@ -45,8 +54,8 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     const evaluated = evaluateOpsStatus([
       row('gateway', 'hermes-gateway', observedAt, 'ok', { processActive: true, unitState: 'active', connectedProfiles: 20, expectedProfiles: 20, measurementSource: 'gateway_runtime_status', evidenceObservedAt: observedAt }),
       row('plugin_runtime', 'profile:libetech', observedAt, 'ok', { profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.2', expectedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe', duplicateDetected: true, evidenceObservedAt: observedAt }),
-      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0 }),
-      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
+      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { expectedState: 'disabled', loadState: 'loaded', unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
       row('backup', 'libetech-ai-os-postgres', observedAt, 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), shaVerified: true, sizeBytes: 4096, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
     ], now);
 
@@ -65,8 +74,8 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     const evaluated = evaluateOpsStatus([
       row('gateway', 'hermes-gateway', observedAt, 'ok', { processActive: true, unitState: 'active', connectedProfiles: 20, expectedProfiles: 20, measurementSource: 'gateway_runtime_status', evidenceObservedAt: observedAt }),
       row('plugin_runtime', 'profile:libetech', observedAt, 'ok', { profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.6', expectedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe', duplicateDetected: false, evidenceObservedAt: observedAt }),
-      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0 }),
-      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
+      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { expectedState: 'disabled', loadState: 'loaded', unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
       row('backup', 'libetech-ai-os-postgres', observedAt, 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), shaVerified: true, sizeBytes: 4096, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
     ], now);
 
@@ -93,7 +102,7 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     expect(html).toContain('data-is-green="true"');
     expect(html).toContain('notice success');
     expect(html).toContain('20/20');
-    expect(html).toContain('Đang tắt (chủ đích)');
+    expect(html).toContain('Đang tắt (đúng cấu hình)');
     expect(html).toContain('Không phải bằng chứng runtime');
     expect(html).toContain('configured-not-runtime-verified');
   });
@@ -109,8 +118,8 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     const green = evaluateOpsStatus([
       withRun('gateway', 'hermes-gateway', 'ok', { processActive: true, unitState: 'active', connectedProfiles: 20, expectedProfiles: 20, measurementSource: 'gateway_runtime_status', evidenceObservedAt: observedAt }),
       withRun('plugin_runtime', 'profile:libetech', 'ok', { profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.6', expectedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe', duplicateDetected: false, evidenceObservedAt: observedAt }),
-      withRun('outbox', 'libetech-ai-os-outbox', 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0 }),
-      withRun('reminders', 'libetech-ai-os-reminders', 'disabled', { unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
+      withRun('outbox', 'libetech-ai-os-outbox', 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      withRun('reminders', 'libetech-ai-os-reminders', 'disabled', { expectedState: 'disabled', loadState: 'loaded', unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
       withRun('backup', 'libetech-ai-os-postgres', 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), sizeBytes: 4096, shaVerified: true, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
     ], evalAt);
     expect(green.isGreen).toBe(true);
@@ -138,5 +147,107 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     expect(html503).toContain('data-overall-status="unmeasured"');
     expect(html503).toContain('data-is-green="false"');
     expect(html503).not.toContain('notice success');
+  });
+
+  test('F3: failed refresh keeps snapshot invalidated across pending retry until a new snapshot SUCCEEDS, and API call sets timeoutMs', async () => {
+    const observedAt = '2026-12-03T01:00:00.000Z';
+    const evalAt = new Date('2026-12-03T01:02:00.000Z');
+    const runId = randomUUID();
+    const withRun = (kind: ObservationRow['kind'], targetKey: string, status: ObservationRow['status'], payload: Record<string, unknown>): ObservationRow => ({
+      ...row(kind, targetKey, observedAt, status, payload),
+      run_id: runId,
+    });
+    const green = evaluateOpsStatus([
+      withRun('gateway', 'hermes-gateway', 'ok', { processActive: true, unitState: 'active', connectedProfiles: 20, expectedProfiles: 20, measurementSource: 'gateway_runtime_status', evidenceObservedAt: observedAt }),
+      withRun('plugin_runtime', 'profile:libetech', 'ok', { profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.6', expectedVersion: '0.3.6', diskVersion: '0.3.6', verificationMethod: 'runtime_probe', duplicateDetected: false, evidenceObservedAt: observedAt }),
+      withRun('outbox', 'libetech-ai-os-outbox', 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      withRun('reminders', 'libetech-ai-os-reminders', 'disabled', { expectedState: 'disabled', loadState: 'not-found', unitState: 'not-found', timerEnabled: null, enabledTargets: null, lastRunAt: null, lastExitCode: null }),
+      withRun('backup', 'libetech-ai-os-postgres', 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), shaVerified: true, sizeBytes: 4096, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
+    ], evalAt);
+    expect(green.isGreen).toBe(true);
+
+    // 1. Pure deriveClientOpsStatus with invalidated=true stays non-green even if refreshError is null
+    const invalidatedOnly = deriveClientOpsStatus(green, evalAt.getTime() + 1000, null, true);
+    expect(invalidatedOnly.isGreen).toBe(false);
+    expect(invalidatedOnly.overallStatus).toBe('unmeasured');
+
+    // 2. Handler state transitions: green -> 503 failure -> second refresh PENDING (must stay non-green!) -> timeout -> third refresh SUCCEEDS -> green
+    let state = createOpsRefreshState(green, evalAt.getTime());
+    const update = (fn: (prev: typeof state) => typeof state) => {
+      state = fn(state);
+    };
+    expect(deriveViewFromRefreshState(state).isGreen).toBe(true);
+
+    // First refresh fails with HTTP 503
+    await executeOpsRefresh(
+      async () => {
+        throw new Error('Service unavailable [503]');
+      },
+      update,
+      () => evalAt.getTime() + 1000,
+    );
+    expect(state.invalidated).toBe(true);
+    expect(state.busy).toBe(false);
+    const afterFail = deriveViewFromRefreshState(state, evalAt.getTime() + 1000);
+    expect(afterFail.isGreen).toBe(false);
+    expect(afterFail.overallStatus).toBe('unmeasured');
+
+    // Second refresh starts and stays PENDING: old green banner MUST NOT reappear!
+    let rejectRetry!: (e: Error) => void;
+    const retryPromise = executeOpsRefresh(
+      () => new Promise((_, reject) => {
+        rejectRetry = reject;
+      }),
+      update,
+      () => evalAt.getTime() + 2000,
+    );
+    expect(state.busy).toBe(true);
+    expect(state.invalidated).toBe(true);
+    const whilePending = deriveViewFromRefreshState(state, evalAt.getTime() + 2000);
+    expect(whilePending.isGreen).toBe(false);
+    expect(whilePending.overallStatus).toBe('unmeasured');
+    const htmlPending = renderToStaticMarkup(<OpsStatusView initial={whilePending} />);
+    expect(htmlPending).toContain('data-is-green="false"');
+    expect(htmlPending).toContain('data-overall-status="unmeasured"');
+    expect(htmlPending).not.toContain('notice success');
+
+    // Pending retry times out -> still invalidated and non-green
+    rejectRetry(new Error('Quá 15 giây chưa có phản hồi [CLIENT_TIMEOUT]'));
+    await retryPromise;
+    expect(state.busy).toBe(false);
+    expect(state.invalidated).toBe(true);
+    expect(state.error).toContain('CLIENT_TIMEOUT');
+    expect(deriveViewFromRefreshState(state, evalAt.getTime() + 3000).isGreen).toBe(false);
+
+    // Third refresh SUCCEEDS with a fresh green snapshot -> only NOW returns to green
+    const freshEvalAt = new Date(evalAt.getTime() + 10_000);
+    const freshGreen = { ...green, evaluatedAt: freshEvalAt.toISOString() };
+    let resolveSuccess!: (snap: typeof green) => void;
+    const okPromise = executeOpsRefresh(
+      () => new Promise(resolve => {
+        resolveSuccess = resolve;
+      }),
+      update,
+      () => freshEvalAt.getTime(),
+    );
+    // Still non-green while third refresh is in flight
+    expect(state.busy).toBe(true);
+    expect(deriveViewFromRefreshState(state, freshEvalAt.getTime()).isGreen).toBe(false);
+
+    resolveSuccess(freshGreen);
+    await okPromise;
+    expect(state.busy).toBe(false);
+    expect(state.invalidated).toBe(false);
+    expect(state.error).toBe('');
+    const recovered = deriveViewFromRefreshState(state, freshEvalAt.getTime() + 1000);
+    expect(recovered.isGreen).toBe(true);
+    expect(recovered.overallStatus).toBe('ok');
+
+    // 3. API refresh call configures an explicit timeoutMs
+    expect(OPS_REFRESH_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(OPS_REFRESH_TIMEOUT_MS).toBeLessThanOrEqual(60_000);
+    const uiSrc = await readFile(path.join(process.cwd(), 'src/components/ops-status.tsx'), 'utf8');
+    expect(uiSrc).toContain("api<OpsStatusSnapshot>('/api/ops/status'");
+    expect(uiSrc).toMatch(/timeoutMs:\s*OPS_REFRESH_TIMEOUT_MS/);
   });
 });

@@ -42,7 +42,8 @@ OPS_GATEWAY_UNIT=hermes-gateway.service
 OPS_OUTBOX_UNIT=libetech-ai-os-outbox
 OPS_REMINDERS_UNIT=libetech-ai-os-reminders
 OPS_EXPECTED_PLUGIN_VERSION=<phiên bản plugin lấy từ manifest bản phát hành — bắt buộc khai, không có mặc định>
-OPS_EXPECTED_PROFILES=20
+OPS_EXPECTED_PROFILES=<số hồ sơ gateway kỳ vọng, ví dụ 20 — bắt buộc khai trong ops-observe.env, không có mặc định>
+OPS_REMINDERS_EXPECTED=disabled
 OPS_REQUIRED_PLUGIN_PROFILES=libetech
 OPS_GATEWAY_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/gateway-status.json
 OPS_PLUGIN_RUNTIME_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/plugin-runtime.json
@@ -50,12 +51,18 @@ OPS_OUTBOX_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/outbox-s
 OPS_PLUGIN_DISK_MANIFEST=/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge/plugin.yaml
 OPS_BACKUP_DIR=/home/iptech/.local/share/libetech-ai-os/backups
 OPS_BACKUP_VERIFY_RECEIPT=/home/iptech/.local/share/libetech-ai-os/backups/latest-restore-receipt.json
+# Tuỳ chọn: trần dung lượng (byte) bộ thu thập tự băm SHA-256 bản sao lưu (mặc định 536870912 = 512 MiB)
+# OPS_BACKUP_MAX_HASH_BYTES=536870912
 ```
 
 > Lưu ý:
-> - **Mặc định từ chối xanh:** mọi đánh giá chỉ lấy trên **lần đo mới nhất** (`run_id` có `created_at` mới nhất theo giờ CSDL); các tệp JSON runtime (`OPS_GATEWAY_STATUS_FILE`, `OPS_PLUGIN_RUNTIME_FILE`, `OPS_OUTBOX_STATUS_FILE`, `OPS_BACKUP_VERIFY_RECEIPT`) không được là symlink hay world-writable (`chmod 0600`), và **bắt buộc** mang `observedAt` do runtime sinh (không dùng giờ sửa tệp `mtime`).
-> - **Mẫu số gateway và bản plugin kỳ vọng:** mẫu số `OPS_EXPECTED_PROFILES` chỉ lấy từ cấu hình người vận hành (tệp nguồn không thể tự hạ mẫu số); `OPS_EXPECTED_PLUGIN_VERSION` không có mặc định viết cứng — thiếu sẽ báo «chưa đo».
-> - **Sao lưu:** bộ thu thập tự băm SHA-256 theo luồng (trần mặc định 512 MiB) để đối chiếu với tệp `.sha256` đi kèm và từ chối tệp `0` byte hoặc lệch SHA; với tệp vượt trần, chỉ xanh khi có biên nhận phục hồi thử khớp `archiveName` và `archiveSha256`.
+> - **Mặc định từ chối xanh:** mọi đánh giá chỉ lấy trên **lần đo mới nhất** (`run_id` có `created_at` mới nhất theo giờ CSDL); các tệp JSON runtime (`OPS_GATEWAY_STATUS_FILE`, `OPS_PLUGIN_RUNTIME_FILE`, `OPS_OUTBOX_STATUS_FILE`, `OPS_BACKUP_VERIFY_RECEIPT`) không được là symlink hay world-writable (`chmod 0600`), và **bắt buộc** mang `observedAt` còn hạn (< 15 phút) do nguồn sinh (không dùng giờ sửa tệp `mtime`).
+> - **Một nguồn kỳ vọng duy nhất (`ops-observe.env`):** `OPS_EXPECTED_PROFILES`, `OPS_EXPECTED_PLUGIN_VERSION` và `OPS_REMINDERS_EXPECTED` chỉ khai tại cấu hình của bộ thu thập (`ops-observe.env`) và được bộ thu thập ghi vào từng dòng quan sát (không bao giờ lấy từ tệp bằng chứng, không có mặc định viết cứng — thiếu bất kỳ kỳ vọng nào sẽ báo «chưa đo»). Tiến trình web **không** đọc `OPS_EXPECTED_PROFILES` hay phiên bản plugin kỳ vọng từ môi trường web (tránh lệch hai nguồn cấu hình).
+> - **Lịch nhắc (`OPS_REMINDERS_EXPECTED=disabled|enabled`):**
+>   - `disabled` (cấu hình mặc định hiện tại trên `d1-ai1`, không bật lịch nhắc `031`): unit chưa cài (`LoadState=not-found`) hoặc timer đang tắt → «Đang tắt (đúng cấu hình)» (khớp kỳ vọng); nếu timer đang bật → cảnh báo.
+>   - `enabled`: chỉ xanh khi unit đã cài, timer đang bật, lần chạy gần nhất còn hạn (< 30 phút) và thoát `0`.
+>   - Không khai hoặc giá trị khác → «chưa đo».
+> - **Sao lưu:** bộ thu thập bắt buộc tự băm SHA-256 theo luồng nội dung hiện tại của bản sao lưu (trần mặc định 512 MiB, nâng qua `OPS_BACKUP_MAX_HASH_BYTES`) để đối chiếu với tệp `.sha256` đi kèm và từ chối tệp `0` byte hoặc lệch SHA. Tệp vượt trần băm mà bộ thu thập không tự băm được nội dung hiện tại luôn báo **«chưa đo»**, kể cả khi có `.sha256` và biên nhận phục hồi cũ khớp nhau.
 > - Xem `docs/OPEN-QUESTIONS.md` OQ-67 và OQ-68 để xác nhận nguồn xuất JSON từ Hermes trên `d1-ai1`.
 
 ## 3 · Thử `--dry-run` trước khi bật timer
@@ -78,7 +85,7 @@ systemctl --user enable --now libetech-ai-os-ops-observe.timer
 
 ## 5 · Nghiệm thu vận hành trên máy chủ
 
-1. Mở `/ops/status` bằng tài khoản quản trị hoặc BoM Tech: xác nhận thấy trạng thái của 5 hạng mục (gateway, plugin đang nạp theo hồ sơ, outbox, nhắc đang tắt chủ đích, sao lưu gần nhất).
+1. Mở `/ops/status` bằng tài khoản quản trị hoặc BoM Tech: xác nhận thấy trạng thái của 5 hạng mục (gateway, plugin đang nạp theo hồ sơ, outbox, nhắc đang tắt đúng cấu hình, sao lưu gần nhất).
 2. Mở `/api/health`: xác nhận `selfReported: true`, `runtimeObserved: false`, `integrations.botWriteFlow` phản ánh đúng cấu hình thật (không còn viết cứng `not-connected`).
 3. Thử tắt timer quá 15 phút: màn hình `/ops/status` phải chuyển sang **«chưa đo»**, không hiện xanh.
 4. Nếu một hồ sơ nạp bản plugin cũ (ví dụ `0.3.2` trong khi kỳ vọng `0.3.6`): màn hình phải hiện **cảnh báo lệch bản**, không hiện xanh.
