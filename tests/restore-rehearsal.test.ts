@@ -19,7 +19,7 @@ const CONTAINER=process.env.SLICE1_PG_CONTAINER;
 const enabled=native&&Boolean(CONTAINER);
 const hex=(c:string)=>c.repeat(64);
 const SOURCES='[{"ref":"synthetic-source"}]';
-const APP_SCHEMAS=['public','identity','analytics','intelligence'];
+const APP_SCHEMAS=['public','identity','analytics','intelligence','ops'];
 const NUMBERING='source_event_revisions_thread_position',GUARD='draft_decisions_subject_order_guard';
 
 type Run={code:number;out:Buffer;err:string};
@@ -476,6 +476,37 @@ describe.skipIf(!enabled)('N4 restore rehearsal with the real pg_dump and pg_res
       const heads=await target.db.query<{k:string;s:number}>('SELECT thread_key k,last_seq::int s FROM intake_thread_heads ORDER BY 1');
       const sizes=await before.db.query<{k:string;s:number}>('SELECT e.thread_key k,count(*)::int s FROM source_event_revisions r JOIN source_events e ON e.id=r.source_event_id GROUP BY 1 ORDER BY 1');
       expect(heads.rows).toEqual(sizes.rows);
+    });
+  });
+
+  describe('B9 (PR #64 / 033): archive from 001-032 follows the existing same-schema-then-migrate contract (RUNBOOK-RESTORE-AFTER-023 §3.1)',()=>{
+    test('R14 001-032 archive is refused on a 001-033 target (naming ops.observations) and restores cleanly into 001-032 before applying 033 forward',async()=>{
+      const src32=await freshDatabase('032');
+      await writeRehearsalData(src32.db,true);
+      const archive32=await dump(src32.name);
+
+      // Direct into 001-033 target is refused identically to R9b (before 024/031): missing ops.observations
+      const tgt33=await freshDatabase('033');
+      const refused=await classify(archive32,tgt33.name);
+      expect(refused.code).not.toBe(0);
+      expect(refused.out).toBe('');
+      expect(refused.err).toContain('ops.observations');
+
+      // Documented path: restore into 001-032 target, post-restore pass, then apply 033 forward
+      const tgt32=await freshDatabase('032');
+      expect(await classify(archive32,tgt32.name)).toMatchObject({code:0,out:'post-023\n'});
+      expect((await psqlFile(tgt32.name,await preRestoreSql())).code).toBe(0);
+      expect((await tool(await newRestore(tgt32.name),archive32)).code).toBe(0);
+      const post=await postRestoreRun(tgt32.name,'post-023');
+      expect(post.code,first(post.err)).toBe(0);
+      expect(answer(post)).toMatchObject({post_restore:'pass',archive_kind:'post-023',thread_order:'checked'});
+      expect(await fingerprint(tgt32.db,Object.keys(await fingerprint(src32.db)))).toEqual(await fingerprint(src32.db));
+
+      // Apply 033 forward on the restored database -> ops.observations ready and business data untouched
+      const mig33=await psqlFile(tgt32.name,await readFile(path.join(process.cwd(),'migrations/033_ops_observations.sql'),'utf8'));
+      expect(mig33.code,first(mig33.err)).toBe(0);
+      expect((await tgt32.db.query<{r:string|null}>("SELECT to_regclass('ops.observations')::text AS r")).rows[0].r).toBe('ops.observations');
+      expect(await fingerprint(tgt32.db,Object.keys(await fingerprint(src32.db)))).toEqual(await fingerprint(src32.db));
     });
   });
 });

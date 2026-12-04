@@ -1,0 +1,12 @@
+# Installed disabled. Enable only after the operator sets libetech_ops_observer_svc password, creates owner-only ops-observe.env, and verifies --dry-run (docs/RUNBOOK-OPS-STATUS.md).
+[Unit]
+Description=LibeTech AI OS operational status observer, every 5 minutes (staleness threshold 15 minutes)
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=15s
+Persistent=no
+Unit=libetech-ai-os-ops-observe.service
+
+[Install]
+WantedBy=timers.target

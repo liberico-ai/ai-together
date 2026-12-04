@@ -1348,3 +1348,28 @@ Các điểm phải suy đoán do thiếu tệp/mã ngoài repo trong lát V1 (G
   - `deploy/install-d1.sh` cài system unit `User=libetech-os` vào `/etc/systemd/system/`, còn `deploy/install-user.py`, `deploy/libetech-ai-os-outbox.service`, `reminders.service`, `golive-status.service` nhắm tuyến `systemd --user` dưới `iptech` (và finding P0 về unit outbox ở `DELIVERY-020` chưa có xác nhận trong repo).
   - Hành vi tạm trong `deploy/preflight.py`: kiểm đồng thời `/etc/systemd/system` và `/home/iptech/.config/systemd/user` (gồm drop-in `*.service.d/*.conf`), chặn system unit thiếu `User=` hoặc chạy `root`/`0`, chặn user unit khai `User=`/`Group=`, và chặn trùng cùng tên unit ở hai phạm vi.
   - Cần xác nhận (Codex trên d1-ai1): danh sách unit và phạm vi (`system` hay `user`) đang chạy thực tế trên d1-ai1.
+
+---
+
+## V2 — Trạng thái vận hành (`ops.observations` + `/ops/status`, 0.9.8, 03/12/2026)
+
+Các điểm cần xác nhận thực tế hoặc chốt quyền trong lát V2 (GIAO VIỆC 11). Ghi nối cuối tệp để giữ nguyên số dòng các mục trước.
+
+- **OQ-66 — Quyền xem màn «Vận hành › Trạng thái» (`/ops/status` và `GET /api/ops/status`).**
+  - Nguyên tắc GIAO VIỆC 11: chỗ chưa rõ thì chặn chặt hơn và ghi OQ, không tự mở.
+  - Hành vi tạm trong V2 (`canViewOpsStatus`): chỉ cho phép `accountAdmin` hoặc `techBom`; từ chối `403 FORBIDDEN` với `techMember` thường, `viewer`, `engineer`, `business`, `bot`, và `401` khi chưa đăng nhập.
+  - Phương án: (1) giữ chặt (`accountAdmin` + `techBom`); (2) mở thêm chỉ đọc cho toàn bộ `techMember` trong roster. Tạm: (1).
+- **OQ-67 — Tên unit gateway và nguồn đo số hồ sơ kết nối `n/20` của Hermes trên `d1-ai1`.**
+  - Repo không chứa cấu hình unit hay CLI trạng thái của Hermes gateway ngoài thư mục plugin của hồ sơ `libetech`.
+  - Hành vi tạm trong `scripts/observe-ops.ts`: đọc trạng thái tiến trình qua `systemctl --user show $OPS_GATEWAY_UNIT` (mặc định `hermes-gateway.service`) và đọc số hồ sơ kết nối (`connectedProfiles/expectedProfiles` kèm `observedAt`) từ tệp JSON chủ sở hữu `OPS_GATEWAY_STATUS_FILE`. Nếu tiến trình `active` nhưng chưa có tệp/nguồn đo tươi (< 15 phút), hệ thống ghi `unmeasured` («chưa đo»), **không** tự suy ra xanh `20/20`.
+  - Cần xác nhận (Codex trên `d1-ai1`): tên unit thật của Hermes gateway và lệnh/tệp xuất số hồ sơ kết nối thực tế.
+- **OQ-68 — Nguồn bằng chứng phiên bản plugin ĐANG NẠP theo hồ sơ trên `d1-ai1`.**
+  - Bài học sự cố 27–28/11: SHA tệp trên đĩa và `/api/health` không phát hiện được bản `0.3.2` ghi đè bản `0.3.6` trong tiến trình đang chạy.
+  - Hành vi tạm trong `scripts/observe-ops.ts` và `src/server/ops-status.ts`: nhận bằng chứng runtime theo từng hồ sơ từ `OPS_PLUGIN_RUNTIME_FILE` (`verificationMethod` thuộc `runtime_probe` / `runtime_log` / `runtime_receipt`, kèm `observedAt` tươi < 15 phút do runtime sinh — không dùng `mtime`). Nếu chỉ đọc được `plugin.yaml` trên đĩa (`disk_only`), thiếu `OPS_EXPECTED_PLUGIN_VERSION`, hoặc tệp runtime đã quá hạn, server **từ chối hiện xanh** và hiển thị «chưa đo»; nếu `loadedVersion !== expectedVersion` (ví dụ `0.3.2` ≠ `0.3.6`), luôn bật cảnh báo lệch bản, kể cả khi bản trên đĩa vẫn là `0.3.6`.
+  - Cần xác nhận (Codex trên `d1-ai1`): cơ chế Hermes trên `d1-ai1` xuất phiên bản plugin đã nạp thực tế theo từng hồ sơ (tệp runtime gắn `pid`/`starttime` hay nhật ký `journald` của `MainPID`) để nối vào một lát kế tiếp (không sửa `bot-plugin/` trong PR #64).
+- **OQ-69 — Phục hồi bản sao lưu lược đồ cũ (`001`–`032` hoặc trước `031`) khi gói triển khai đã có migration mới hơn (`033`).**
+  - Thực đo trên PostgreSQL 16 xác nhận: `deploy/restore-plan.py` đã từ chối bản lưu thiếu bảng mới từ trước `033` (đối chứng trên `affcfe1f`: bản lưu `001`–`030` vào đích `001`–`032` bị từ chối với 5 bảng của `031`; bản lưu `001`–`032` vào đích `001`–`033` bị từ chối với `ops.observations`), đúng theo `docs/RUNBOOK-RESTORE-AFTER-023.md` §3.1 và ca `R9b` (`tests/restore-rehearsal.test.ts`). Đường đã diễn tập thành công là tạo đích theo đúng lược đồ của bản lưu (`001`–`032`), phục hồi đầy đủ rồi mới áp tiếp `033_ops_observations.sql`.
+  - Phương án: (1) giữ nguyên hợp đồng chặt cùng-lược-đồ-rồi-migrate-tiếp (tránh nhầm bảng chưa tồn tại với dump bị cắt thiếu bảng); (2) ở một lát riêng sau này, bổ sung siêu dữ liệu lược đồ nguồn rõ ràng cho quy trình dump/restore nếu cần hỗ trợ cài thẳng bản lưu cũ bằng bộ cài mới. Tạm: (1).
+- **OQ-70 — Ràng buộc tenant phía CSDL cho login `libetech_ops_observer_svc` và kiểm tra vai mở rộng ngoài nhóm ứng dụng trong migration `033`.**
+  - Hiện tại `ops_observer_insert` theo cùng mô hình `app.tenant_id` với các vai ứng dụng khác (`libetech_runtime`, `libetech_intake`, `libetech_reminder`), và guard của `033` kiểm tra tách biệt giữa `libetech_ops_observer` với danh sách vai ứng dụng (`libetech_runtime`, …), chưa chặn trường hợp cụm dùng chung có sẵn một vai cùng tên đã được cấp vai hệ thống như `pg_read_all_data`.
+  - Phương án (xếp tồn sau PR #64 theo chỉ đạo 03/12): (1) giữ mô hình `app.tenant_id` hiện tại cho một cụm đơn-tenant; (2) ở lát củng cố quyền tiếp theo, thêm bảng ánh xạ login → tenant phía CSDL cho policy `ops_observer_insert` và siết `pg_auth_members` trong guard `033` / `assertRestrictedLogin` (từ chối mọi thành viên vai ngoài hợp đồng). Tạm: (1) trong PR #64.

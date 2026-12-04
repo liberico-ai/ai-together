@@ -45,6 +45,9 @@ export async function openHarness():Promise<Harness>{
         // 027: a batch has no foreign key to a project, so the truncate above does not reach it; an old batch would make rollback 027 refuse in the next case
         if((await operator.query<{t:string|null}>("SELECT to_regclass('public.work_import_batches')::text AS t")).rows[0].t)
           await operator.query('TRUNCATE work_import_batches CASCADE');
+        // 033: operational observations have no foreign key to a project; truncate so rollback/harness tests start clean
+        if((await operator.query<{t:string|null}>("SELECT to_regclass('ops.observations')::text AS t")).rows[0].t)
+          await operator.query('TRUNCATE ops.observations CASCADE');
       },
       close:async()=>{if(db!==operator) await db.close();await operator.close();}};
   }
