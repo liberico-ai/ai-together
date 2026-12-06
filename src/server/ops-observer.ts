@@ -34,6 +34,8 @@ export type SystemdUnitInfo = {
   result: string;
   execMainStatus: number | null;
   execMainExitTimestampUs: string | null;
+  mainPid?: number | null;
+  execMainStartTimestampUs?: string | null;
 };
 
 export type OpsCollectorConfig = {
@@ -48,6 +50,8 @@ export type OpsCollectorConfig = {
   remindersExpected?: RemindersExpectedState | null;
   /** Required plugin profile names that must appear in every observation run (default: ['libetech']). */
   requiredPluginProfiles?: string[];
+  /** Direct read-only path to Hermes `gateway_state.json` (N1; takes precedence over `gatewayStatusFile` when set). */
+  hermesGatewayStateFile?: string;
   gatewayStatusFile?: string;
   pluginRuntimeFile?: string;
   outboxStatusFile?: string;
@@ -114,6 +118,7 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
     expectedProfiles,
     remindersExpected,
     requiredPluginProfiles: requiredPluginProfiles.length ? requiredPluginProfiles : ['libetech'],
+    hermesGatewayStateFile: env.OPS_HERMES_GATEWAY_STATE_FILE?.trim() || undefined,
     gatewayStatusFile: env.OPS_GATEWAY_STATUS_FILE?.trim() || undefined,
     pluginRuntimeFile: env.OPS_PLUGIN_RUNTIME_FILE?.trim() || undefined,
     outboxStatusFile: env.OPS_OUTBOX_STATUS_FILE?.trim() || undefined,
@@ -261,7 +266,7 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
           'show',
           '--timestamp=unix',
           unitName,
-          '--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ExecMainExitTimestamp',
+          '--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ExecMainExitTimestamp,MainPID,ExecMainStartTimestamp',
         ],
         { encoding: 'utf8', timeout: 5000 },
         (error, stdout) => {
@@ -273,6 +278,8 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
           }
           const rawStatus = map.ExecMainStatus;
           const execMainStatus = rawStatus !== undefined && /^\d+$/.test(rawStatus) ? Number(rawStatus) : null;
+          const rawMainPid = map.MainPID;
+          const mainPid = rawMainPid !== undefined && /^[1-9]\d*$/.test(rawMainPid) ? Number(rawMainPid) : null;
           resolve({
             loadState: map.LoadState || 'unknown',
             activeState: map.ActiveState || 'unknown',
@@ -281,6 +288,8 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
             result: map.Result || 'unknown',
             execMainStatus,
             execMainExitTimestampUs: parseSystemdTimestampToUs(map.ExecMainExitTimestamp),
+            mainPid,
+            execMainStartTimestampUs: parseSystemdTimestampToUs(map.ExecMainStartTimestamp),
           });
         },
       );
@@ -292,10 +301,7 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
 
 function isUnitNotFound(unit: SystemdUnitInfo | null): boolean {
   if (!unit) return false;
-  if (unit.loadState === 'not-found') return true;
-  if (unit.unitFileState === 'not-found') return true;
-  if (unit.unitFileState === '' && unit.activeState === 'inactive') return true;
-  return false;
+  return unit.loadState === 'not-found';
 }
 
 function usToIso(us: string | null): string | null {
@@ -324,6 +330,92 @@ function checkCollectorEvidenceAge(
   return { ok: !stale, missing: false, skewed: false, stale };
 }
 
+const CENTISEC_EPOCH_MIN = 94_668_480_000; // 2000-01-01T00:00:00Z in centiseconds
+const CENTISEC_EPOCH_MAX = 410_244_480_000; // 2100-01-01T00:00:00Z in centiseconds
+
+function resolveGatewayStartedAtIso(
+  hermesStartTime: number | string | null,
+  gwUnit: SystemdUnitInfo | null,
+): string | null {
+  if (typeof hermesStartTime === 'string') {
+    return cleanIso(hermesStartTime);
+  }
+  const fromSystemd = gwUnit ? usToIso(gwUnit.execMainStartTimestampUs ?? null) : null;
+  if (fromSystemd) return fromSystemd;
+  if (
+    typeof hermesStartTime === 'number' &&
+    Number.isInteger(hermesStartTime) &&
+    hermesStartTime >= CENTISEC_EPOCH_MIN &&
+    hermesStartTime <= CENTISEC_EPOCH_MAX
+  ) {
+    return new Date(hermesStartTime * 10).toISOString();
+  }
+  return null;
+}
+
+/**
+ * Counts Telegram adapters in `state === 'connected'` strictly within Hermes's `served_profiles`.
+ * Per NousResearch/hermes-agent@bf0203a7 (`gateway/status.py:1359-1376`, `gateway/platforms/base.py:2151-2154`),
+ * secondary profiles use `<profile>:telegram` while the `default` profile uses bare `telegram` (or `default:telegram`).
+ */
+export function countHermesConnectedTelegramProfiles(
+  servedProfiles: string[],
+  platforms: Record<string, { state: string }>,
+): number {
+  let connected = 0;
+  const seen = new Set<string>();
+  for (const rawName of servedProfiles) {
+    const name = rawName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const entry = platforms[`${name}:telegram`] ?? (name === 'default' ? platforms.telegram : undefined);
+    if (entry && entry.state === 'connected') {
+      connected += 1;
+    }
+  }
+  return connected;
+}
+
+/**
+ * Exact shape written by NousResearch/hermes-agent@bf0203a7 (`gateway/status.py:40-41,789-832,1089-1158`).
+ * Unknown top-level or platform keys fail closed (`.strict()` -> «chưa đo»).
+ */
+const hermesPlatformEntrySchema = z.object({
+  state: z.string().min(1).max(64),
+  error_code: z.string().max(128).nullable().optional(),
+  error_message: z.string().max(4096).nullable().optional(),
+  needs_attention: z.boolean().optional(),
+  retrying_since: z.string().nullable().optional(),
+  metrics: z.unknown().optional(),
+  ingress_url: z.string().max(1024).nullable().optional(),
+  listener_base: z.string().max(1024).nullable().optional(),
+  updated_at: z.string().optional(),
+  writer_pid: z.number().int().positive().optional(),
+  writer_start_time: z.number().int().nonnegative().nullable().optional(),
+  mirrored_from: z.string().max(64).optional(),
+}).strict();
+
+const hermesGatewayStateSchema = z.object({
+  pid: z.number().int().positive(),
+  kind: z.literal('hermes-gateway').optional(),
+  argv: z.array(z.string()).optional(),
+  start_time: z.union([z.number().int().nonnegative(), z.string().datetime({ offset: true })]).nullable(),
+  hermes_home: z.string().min(1).optional(),
+  code_sha: z.string().nullable().optional(),
+  code_version: z.string().nullable().optional(),
+  gateway_state: z.string().min(1).max(64),
+  exit_reason: z.string().nullable().optional(),
+  restart_requested: z.boolean().optional(),
+  active_agents: z.number().int().min(0).optional(),
+  active_work: z.array(z.unknown()).nullable().optional(),
+  served_profiles: z.array(z.string().min(1).max(64)),
+  parked_profiles: z.record(z.string(), z.string()).optional(),
+  multiplex_standalone_reason: z.string().nullable().optional(),
+  session_store: z.object({ status: z.string().min(1).max(64) }).strict().optional(),
+  platforms: z.record(z.string(), hermesPlatformEntrySchema),
+  updated_at: z.string().datetime({ offset: true }),
+}).strict();
+
 const gatewayStatusFileSchema = z.object({
   connectedProfiles: z.number().int().min(0).max(1000),
   expectedProfiles: z.number().int().min(1).max(1000).optional(),
@@ -339,6 +431,8 @@ const pluginProfileEntrySchema = z.object({
   verificationMethod: z.enum(['runtime_probe', 'runtime_log', 'runtime_receipt', 'disk_only', 'none']),
   duplicateDetected: z.boolean().optional(),
   observedAt: z.string().datetime({ offset: true }).optional(),
+  gatewayPid: z.number().int().positive().nullable().optional(),
+  gatewayStartTime: z.number().int().nonnegative().nullable().optional(),
 }).strict();
 
 const pluginRuntimeFileSchema = z.object({
@@ -572,8 +666,48 @@ export async function collectOpsObservations(
   let reportedExpectedProfiles: number | null = null;
   let measurementSource = 'systemd_only_profiles_unmeasured';
   let gwEvidenceAt: string | null = null;
+  let hermesLiveVerified = false;
+  let hermesPid: number | null = null;
+  let hermesStartTime: number | string | null = null;
+  let hermesStartedAtIso: string | null = null;
+  let hermesGatewayState: string | null = null;
+  let hermesUnmeasuredReason: string | null = null;
 
-  if (config.gatewayStatusFile) {
+  if (config.hermesGatewayStateFile) {
+    measurementSource = 'hermes_gateway_state';
+    const safeFile = await readSafeJsonFile(config.hermesGatewayStateFile);
+    if (!safeFile) {
+      hermesUnmeasuredReason = 'Không đọc được tệp gateway_state.json của Hermes (thiếu, symlink, quyền world-writable hoặc JSON hỏng) — chưa đo.';
+    } else {
+      const parsed = hermesGatewayStateSchema.safeParse(safeFile.data);
+      if (!parsed.success) {
+        hermesUnmeasuredReason = 'Tệp gateway_state.json của Hermes thiếu trường bắt buộc hoặc có trường lạ — chưa đo.';
+      } else {
+        hermesPid = parsed.data.pid;
+        hermesStartTime = parsed.data.start_time;
+        hermesGatewayState = parsed.data.gateway_state;
+        gwEvidenceAt = cleanIso(parsed.data.updated_at);
+        hermesStartedAtIso = resolveGatewayStartedAtIso(hermesStartTime, gwUnit);
+        const gwMainPid = gwUnit && !gwNotFound ? (gwUnit.mainPid ?? null) : null;
+        const gwEvAge = checkCollectorEvidenceAge(gwEvidenceAt, now.getTime());
+
+        if (gwActive !== true) {
+          hermesUnmeasuredReason = `Unit ${config.gatewayUnit} chưa ở trạng thái active (${gwUnit?.activeState ?? 'unknown'}) — chưa đo.`;
+        } else if (hermesGatewayState !== 'running') {
+          hermesUnmeasuredReason = `Gateway Hermes đang ở trạng thái ${hermesGatewayState} (khác running) — chưa đo.`;
+        } else if (gwMainPid === null || hermesPid !== gwMainPid) {
+          hermesUnmeasuredReason = `PID trong gateway_state.json (${hermesPid}) không khớp MainPID của ${config.gatewayUnit} (${gwMainPid ?? 'không rõ'}) — chưa đo.`;
+        } else if (!gwEvAge.ok) {
+          hermesUnmeasuredReason = gwEvAge.skewed
+            ? 'Mốc updated_at trong gateway_state.json lệch về tương lai — chưa đo.'
+            : 'Mốc updated_at trong gateway_state.json đã quá ngưỡng làm mới — chưa đo.';
+        } else {
+          hermesLiveVerified = true;
+          connectedProfiles = countHermesConnectedTelegramProfiles(parsed.data.served_profiles, parsed.data.platforms);
+        }
+      }
+    }
+  } else if (config.gatewayStatusFile) {
     const safeFile = await readSafeJsonFile(config.gatewayStatusFile);
     if (safeFile) {
       const parsed = gatewayStatusFileSchema.safeParse(safeFile.data);
@@ -596,6 +730,9 @@ export async function collectOpsObservations(
   } else if (gwActive === false || gwUnit?.activeState === 'failed') {
     gwStatus = 'error';
     gwSummary = `Gateway không chạy (${gwUnit?.activeState ?? 'inactive'}).`;
+  } else if (gwActive === true && hermesUnmeasuredReason) {
+    gwStatus = 'unmeasured';
+    gwSummary = hermesUnmeasuredReason;
   } else if (gwActive === true && expectedProfiles === null) {
     gwStatus = 'unmeasured';
     gwSummary = 'Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo.';
@@ -618,6 +755,23 @@ export async function collectOpsObservations(
     gwSummary = 'Tiến trình gateway đang chạy nhưng chưa đo được số hồ sơ kết nối thực tế.';
   }
 
+  const gwPayload: Record<string, unknown> = {
+    processActive: gwActive,
+    loadState: gwUnit?.loadState ?? 'unknown',
+    unitState: gwNotFound ? 'not-found' : (gwUnit?.activeState ?? 'unknown'),
+    connectedProfiles,
+    expectedProfiles,
+    reportedExpectedProfiles,
+    measurementSource,
+    evidenceObservedAt: gwEvidenceAt,
+  };
+  if (config.hermesGatewayStateFile) {
+    gwPayload.gatewayPid = hermesLiveVerified ? hermesPid : null;
+    gwPayload.gatewayStartTime = hermesLiveVerified ? hermesStartTime : null;
+    gwPayload.gatewayStartedAt = hermesLiveVerified ? hermesStartedAtIso : null;
+    gwPayload.gatewayState = hermesGatewayState;
+  }
+
   out.push({
     runId,
     observedAt,
@@ -627,16 +781,7 @@ export async function collectOpsObservations(
     targetKey: 'hermes-gateway',
     status: gwStatus,
     summary: gwSummary,
-    payload: {
-      processActive: gwActive,
-      loadState: gwUnit?.loadState ?? 'unknown',
-      unitState: gwNotFound ? 'not-found' : (gwUnit?.activeState ?? 'unknown'),
-      connectedProfiles,
-      expectedProfiles,
-      reportedExpectedProfiles,
-      measurementSource,
-      evidenceObservedAt: gwEvidenceAt,
-    },
+    payload: gwPayload,
   });
 
   // 2. Loaded plugin version per profile (27-28/11 lesson: runtime evidence, NEVER disk SHA or file mtime alone!)
@@ -647,54 +792,120 @@ export async function collectOpsObservations(
     if (safeFile) {
       const parsed = pluginRuntimeFileSchema.safeParse(safeFile.data);
       if (parsed.success) {
+        // Group by profile so duplicate copies loaded in the same gateway (e.g. 0.3.2 + 0.3.7) never collide on UNIQUE(run_id, kind, target_key).
+        const byProfile = new Map<string, z.infer<typeof pluginProfileEntrySchema>[]>();
         for (const prof of parsed.data.profiles) {
-          seenProfiles.add(prof.profile);
+          const list = byProfile.get(prof.profile) ?? [];
+          list.push(prof);
+          byProfile.set(prof.profile, list);
+        }
+        for (const [profileName, entries] of byProfile.entries()) {
+          seenProfiles.add(profileName);
+          const allPidBound = entries.every(e => e.verificationMethod === 'runtime_receipt' && e.gatewayPid != null);
+          const relevantEntries = allPidBound && hermesLiveVerified && hermesPid !== null
+            ? entries.filter(e =>
+                e.gatewayPid === hermesPid &&
+                (typeof e.gatewayStartTime !== 'number' || typeof hermesStartTime !== 'number' || e.gatewayStartTime === hermesStartTime),
+              )
+            : entries;
+          const activeEntries = relevantEntries.length ? relevantEntries : entries;
+          const distinctVersions = new Set(activeEntries.map(e => e.loadedVersion).filter(Boolean));
+          const distinctPaths = new Set(activeEntries.map(e => e.loadedPath).filter(Boolean));
+          const duplicate =
+            activeEntries.length > 1 ||
+            activeEntries.some(e => e.duplicateDetected === true) ||
+            distinctVersions.size > 1 ||
+            distinctPaths.size > 1;
+          const prof =
+            activeEntries.find(e => Boolean(expectedPluginVersion && e.loadedVersion && e.loadedVersion !== expectedPluginVersion)) ??
+            activeEntries[activeEntries.length - 1];
+
           // B4: NEVER fall back to file mtime!
           const evAt = cleanIso(prof.observedAt ?? parsed.data.observedAt);
+          const isPidReceipt = prof.verificationMethod === 'runtime_receipt' && prof.gatewayPid != null;
+          let receiptBindingFailure: string | null = null;
+          if (isPidReceipt) {
+            if (!evAt) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: biên nhận plugin runtime thiếu mốc observedAt — chưa đo.`;
+            } else if (Date.parse(evAt) > now.getTime() + DEFAULT_OPS_THRESHOLDS.futureSkewToleranceSeconds * 1000) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: mốc observedAt của biên nhận plugin lệch tương lai — chưa đo.`;
+            } else if (!hermesLiveVerified || hermesPid === null) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: không có trạng thái gateway Hermes hợp lệ để đối chiếu PID biên nhận plugin — chưa đo.`;
+            } else if (prof.gatewayPid !== hermesPid) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: biên nhận plugin thuộc PID ${prof.gatewayPid}, khác PID gateway hiện tại ${hermesPid} — chưa đo.`;
+            } else {
+              let verifiedStartCheck = false;
+              if (typeof prof.gatewayStartTime === 'number' && typeof hermesStartTime === 'number') {
+                if (prof.gatewayStartTime !== hermesStartTime) {
+                  receiptBindingFailure = `Hồ sơ ${profileName}: mốc start_time tiến trình trong biên nhận plugin không khớp gateway hiện tại — chưa đo.`;
+                } else {
+                  verifiedStartCheck = true;
+                }
+              }
+              if (!receiptBindingFailure && hermesStartedAtIso !== null) {
+                if (Date.parse(evAt) < Date.parse(hermesStartedAtIso)) {
+                  receiptBindingFailure = `Hồ sơ ${profileName}: biên nhận plugin (${evAt}) cũ hơn thời điểm khởi động gateway (${hermesStartedAtIso}) — chưa đo.`;
+                } else {
+                  verifiedStartCheck = true;
+                }
+              }
+              if (!receiptBindingFailure && !verifiedStartCheck) {
+                receiptBindingFailure = `Hồ sơ ${profileName}: thiếu căn cứ start_time hợp lệ để xác minh biên nhận plugin thuộc đúng phiên gateway hiện tại — chưa đo.`;
+              }
+            }
+          }
+
           const mismatch = Boolean(expectedPluginVersion && prof.loadedVersion && prof.loadedVersion !== expectedPluginVersion);
-          const duplicate = prof.duplicateDetected === true;
           const verifiedMethod = ['runtime_probe', 'runtime_log', 'runtime_receipt'].includes(prof.verificationMethod);
           let st: RawObservationStatus = 'unmeasured';
-          let sum = `Hồ sơ ${prof.profile}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
-          if (mismatch) {
+          let sum = `Hồ sơ ${profileName}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
+          if (receiptBindingFailure) {
+            st = 'unmeasured';
+            sum = receiptBindingFailure;
+          } else if (mismatch) {
             st = 'warn';
-            sum = `Hồ sơ ${prof.profile}: đang nạp ${prof.loadedVersion}, lệch bản kỳ vọng ${expectedPluginVersion}.`;
+            sum = `Hồ sơ ${profileName}: đang nạp ${prof.loadedVersion}, lệch bản kỳ vọng ${expectedPluginVersion}.`;
           } else if (duplicate) {
             st = 'warn';
-            sum = `Hồ sơ ${prof.profile}: phát hiện bản sao plugin trùng tên.`;
+            sum = `Hồ sơ ${profileName}: phát hiện bản sao plugin trùng tên/khác phiên bản cùng nạp.`;
           } else if (!expectedPluginVersion) {
             st = 'unmeasured';
-            sum = `Hồ sơ ${prof.profile}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`;
+            sum = `Hồ sơ ${profileName}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`;
           } else if (!verifiedMethod || !prof.loadedVersion) {
             st = 'unmeasured';
-            sum = `Hồ sơ ${prof.profile}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
+            sum = `Hồ sơ ${profileName}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
           } else if (!evAt) {
             st = 'unmeasured';
-            sum = `Hồ sơ ${prof.profile}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`;
+            sum = `Hồ sơ ${profileName}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`;
           } else {
             st = 'ok';
-            sum = `Hồ sơ ${prof.profile}: đang nạp ${prof.loadedVersion}.`;
+            sum = `Hồ sơ ${profileName}: đang nạp ${prof.loadedVersion}.`;
           }
+
+          const plPayload: Record<string, unknown> = {
+            profile: profileName,
+            pluginName: prof.pluginName,
+            loadedVersion: prof.loadedVersion,
+            expectedVersion: expectedPluginVersion,
+            diskVersion: prof.diskVersion ?? (profileName === 'libetech' ? diskVersion : null),
+            loadedPath: prof.loadedPath ?? null,
+            verificationMethod: prof.verificationMethod,
+            duplicateDetected: duplicate,
+            evidenceObservedAt: evAt,
+          };
+          if (prof.gatewayPid !== undefined) plPayload.gatewayPid = prof.gatewayPid;
+          if (prof.gatewayStartTime !== undefined) plPayload.gatewayStartTime = prof.gatewayStartTime;
+
           out.push({
             runId,
             observedAt,
             collectorHost: rawHost,
             collectorVersion: APP_VERSION,
             kind: 'plugin_runtime',
-            targetKey: `profile:${prof.profile}`,
+            targetKey: `profile:${profileName}`,
             status: st,
             summary: sum,
-            payload: {
-              profile: prof.profile,
-              pluginName: prof.pluginName,
-              loadedVersion: prof.loadedVersion,
-              expectedVersion: expectedPluginVersion,
-              diskVersion: prof.diskVersion ?? (prof.profile === 'libetech' ? diskVersion : null),
-              loadedPath: prof.loadedPath ?? null,
-              verificationMethod: prof.verificationMethod,
-              duplicateDetected: duplicate,
-              evidenceObservedAt: evAt,
-            },
+            payload: plPayload,
           });
         }
       }
@@ -825,8 +1036,7 @@ export async function collectOpsObservations(
   const remExplicitlyDisabled = Boolean(
     remTimer &&
     !remTimerNotFound &&
-    remTimer.activeState !== 'active' &&
-    remTimer.activeState !== 'failed' &&
+    remTimer.activeState === 'inactive' &&
     ['disabled', 'masked', 'static', 'indirect'].includes(remTimer.unitFileState),
   );
   const remEnabled = remTimer && !remTimerNotFound

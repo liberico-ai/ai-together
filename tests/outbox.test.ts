@@ -437,3 +437,36 @@ test('Codex P2 the error code counts too, with NULL equal to NULL (IS NOT DISTIN
   expect(await outbox().report({receipts:[unsure]})).toEqual({accepted:0,replayed:1,rejected:[]});
   expect(await outbox().report({receipts:[{...unsure,errorCode:'SEND_TIMEOUT'}]})).toMatchObject({replayed:0,rejected:[{code:'RECEIPT_CONFLICT'}]});
 });
+
+test('N3 pull() returns accurate tenant-scoped counts { pending, uncertain, dead } across state transitions',async()=>{
+  await intake().ingest(ev({}));
+  await intake().ingest(ev({}));
+  await intake().ingest(ev({}));
+
+  // First pull leases 1 of 3 -> 2 remain pending, 0 uncertain, 0 dead
+  const p1=await outbox().pull({limit:1});
+  expect(p1.deliveries).toHaveLength(1);
+  expect(p1.counts).toEqual({pending:2,uncertain:0,dead:0});
+
+  // Mark leased row as dead -> second pull leases 1 of 2 remaining -> 1 pending, 0 uncertain, 1 dead
+  expect(await outbox().report({receipts:[rcpt(p1.deliveries[0],{outcome:'failed_permanent',telegramMessageId:undefined,errorCode:'TELEGRAM_REFUSED'})]})).toMatchObject({accepted:1});
+  const p2=await outbox().pull({limit:1});
+  expect(p2.deliveries).toHaveLength(1);
+  expect(p2.counts).toEqual({pending:1,uncertain:0,dead:1});
+
+  // Mark second leased row as uncertain -> third pull leases last 1 -> 0 pending, 1 uncertain, 1 dead
+  expect(await outbox().report({receipts:[rcpt(p2.deliveries[0],{outcome:'uncertain',telegramMessageId:undefined,errorCode:'SEND_TIMEOUT'})]})).toMatchObject({accepted:1});
+  const p3=await outbox().pull({limit:1});
+  expect(p3.deliveries).toHaveLength(1);
+  expect(p3.counts).toEqual({pending:0,uncertain:1,dead:1});
+  expect(p3.reconcile).toHaveLength(1);
+
+  // Settle third as delivered and reconcile second as delivered -> next idle pull reports {0, 0, 1}
+  expect(await outbox().report({receipts:[
+    rcpt(p3.deliveries[0],{telegramMessageId:'777'}),
+    {outboxId:p2.deliveries[0].outboxId,attemptNo:1,leaseToken:'00000000-0000-0000-0000-000000000000',phase:'reconcile',outcome:'delivered',telegramMessageId:'778',reportedAt:'2026-11-14T01:05:00.000Z'},
+  ]})).toMatchObject({accepted:2});
+  const p4=await outbox().pull({limit:5});
+  expect(p4.deliveries).toHaveLength(0);
+  expect(p4.counts).toEqual({pending:0,uncertain:0,dead:1});
+});

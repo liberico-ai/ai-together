@@ -135,7 +135,16 @@ export class OutboxService {
   return deliveryBlock(r.template,facts&&this.clock?{...facts,now:this.clock().toISOString()}:facts,this.reminderRoute?this.reminderRoute(r.target_chat_id,r.project_id):'intake_scope_unchecked');
  }
 
- async pull(raw:unknown):Promise<{deliveries:Delivery[];reconcile:{outboxId:string;attemptNo:number}[]}> {
+ private async counts(tx:Queryable):Promise<{pending:number;uncertain:number;dead:number}> {
+  const row=(await tx.query<{pending:number;uncertain:number;dead:number}>(
+   `SELECT COUNT(*) FILTER (WHERE state='pending')::int AS pending,
+           COUNT(*) FILTER (WHERE state='uncertain')::int AS uncertain,
+           COUNT(*) FILTER (WHERE state='dead')::int AS dead
+    FROM outbox_messages WHERE tenant_id=$1`,[this.p.tenantId])).rows[0];
+  return {pending:Number(row?.pending??0),uncertain:Number(row?.uncertain??0),dead:Number(row?.dead??0)};
+ }
+
+ async pull(raw:unknown):Promise<{deliveries:Delivery[];reconcile:{outboxId:string;attemptNo:number}[];counts:{pending:number;uncertain:number;dead:number}}> {
   const {limit}=pullSchema.parse(raw);
   const requestId=randomUUID();
   const ctx:OutboxCtx={requestId};
@@ -171,7 +180,8 @@ export class OutboxService {
    // (4) uncertain rows are handed back for reconciliation, never for resend.
    const reconcile=(await tx.query<{id:string;attempt_no:number}>(`SELECT id,attempt_no FROM outbox_messages WHERE tenant_id=$1 AND state='uncertain' ORDER BY created_at LIMIT 10`,[t])).rows
     .map(r=>({outboxId:r.id,attemptNo:r.attempt_no}));
-   return {leased,reconcile};
+   const counts=await this.counts(tx);
+   return {leased,reconcile,counts};
   });
 
   // (3) The recipient link is read through the identity role in its own transaction (never nested in the intake one).
@@ -180,23 +190,25 @@ export class OutboxService {
   // step (1) of a later pull turns them 'uncertain' and they come back for reconciliation, never for a blind resend (code m-6).
   const dms=first.leased.filter(l=>l.row.audience==='dm');
   let dead=new Set<string>();
+  let counts=first.counts;
   if(dms.length) {
    const links=await this.identity.scope(async tx=>(await tx.query<{user_id:string;telegram_id:string}>('SELECT user_id,telegram_id FROM identity.telegram_links WHERE user_id = ANY($1::uuid[])',[dms.map(l=>l.row.recipient_user_id)])).rows);
    const linked=new Set(links.map(l=>l.user_id+':'+l.telegram_id));
    const gone=dms.filter(l=>!linked.has(l.row.recipient_user_id+':'+l.row.target_chat_id));
    if(gone.length) {
-    await this.scope(async tx=>{
+    counts=await this.scope(async tx=>{
      for(const l of gone) {
       await applyOutboxSignal(tx,l.row,'failed_permanent',ctx,{set:{last_error_code:'RECIPIENT_UNLINKED',lease_token:null,lease_expires_at:null}});
       await this.audit(tx,l.row,'outbox.dead',requestId,{attemptNo:l.attemptNo,errorCode:'RECIPIENT_UNLINKED'});
      }
+     return this.counts(tx);
     });
     dead=new Set(gone.map(l=>l.row.id));
    }
   }
   const deliveries=first.leased.filter(l=>!dead.has(l.row.id)).map(l=>({outboxId:l.row.id,attemptNo:l.attemptNo,leaseToken:l.leaseToken,audience:l.row.audience,
    chatId:l.row.target_chat_id,topicId:l.row.target_topic_id,replyToMessageId:l.row.reply_to_message_id,envelope:envelopeOf(l.row)}));
-  return {deliveries,reconcile:first.reconcile};
+  return {deliveries,reconcile:first.reconcile,counts};
  }
 
  async report(raw:unknown):Promise<{accepted:number;replayed:number;rejected:{outboxId:string;attemptNo:number;code:string}[]}> {

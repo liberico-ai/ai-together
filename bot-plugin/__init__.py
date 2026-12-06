@@ -26,7 +26,13 @@ import urllib.error
 import urllib.request
 import uuid
 
-VERSION = "0.3.6"
+VERSION = "0.3.7"
+PLUGIN_NAME = "libetech-ai-os-bridge"
+PROFILE_NAME = "libetech"
+PLUGIN_RUNTIME_FILE = "plugin-runtime.json"
+PLUGIN_RUNTIME_LOCK = "plugin-runtime.lock"
+OUTBOX_STATUS_FILE = "outbox-status.json"
+OUTBOX_MAX_ATTEMPTS = 5
 EXPECTED_HOME = Path("/home/iptech/.hermes/profiles/libetech")
 ORIGIN = "http://127.0.0.1:3148"
 ENDPOINT = ORIGIN + "/api/bridge"
@@ -1428,7 +1434,151 @@ def _refusals(answer, batch):
         return None
     return refused
 
-def _report_batch(home, journal, batch, summary):
+def _process_start_time():
+    """Return Linux /proc/self/stat field 22 (clock ticks since boot) for PID-reuse verification, or None."""
+    try:
+        raw = Path("/proc/self/stat").read_text(encoding="utf-8")
+        after_comm = raw.rsplit(")", 1)[1].split()
+        value = int(after_comm[19])
+        return value if value >= 0 else None
+    except (FileNotFoundError, IndexError, PermissionError, ValueError, OSError):
+        return None
+
+def _load_existing_runtime_profiles(path):
+    if path.is_symlink():
+        raise ValueError("RUNTIME_FILE_PERMISSIONS")
+    try:
+        descriptor = _open_private(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(descriptor, "rb") as handle:
+        raw = handle.read(65537)
+    if len(raw) > 65536:
+        return []
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return []
+    profiles = parsed.get("profiles") if isinstance(parsed, dict) else None
+    return [item for item in profiles if isinstance(item, dict)] if isinstance(profiles, list) else []
+
+def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
+    """Write atomic 0600 runtime/libetech-ai-os/plugin-runtime.json during register(ctx).
+
+    Bound to the live gateway PID (and Linux /proc/self/stat start_time when available). If two copies
+    of this plugin (different version or path) register inside the same gateway PID (27/11 incident),
+    both entries remain in `profiles` with `duplicateDetected: True` so the observer flags a warning.
+    """
+    folder = _runtime_dir(home)
+    target = folder / PLUGIN_RUNTIME_FILE
+    if target.is_symlink():
+        raise ValueError("RUNTIME_FILE_PERMISSIONS")
+    now_iso = _now()
+    pid = os.getpid()
+    start_time = _process_start_time()
+    resolved_path = str(loaded_path if loaded_path is not None else Path(__file__).resolve().parent)[:240]
+    loaded_version = str(version if version is not None else VERSION)
+    entry = {
+        "profile": PROFILE_NAME,
+        "pluginName": PLUGIN_NAME,
+        "loadedVersion": loaded_version,
+        "loadedPath": resolved_path,
+        "verificationMethod": "runtime_receipt",
+        "duplicateDetected": False,
+        "observedAt": now_iso,
+        "gatewayPid": pid,
+    }
+    if start_time is not None:
+        entry["gatewayStartTime"] = start_time
+
+    with _locked(folder / PLUGIN_RUNTIME_LOCK):
+        if target.is_symlink():
+            raise ValueError("RUNTIME_FILE_PERMISSIONS")
+        existing = _load_existing_runtime_profiles(target)
+        kept = []
+        replaced = False
+        for item in existing:
+            if item.get("profile") != PROFILE_NAME or item.get("pluginName") != PLUGIN_NAME:
+                kept.append(item)
+                continue
+            # Drop stale receipts from previous gateway PIDs (or recycled PIDs with a different start_time).
+            if item.get("gatewayPid") != pid:
+                continue
+            if start_time is not None and item.get("gatewayStartTime") not in (None, start_time):
+                continue
+            if item.get("loadedVersion") == loaded_version and item.get("loadedPath") == resolved_path:
+                kept.append(entry)
+                replaced = True
+            else:
+                kept.append(dict(item))
+        if not replaced:
+            kept.append(entry)
+        same_plugin = [
+            i for i, item in enumerate(kept)
+            if item.get("profile") == PROFILE_NAME and item.get("pluginName") == PLUGIN_NAME
+        ]
+        if len(same_plugin) > 1:
+            for i in same_plugin:
+                kept[i] = {**kept[i], "duplicateDetected": True}
+        _write_atomic(target, _encode({"observedAt": now_iso, "profiles": kept[:50]}))
+
+def _parse_outbox_counts(raw):
+    if not isinstance(raw, dict):
+        return None
+    counts = {}
+    for key in ("pending", "uncertain", "dead"):
+        value = raw.get(key)
+        if type(value) is not int or value < 0 or value > 1_000_000:
+            return None
+        counts[key] = value
+    return counts
+
+def _compute_outbox_status_counts(backend_counts, fresh_settled, journal_pending, skipped_deliveries):
+    pending = backend_counts["pending"] + journal_pending
+    uncertain = backend_counts["uncertain"] + skipped_deliveries
+    dead = backend_counts["dead"]
+    for receipt, accepted in fresh_settled:
+        phase = receipt.get("phase")
+        outcome = receipt.get("outcome")
+        if phase == "send":
+            if not accepted:
+                uncertain += 1
+            elif outcome == "failed_retryable":
+                pending += 1
+            elif outcome == "failed_permanent":
+                dead += 1
+            elif outcome == "uncertain":
+                uncertain += 1
+        elif phase == "reconcile" and accepted:
+            if outcome == "delivered":
+                uncertain = max(0, uncertain - 1)
+            elif outcome == "not_sent":
+                uncertain = max(0, uncertain - 1)
+                if (receipt.get("attemptNo") or 0) >= OUTBOX_MAX_ATTEMPTS:
+                    dead += 1
+                else:
+                    pending += 1
+    return {
+        "pendingCount": min(1_000_000, max(0, pending)),
+        "uncertainCount": min(1_000_000, max(0, uncertain)),
+        "deadCount": min(1_000_000, max(0, dead)),
+    }
+
+def _write_outbox_status(home, counts):
+    """Write atomic 0600 runtime/libetech-ai-os/outbox-status.json matching outboxStatusFileSchema."""
+    folder = _runtime_dir(home)
+    target = folder / OUTBOX_STATUS_FILE
+    if target.is_symlink():
+        raise ValueError("RUNTIME_FILE_PERMISSIONS")
+    payload = {
+        "observedAt": _now(),
+        "pendingCount": counts["pendingCount"],
+        "uncertainCount": counts["uncertainCount"],
+        "deadCount": counts["deadCount"],
+    }
+    _write_atomic(target, _encode(payload))
+
+def _report_batch(home, journal, batch, summary, settled=None):
     """True when every receipt of the batch is settled (accepted or refused for good); False leaves them pending."""
     try:
         answer = call_backend(home, {"receipts": batch}, path=RECEIPT_PATH, key_file="intake.json")
@@ -1436,11 +1586,13 @@ def _report_batch(home, journal, batch, summary):
         if isinstance(error, BackendError) and error.status in (413, 422):
             if len(batch) > 1:  # refused as a whole: find the bad one instead of refusing all of them
                 for receipt in batch:
-                    if not _report_batch(home, journal, [receipt], summary):
+                    if not _report_batch(home, journal, [receipt], summary, settled):
                         return False
                 return True
             journal.rejected(batch[0], str(error))
             summary["rejected"] += 1
+            if settled is not None:
+                settled.append((batch[0], False))
             return True
         summary.update(ok=False, error=safe_error(error)["error"])
         return False
@@ -1453,25 +1605,32 @@ def _report_batch(home, journal, batch, summary):
         if code:  # refused receipts are journaled with their code and never resubmitted
             journal.rejected(receipt, code)
             summary["rejected"] += 1
+            if settled is not None:
+                settled.append((receipt, False))
         else:
             journal.reported(receipt)
             summary["reported"] += 1
+            if settled is not None:
+                settled.append((receipt, True))
     return True
 
-def _report(home, journal, receipts, summary):
+def _report(home, journal, receipts, summary, settled=None):
     for batch in _receipt_batches(receipts):
-        if not _report_batch(home, journal, batch, summary):
+        if not _report_batch(home, journal, batch, summary, settled):
             return
 
-def drain_outbox(home, send, journal, *, limit=10):
+def drain_outbox(home, send, journal, *, limit=10, write_status=False):
     """One delivery pass on the intake key: resubmit pending receipts, pull, send each delivery once
     (journal 'sending' → send → journal 'sent'), answer reconcile requests from the journal, report receipts.
     `send(chat_id, topic_id, reply_to, text)` returns the Telegram message id. The user timer calls this with
-    telegram_sender; tests inject a fake sender."""
+    telegram_sender and write_status=True; tests inject a fake sender."""
     if type(limit) is not int or not 1 <= limit <= 10:
         raise ValueError("INVALID_LIMIT")
     summary = {"ok": True, "delivered": 0, "failed": 0, "uncertain": 0, "reconciled": 0, "held": 0, "skipped": 0,
                "reported": 0, "rejected": 0, "pending": 0}
+    backend_counts = None
+    fresh_settled = []
+    skipped_deliveries = 0
     try:
         _report(home, journal, journal.view(refresh=True).pending(), summary)
         pulled = call_backend(home, {"limit": limit}, path=PULL_PATH, key_file="intake.json")
@@ -1479,18 +1638,29 @@ def drain_outbox(home, send, journal, *, limit=10):
                 or not isinstance(pulled.get("reconcile"), list)
                 or len(pulled["deliveries"]) > 10 or len(pulled["reconcile"]) > 10):
             raise ValueError("OUTBOX_RESPONSE_INVALID")
+        backend_counts = _parse_outbox_counts(pulled.get("counts"))
         config = _intake_config(home) if pulled["deliveries"] else None
         allowed = (config["chats"] | config["poolChats"]) if config else frozenset()
         reminder_chats = config["chats"] if config else frozenset()
         fresh = [receipt for receipt in (_deliver(item, send, journal, summary, allowed, reminder_chats) for item in pulled["deliveries"]) if receipt]
+        skipped_deliveries = summary["skipped"]
         fresh += [receipt for receipt in (_reconcile(item, journal, summary) for item in pulled["reconcile"]) if receipt]
-        _report(home, journal, fresh, summary)
+        _report(home, journal, fresh, summary, fresh_settled)
     except Exception as error:
         summary.update(ok=False, error=safe_error(error)["error"])
+    final_view = None
     try:
-        summary["pending"] = len(journal.view().pending())
+        final_view = journal.view()
+        summary["pending"] = len(final_view.pending())
     except ValueError as error:
         summary.update(ok=False, error=safe_error(error)["error"])
+    # N3: Write outbox-status.json ONLY after a successful pass with undamaged journal and authoritative backend counts.
+    # Never fabricate 0s on pass failure or when an older backend does not return `counts`.
+    if write_status and summary["ok"] and final_view is not None and not final_view.damaged and backend_counts is not None:
+        try:
+            _write_outbox_status(home, _compute_outbox_status_counts(backend_counts, fresh_settled, summary["pending"], skipped_deliveries))
+        except Exception as error:
+            LOG.warning("libetech outbox status not written: %s", safe_error(error)["error"])
     return summary
 
 def telegram_sender(token):
@@ -1557,7 +1727,7 @@ def outbox_worker_once(home):
     token = found[0]
     if len(token) > 1 and token[0] in "\"'" and token[-1] == token[0]:
         token = token[1:-1]
-    return drain_outbox(home, telegram_sender(token), SendJournal(home))
+    return drain_outbox(home, telegram_sender(token), SendJournal(home), write_status=True)
 
 def outbox_worker_main(argv=None):
     parser = argparse.ArgumentParser(description="Run one LibeTech AI OS outbox pass")
@@ -1748,6 +1918,13 @@ def register(ctx):
             ctx.register_hook(INTAKE_HOOK, functools.partial(intake_hook_async, home))
         except Exception as error:
             LOG.warning("libetech intake hook not registered: %s", safe_error(error)["error"])
+    # N2: Record atomic 0600 PID-bound runtime receipt only for the configured LibeTech profile.
+    # Probing with another HERMES_HOME stays side-effect free; write errors are swallowed so plugin load never breaks.
+    if home == EXPECTED_HOME:
+        try:
+            _record_plugin_runtime_receipt(home)
+        except Exception as error:
+            LOG.warning("libetech runtime receipt not written: %s", safe_error(error)["error"])
 
 if __name__ == "__main__":
     raise SystemExit(outbox_worker_main())

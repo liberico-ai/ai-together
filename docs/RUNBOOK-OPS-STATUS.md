@@ -1,19 +1,20 @@
-# Runbook — V2 «Trạng thái vận hành» (`ops.observations` + timer quan sát, 0.9.8)
+# Runbook — V2 + V3 «Trạng thái vận hành & Nguồn số đo» (`ops.observations` + `bot-plugin` 0.3.7, 0.9.8)
 
-Version 1.0 · 03/12/2026 · phạm vi: GIAO VIỆC 11 · lát V2
+Version 1.1 · 05/12/2026 · phạm vi: GIAO VIỆC 11 · lát V2 + lát V3 («nguồn số đo»)
 
-**Trạng thái:** đã có mã, migration `033_ops_observations.sql` + `migrations/rollback/033_ops_observations.sql`, timer giao ở trạng thái **TẮT**; chưa triển khai lên `d1-ai1`.
+**Trạng thái:** đã có mã V2 + V3, migration `033_ops_observations.sql` + `migrations/rollback/033_ops_observations.sql`, `bot-plugin` `0.3.7`, timer quan sát giao ở trạng thái **TẮT**; chưa triển khai lên `d1-ai1`.
 
-> **Nguyên tắc chống lặp sự cố 27–28/11:** `/api/health` là thông tin tự khai báo cấu hình của tiến trình web (`selfReported: true`, `runtimeObserved: false`), **không phải** bằng chứng runtime. Tệp plugin trên đĩa khớp SHA cũng **không đủ**. Màn «Vận hành › Trạng thái» (`/ops/status`) chỉ hiện xanh khi bảng `ops.observations` có quan sát còn hạn (< 15 phút) với bằng chứng runtime của phiên bản plugin đang nạp khớp bản kỳ vọng.
+> **Nguyên tắc chống lặp sự cố 27–28/11:** `/api/health` là thông tin tự khai báo cấu hình của tiến trình web (`selfReported: true`, `runtimeObserved: false`), **không phải** bằng chứng runtime. Tệp plugin trên đĩa khớp SHA cũng **không đủ**. Màn «Vận hành › Trạng thái» (`/ops/status`) chỉ hiện xanh khi bảng `ops.observations` có quan sát còn hạn (< 15 phút theo giờ CSDL) với bằng chứng runtime trực tiếp của gateway Hermes (`gateway_state.json`), biên nhận gắn PID của `bot-plugin` đang nạp (`plugin-runtime.json`), số đếm outbox (`outbox-status.json`), trạng thái lịch nhắc khớp kỳ vọng, và bản sao lưu tự băm SHA-256.
 
 ## 0 · Trước khi bật
 
 - Kiểm tra `schema_migrations` có đủ `001`–`032`. Không sửa `001`–`032`.
 - Tạo bản sao lưu CSDL theo `docs/RUNBOOK-RESTORE-AFTER-023.md` §2 trước khi áp migration `033`.
 - Không bật lịch nhắc (`031`, `libetech-ai-os-reminders.timer`) trong bước này.
+- Không dựng job sao lưu trong lát V3: nếu `OPS_BACKUP_DIR` chưa có bản sao lưu + `.sha256` khớp, mục sao lưu sẽ giữ trạng thái **«chưa đo»** (không giả xanh) cho tới lát backup riêng.
 - Không in mật khẩu, chuỗi kết nối, token hay mã nhóm Telegram vào log hoặc chat.
 
-## 1 · Áp migration 033
+## 1 · Áp migration 033 và nâng gói web 0.9.8
 
 Từ thư mục bản cài (login migration superuser, không dùng login web):
 
@@ -24,6 +25,7 @@ MIGRATION_DATABASE_URL=<chuỗi kết nối login migration> node --import tsx s
 Kiểm tra:
 - `SELECT version FROM schema_migrations WHERE version = '033';` trả 1 dòng (`033`).
 - `SELECT rolname, rolcanlogin, rolinherit, rolsuper, rolbypassrls FROM pg_roles WHERE rolname IN ('libetech_ops_observer', 'libetech_ops_observer_svc') ORDER BY 1;`
+- Web 0.9.8 cần chạy trước khi kỳ vọng `outbox-status.json`, vì `POST /api/bridge/outbox/pull` từ bản này trả kèm `counts: { pending, uncertain, dead }` để worker `--once` ghi số thật (không bịa số 0).
 
 ## 2 · Đặt mật khẩu và tạo tệp cấu hình `ops-observe.env` (mode `0600`)
 
@@ -33,7 +35,7 @@ Migration `033` **không** đặt mật khẩu cho `libetech_ops_observer_svc`. 
 ALTER ROLE libetech_ops_observer_svc WITH PASSWORD '<mật khẩu ngẫu nhiên tạo tại chỗ>';
 ```
 
-Tạo tệp `/home/iptech/.local/share/libetech-ai-os/config/ops-observe.env` với quyền `0600` (chỉ chủ sở hữu `iptech` đọc được):
+Tạo tệp `/home/iptech/.local/share/libetech-ai-os/config/ops-observe.env` với quyền `0600` (chỉ chủ sở hữu `iptech` đọc được), sử dụng đúng đường dẫn thực đo trên `d1-ai1` (03/12/2026):
 
 ```bash
 OPS_OBSERVER_DATABASE_URL=postgresql://libetech_ops_observer_svc:<password>@127.0.0.1:5547/libetech_ai_os
@@ -41,13 +43,18 @@ LIBETECH_TENANT_ID=<UUID tenant>
 OPS_GATEWAY_UNIT=hermes-gateway.service
 OPS_OUTBOX_UNIT=libetech-ai-os-outbox
 OPS_REMINDERS_UNIT=libetech-ai-os-reminders
-OPS_EXPECTED_PLUGIN_VERSION=<phiên bản plugin lấy từ manifest bản phát hành — bắt buộc khai, không có mặc định>
-OPS_EXPECTED_PROFILES=<số hồ sơ gateway kỳ vọng, ví dụ 20 — bắt buộc khai trong ops-observe.env, không có mặc định>
+OPS_EXPECTED_PLUGIN_VERSION=0.3.7
+OPS_EXPECTED_PROFILES=20
 OPS_REMINDERS_EXPECTED=disabled
 OPS_REQUIRED_PLUGIN_PROFILES=libetech
-OPS_GATEWAY_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/gateway-status.json
-OPS_PLUGIN_RUNTIME_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/plugin-runtime.json
-OPS_OUTBOX_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/outbox-status.json
+# N1: đọc trực tiếp tệp trạng thái thật của Hermes (ưu tiên hơn OPS_GATEWAY_STATUS_FILE; chỉ đọc, chấp nhận 0664, chặn symlink/0666)
+OPS_HERMES_GATEWAY_STATE_FILE=/home/iptech/.hermes/gateway_state.json
+# Tương thích ngược (chỉ dùng nếu chưa đặt OPS_HERMES_GATEWAY_STATE_FILE):
+# OPS_GATEWAY_STATUS_FILE=/home/iptech/.local/share/libetech-ai-os/runtime/gateway-status.json
+# N2: biên nhận runtime do bot-plugin 0.3.7 ghi atomic 0600 khi register(ctx) chạy trong gateway
+OPS_PLUGIN_RUNTIME_FILE=/home/iptech/.hermes/profiles/libetech/runtime/libetech-ai-os/plugin-runtime.json
+# N3: số đếm outbox do bot-plugin --once ghi atomic 0600 cuối mỗi pass thành công
+OPS_OUTBOX_STATUS_FILE=/home/iptech/.hermes/profiles/libetech/runtime/libetech-ai-os/outbox-status.json
 OPS_PLUGIN_DISK_MANIFEST=/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge/plugin.yaml
 OPS_BACKUP_DIR=/home/iptech/.local/share/libetech-ai-os/backups
 OPS_BACKUP_VERIFY_RECEIPT=/home/iptech/.local/share/libetech-ai-os/backups/latest-restore-receipt.json
@@ -55,24 +62,36 @@ OPS_BACKUP_VERIFY_RECEIPT=/home/iptech/.local/share/libetech-ai-os/backups/lates
 # OPS_BACKUP_MAX_HASH_BYTES=536870912
 ```
 
-> Lưu ý:
-> - **Mặc định từ chối xanh:** mọi đánh giá chỉ lấy trên **lần đo mới nhất** (`run_id` có `created_at` mới nhất theo giờ CSDL); các tệp JSON runtime (`OPS_GATEWAY_STATUS_FILE`, `OPS_PLUGIN_RUNTIME_FILE`, `OPS_OUTBOX_STATUS_FILE`, `OPS_BACKUP_VERIFY_RECEIPT`) không được là symlink hay world-writable (`chmod 0600`), và **bắt buộc** mang `observedAt` còn hạn (< 15 phút) do nguồn sinh (không dùng giờ sửa tệp `mtime`).
-> - **Một nguồn kỳ vọng duy nhất (`ops-observe.env`):** `OPS_EXPECTED_PROFILES`, `OPS_EXPECTED_PLUGIN_VERSION` và `OPS_REMINDERS_EXPECTED` chỉ khai tại cấu hình của bộ thu thập (`ops-observe.env`) và được bộ thu thập ghi vào từng dòng quan sát (không bao giờ lấy từ tệp bằng chứng, không có mặc định viết cứng — thiếu bất kỳ kỳ vọng nào sẽ báo «chưa đo»). Tiến trình web **không** đọc `OPS_EXPECTED_PROFILES` hay phiên bản plugin kỳ vọng từ môi trường web (tránh lệch hai nguồn cấu hình).
-> - **Lịch nhắc (`OPS_REMINDERS_EXPECTED=disabled|enabled`):**
->   - `disabled` (cấu hình mặc định hiện tại trên `d1-ai1`, không bật lịch nhắc `031`): unit chưa cài (`LoadState=not-found`) hoặc timer đang tắt → «Đang tắt (đúng cấu hình)» (khớp kỳ vọng); nếu timer đang bật → cảnh báo.
+> Lưu ý vận hành (V2 + V3):
+> - **Mặc định từ chối xanh:** mọi đánh giá chỉ lấy trên **lần đo mới nhất** (`run_id` có `created_at` mới nhất theo giờ CSDL); các tệp JSON không được là symlink hay world-writable (`0666`), và không bao giờ dùng giờ sửa tệp (`mtime`) làm `observedAt`.
+> - **Một nguồn kỳ vọng duy nhất (`ops-observe.env`):** `OPS_EXPECTED_PROFILES`, `OPS_EXPECTED_PLUGIN_VERSION` và `OPS_REMINDERS_EXPECTED` chỉ khai tại cấu hình của bộ thu thập (`ops-observe.env`) và được bộ thu thập ghi vào từng dòng quan sát (không lấy từ tệp bằng chứng, không có mặc định viết cứng — thiếu bất kỳ kỳ vọng nào sẽ báo «chưa đo»). Tiến trình web **không** đọc các biến kỳ vọng này từ môi trường web.
+> - **Gateway Hermes (`OPS_HERMES_GATEWAY_STATE_FILE`, N1):** đọc **chỉ đọc** `/home/iptech/.hermes/gateway_state.json` (chấp nhận quyền `0664` của Hermes, từ chối symlink và `0666`), không khóa và không sửa tệp của Hermes. Chỉ tính xanh khi `gateway_state === "running"`, `pid === MainPID` của `hermes-gateway.service`, `updated_at` còn hạn (< 15 phút), mọi trường khớp lược đồ `bf0203a7`, và số adapter Telegram ở trạng thái `connected` trong `served_profiles` (gồm `<profile>:telegram` và khóa trần `telegram` của hồ sơ `default`) đạt `OPS_EXPECTED_PROFILES` (`20/20`).
+> - **Plugin runtime (`OPS_PLUGIN_RUNTIME_FILE`, N2):** `bot-plugin` `0.3.7` tự ghi atomic `0600` trong `register(ctx)` với `verificationMethod: "runtime_receipt"`, `loadedVersion`, `loadedPath`, `observedAt`, `gatewayPid`, và `gatewayStartTime` (`/proc/self/stat` trường 22 trên Linux). Biên nhận gắn PID **không** hết hạn chỉ vì gateway sống lâu hơn 15 phút; nó hợp lệ chừng nào `gatewayPid == MainPID` của gateway đang chạy và vượt qua kiểm tra `start_time` (`gatewayStartTime == gateway_state.json.start_time` và/hoặc `observedAt >= ExecMainStartTimestamp` của unit). Nếu gateway khởi động lại mà plugin không nạp lại → PID lệch → **«chưa đo»**. Nếu hai bản plugin cùng nạp trong cùng PID (sự cố 27/11) → cả hai đều được giữ và bật `duplicateDetected: true` → cảnh báo (không xanh). Lượt chạy `--once` của outbox **không bao giờ** ghi `plugin-runtime.json`.
+> - **Outbox (`OPS_OUTBOX_STATUS_FILE`, N3):** cuối mỗi pass `--once` thành công với journal nguyên vẹn và có `counts` từ backend 0.9.8, worker ghi atomic `0600` tệp `outbox-status.json` (`observedAt`, `pendingCount`, `uncertainCount`, `deadCount`). Nếu pass lỗi, journal hỏng, hoặc backend chưa trả `counts`, worker **không** ghi tệp (để tệp cũ tự hết hạn 15 phút sang «chưa đo»), không bao giờ bịa số `0`.
+> - **Lịch nhắc (`OPS_REMINDERS_EXPECTED=disabled|enabled`, N0):**
+>   - `disabled` (cấu hình hiện tại trên `d1-ai1`, không bật lịch nhắc `031`): chỉ coi là «Đang tắt (đúng cấu hình)» khi `LoadState=not-found` **hoặc** timer có đồng thời `ActiveState=inactive` và `UnitFileState` thuộc `{disabled, masked, static, indirect}`. Trạng thái chuyển tiếp (`activating`, `deactivating`, `reloading`), không rõ, hoặc unit `loaded + inactive` nhưng trống `UnitFileState` đều trả **«chưa đo»** (không xanh). Nếu timer đang bật → cảnh báo.
 >   - `enabled`: chỉ xanh khi unit đã cài, timer đang bật, lần chạy gần nhất còn hạn (< 30 phút) và thoát `0`.
->   - Không khai hoặc giá trị khác → «chưa đo».
-> - **Sao lưu:** bộ thu thập bắt buộc tự băm SHA-256 theo luồng nội dung hiện tại của bản sao lưu (trần mặc định 512 MiB, nâng qua `OPS_BACKUP_MAX_HASH_BYTES`) để đối chiếu với tệp `.sha256` đi kèm và từ chối tệp `0` byte hoặc lệch SHA. Tệp vượt trần băm mà bộ thu thập không tự băm được nội dung hiện tại luôn báo **«chưa đo»**, kể cả khi có `.sha256` và biên nhận phục hồi cũ khớp nhau.
-> - Xem `docs/OPEN-QUESTIONS.md` OQ-67 và OQ-68 để xác nhận nguồn xuất JSON từ Hermes trên `d1-ai1`.
+> - **Sao lưu:** bộ thu thập bắt buộc tự băm SHA-256 theo luồng nội dung hiện tại của bản sao lưu (trần mặc định 512 MiB, nâng qua `OPS_BACKUP_MAX_HASH_BYTES`) để đối chiếu với tệp `.sha256` đi kèm và từ chối tệp `0` byte hoặc lệch SHA. Tệp vượt trần băm hoặc chưa có bản lưu luôn báo **«chưa đo»**.
+> - Xem `docs/OPEN-QUESTIONS.md` OQ-67, OQ-68 và **OQ-71** cho chi tiết sai khác nguồn Hermes `bf0203a7` (`start_time` kiểu tick, `plugins.isolation: host`, phụ thuộc `counts` của web 0.9.8).
 
-## 3 · Thử `--dry-run` trước khi bật timer
+## 3 · Thứ tự bật nguồn số đo V3 (chỉ khi có phê duyệt triển khai)
 
-```bash
-set -a && source /home/iptech/.local/share/libetech-ai-os/config/ops-observe.env && set +a
-/home/iptech/.local/share/libetech-ai-os/node/bin/node --import tsx scripts/observe-ops.ts --dry-run
-```
-
-Xác nhận stdout chỉ in JSON tóm tắt (`event: "ops_observe_dry_run"`, `count`, `statuses`), không in chuỗi kết nối hay mã nhóm.
+1. **Chạy `deploy/preflight.py`** kiểm gói 0.9.8, unit `systemd --user` và chắc chắn không có bản sao lạc của `libetech-ai-os-bridge` trong `/home/iptech/.hermes/hermes-agent/plugins` và `/home/iptech/.hermes/profiles/libetech/plugins`.
+2. **Triển khai web 0.9.8 và áp migration `033`** (xem §1) để `/api/bridge/outbox/pull` trả `counts` và `/ops/status` sẵn sàng.
+3. **Cài `bot-plugin` `0.3.7`** vào `/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge` (kiểm `plugin.yaml` ghi `version: "0.3.7"` và `__init__.py` ghi `VERSION = "0.3.7"`).
+4. **Khởi động lại `hermes-gateway.service` MỘT LẦN** để tiến trình gateway nạp `0.3.7` và gọi `register(ctx)`:
+   ```bash
+   systemctl --user restart hermes-gateway.service
+   ```
+5. **Xác minh hai tệp biên nhận runtime mới** (chỉ đọc metadata, không in bí mật):
+   - Kiểm `stat -c '%a %n' /home/iptech/.hermes/profiles/libetech/runtime/libetech-ai-os/plugin-runtime.json` trả quyền `600`, `loadedVersion: "0.3.7"`, `verificationMethod: "runtime_receipt"`, `duplicateDetected: false`, `gatewayPid` khớp `MainPID` của `hermes-gateway.service`.
+   - Sau lượt chạy tiếp theo của `libetech-ai-os-outbox.timer` (mỗi 1 phút), kiểm `stat -c '%a %n' /home/iptech/.hermes/profiles/libetech/runtime/libetech-ai-os/outbox-status.json` trả quyền `600` với `observedAt` mới và `pendingCount`/`uncertainCount`/`deadCount`.
+6. **Chạy `--dry-run` của bộ thu thập trước khi bật timer:**
+   ```bash
+   set -a && source /home/iptech/.local/share/libetech-ai-os/config/ops-observe.env && set +a
+   /home/iptech/.local/share/libetech-ai-os/node/bin/node --import tsx scripts/observe-ops.ts --dry-run
+   ```
+   Xác nhận stdout chỉ in JSON tóm tắt (`event: "ops_observe_dry_run"`, `count`, `statuses`), không in chuỗi kết nối hay mã nhóm; kiểm `gateway:hermes-gateway`, `plugin_runtime:profile:libetech`, `outbox:libetech-ai-os-outbox` đạt `ok` và `reminders:libetech-ai-os-reminders` đạt `disabled` (mục `backup` giữ `unmeasured` cho tới khi có bản sao lưu thật).
 
 ## 4 · Cài và bật unit `systemd --user` (chỉ khi có phê duyệt)
 
@@ -85,10 +104,10 @@ systemctl --user enable --now libetech-ai-os-ops-observe.timer
 
 ## 5 · Nghiệm thu vận hành trên máy chủ
 
-1. Mở `/ops/status` bằng tài khoản quản trị hoặc BoM Tech: xác nhận thấy trạng thái của 5 hạng mục (gateway, plugin đang nạp theo hồ sơ, outbox, nhắc đang tắt đúng cấu hình, sao lưu gần nhất).
+1. Mở `/ops/status` bằng tài khoản quản trị hoặc BoM Tech: xác nhận thấy trạng thái thực đo của 5 hạng mục (gateway `20/20` từ `gateway_state.json`, plugin `0.3.7` đang nạp theo PID gateway, outbox `dead=0, uncertain=0`, nhắc đang tắt đúng cấu hình, sao lưu gần nhất).
 2. Mở `/api/health`: xác nhận `selfReported: true`, `runtimeObserved: false`, `integrations.botWriteFlow` phản ánh đúng cấu hình thật (không còn viết cứng `not-connected`).
-3. Thử tắt timer quá 15 phút: màn hình `/ops/status` phải chuyển sang **«chưa đo»**, không hiện xanh.
-4. Nếu một hồ sơ nạp bản plugin cũ (ví dụ `0.3.2` trong khi kỳ vọng `0.3.6`): màn hình phải hiện **cảnh báo lệch bản**, không hiện xanh.
+3. Thử tắt timer quan sát quá 15 phút: màn hình `/ops/status` phải chuyển sang **«chưa đo»**, không hiện xanh.
+4. Kiểm thử định kỳ PID: nếu `gateway_state.json` chuyển PID mới mà `plugin-runtime.json` vẫn giữ PID cũ (hoặc có bản sao trùng tên trong cùng PID), mục plugin phải lập tức rời trạng thái xanh («chưa đo» hoặc cảnh báo).
 
 ## 6 · Quay lại và phục hồi bản sao lưu trước 033
 
