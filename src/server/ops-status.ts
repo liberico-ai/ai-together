@@ -197,6 +197,16 @@ function asNonNegInt(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
+function asPosInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+type LiveGatewayIdentity = {
+  pid: number;
+  startTime: number | string | null;
+  startedAt: string | null;
+};
+
 function freshnessOf(iso: string | null, nowMs: number, maxAgeSeconds: number, futureSkewSeconds: number): {
   ageSeconds: number | null;
   stale: boolean;
@@ -373,6 +383,8 @@ function evaluateGateway(
   const reportedExpectedProfiles = asNonNegInt(p.reportedExpectedProfiles);
   const measurementSource = asString(p.measurementSource);
   const evidenceObservedAt = asIso(p.evidenceObservedAt);
+  const gatewayPid = asPosInt(p.gatewayPid);
+  const gatewayState = asString(p.gatewayState);
   const reasons: string[] = [];
 
   if (!clk.ok) {
@@ -410,7 +422,13 @@ function evaluateGateway(
     reasons.push('Chưa đo được trạng thái tiến trình gateway.');
   } else {
     const ev = checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
-    if (connectedProfiles === null || expectedProfiles === null || expectedProfiles <= 0) {
+    if (measurementSource === 'hermes_gateway_state' && gatewayState !== 'running') {
+      effectiveStatus = 'unmeasured';
+      reasons.push(`Gateway Hermes đang ở trạng thái ${gatewayState ?? 'không rõ'} (khác running) — chưa đo.`);
+    } else if (measurementSource === 'hermes_gateway_state' && gatewayPid === null) {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Thiếu PID đã xác minh của gateway Hermes trong quan sát — chưa đo.');
+    } else if (connectedProfiles === null || expectedProfiles === null || expectedProfiles <= 0) {
       effectiveStatus = 'unmeasured';
       reasons.push('Chưa đo được số hồ sơ kết nối thực tế trên gateway hoặc thiếu mẫu số kỳ vọng.');
     } else if (ev.missing) {
@@ -460,7 +478,43 @@ function evaluateGateway(
   };
 }
 
-function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresholds): PluginProfileView {
+function extractLiveGatewayIdentity(
+  row: ObservationRow | undefined,
+  nowMs: number,
+  t: OpsThresholds,
+): LiveGatewayIdentity | null {
+  if (!row) return null;
+  const clk = checkRowClock(row, nowMs, t, 'gateway');
+  if (!clk.ok || !clk.createdAt) return null;
+  const p = row.payload ?? {};
+  if (asBoolean(p.processActive) !== true) return null;
+  if (asString(p.measurementSource) !== 'hermes_gateway_state') return null;
+  if (asString(p.gatewayState) !== 'running') return null;
+  const pid = asPosInt(p.gatewayPid);
+  if (pid === null) return null;
+  const ev = checkEvidenceClock(
+    asIso(p.evidenceObservedAt),
+    clk.createdAt,
+    nowMs,
+    t.observationMaxAgeSeconds,
+    t.futureSkewToleranceSeconds,
+  );
+  if (!ev.ok) return null;
+  const startTime =
+    asNonNegInt(p.gatewayStartTime) ??
+    asIso(p.gatewayStartTime);
+  const startedAt =
+    asIso(p.gatewayStartedAt) ??
+    (typeof startTime === 'string' ? startTime : null);
+  return { pid, startTime, startedAt };
+}
+
+function evaluatePluginProfile(
+  row: ObservationRow,
+  nowMs: number,
+  t: OpsThresholds,
+  liveGateway: LiveGatewayIdentity | null,
+): PluginProfileView {
   const clk = checkRowClock(row, nowMs, t, `plugin ${row.target_key}`);
   const p = row.payload ?? {};
   const profile = asString(p.profile) ?? row.target_key.replace(/^profile:/, '');
@@ -472,6 +526,10 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
   const verificationMethod = asString(p.verificationMethod);
   const duplicateDetected = p.duplicateDetected === true;
   const evidenceObservedAt = asIso(p.evidenceObservedAt);
+  const receiptGatewayPid = asPosInt(p.gatewayPid);
+  const receiptGatewayStartTime = asNonNegInt(p.gatewayStartTime);
+  const diskScanVerified = p.diskScanVerified === true;
+  const diskCopyCount = asNonNegInt(p.diskCopyCount);
   const versionMismatch = Boolean(loadedVersion && expectedVersion && loadedVersion !== expectedVersion);
   const reasons: string[] = [];
 
@@ -504,52 +562,118 @@ function evaluatePluginProfile(row: ObservationRow, nowMs: number, t: OpsThresho
 
   let effectiveStatus: EffectiveStatus = 'unmeasured';
   const runtimeVerified = Boolean(verificationMethod && VERIFIED_RUNTIME_METHODS.has(verificationMethod));
-  const ev = checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+  const isPidBoundReceipt = verificationMethod === 'runtime_receipt' && receiptGatewayPid !== null;
+
+  // N2: PID-bound runtime receipts are written once when the plugin loads into the gateway process.
+  // They do NOT expire just because the gateway runs >15m, provided gatewayPid + start-time match the live gateway.
+  let pidReceiptFailure: string | null = null;
+  if (isPidBoundReceipt) {
+    if (!evidenceObservedAt) {
+      pidReceiptFailure = `Hồ sơ ${profile}: biên nhận plugin runtime thiếu mốc observedAt — chưa đo.`;
+    } else {
+      const evMs = Date.parse(evidenceObservedAt);
+      const createdMs = Date.parse(clk.createdAt!);
+      if (
+        Math.floor((evMs - createdMs) / 1000) > t.futureSkewToleranceSeconds ||
+        Math.floor((evMs - nowMs) / 1000) > t.futureSkewToleranceSeconds
+      ) {
+        pidReceiptFailure = `Hồ sơ ${profile}: mốc thời gian biên nhận plugin lệch tương lai — chưa đo.`;
+      } else if (!liveGateway) {
+        pidReceiptFailure = `Hồ sơ ${profile}: chưa xác minh được gateway Hermes đang chạy để đối chiếu PID biên nhận plugin — chưa đo.`;
+      } else if (receiptGatewayPid !== liveGateway.pid) {
+        pidReceiptFailure = `Hồ sơ ${profile}: biên nhận plugin gắn PID ${receiptGatewayPid}, khác PID gateway đang chạy (${liveGateway.pid}) — chưa đo.`;
+      } else {
+        let verifiedStart = false;
+        if (receiptGatewayStartTime !== null && typeof liveGateway.startTime === 'number') {
+          if (receiptGatewayStartTime !== liveGateway.startTime) {
+            pidReceiptFailure = `Hồ sơ ${profile}: mốc start_time tiến trình trong biên nhận plugin không khớp gateway hiện tại — chưa đo.`;
+          } else {
+            verifiedStart = true;
+          }
+        }
+        if (!pidReceiptFailure && liveGateway.startedAt !== null) {
+          if (evMs < Date.parse(liveGateway.startedAt)) {
+            pidReceiptFailure = `Hồ sơ ${profile}: biên nhận plugin cũ hơn thời điểm khởi động gateway hiện tại — chưa đo.`;
+          } else {
+            verifiedStart = true;
+          }
+        }
+        if (!pidReceiptFailure && !verifiedStart) {
+          pidReceiptFailure = `Hồ sơ ${profile}: thiếu căn cứ start_time hợp lệ để xác minh biên nhận plugin thuộc đúng phiên gateway hiện tại — chưa đo.`;
+        }
+      }
+    }
+  }
 
   // Independently verify loaded runtime version (27-28/11 lesson: never trust collector's 'ok' or disk SHA alone!)
-  if (versionMismatch) {
-    effectiveStatus = 'warn';
-    const splitNote = diskVersion && diskVersion === expectedVersion ? ` (trên đĩa vẫn là ${diskVersion})` : '';
-    reasons.push(`Hồ sơ ${profile}: plugin ${pluginName} đang nạp bản ${loadedVersion}, lệch bản kỳ vọng ${expectedVersion}${splitNote}.`);
-  }
-  if (duplicateDetected) {
-    effectiveStatus = 'warn';
-    reasons.push(`Hồ sơ ${profile}: phát hiện bản sao trùng tên của ${pluginName} trong vùng quét runtime.`);
-  }
-  if (!versionMismatch && !duplicateDetected) {
-    if (!expectedVersion) {
-      effectiveStatus = 'unmeasured';
-      reasons.push(`Hồ sơ ${profile}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`);
-    } else if (!runtimeVerified || !loadedVersion) {
-      effectiveStatus = 'unmeasured';
-      reasons.push(`Hồ sơ ${profile}: chưa đo được phiên bản đang nạp thực tế trong runtime (${verificationMethod ?? 'none'}; SHA đĩa và /api/health không đủ).`);
-    } else if (ev.missing) {
-      effectiveStatus = 'unmeasured';
-      reasons.push(`Hồ sơ ${profile}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`);
-    } else if (!ev.ok) {
-      effectiveStatus = 'unmeasured';
-      reasons.push(ev.skewed ? `Hồ sơ ${profile}: mốc thời gian bằng chứng plugin lệch tương lai — chưa đo.` : `Hồ sơ ${profile}: bằng chứng bản plugin đang nạp đã cũ — chưa đo.`);
-    } else if (row.status === 'error') {
-      effectiveStatus = 'error';
-      reasons.push(row.summary || `Hồ sơ ${profile}: lỗi kiểm tra plugin runtime.`);
-    } else if (row.status === 'warn') {
+  if (pidReceiptFailure) {
+    effectiveStatus = 'unmeasured';
+    reasons.push(pidReceiptFailure);
+  } else {
+    const ev = isPidBoundReceipt
+      ? { ok: true, missing: false, skewed: false, stale: false }
+      : checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
+
+    const diskMultiCopy = diskCopyCount !== null && diskCopyCount >= 2;
+    const diskReceiptMismatch =
+      verificationMethod === 'runtime_receipt' &&
+      Boolean(diskVersion && loadedVersion && diskVersion !== loadedVersion);
+
+    if (versionMismatch) {
       effectiveStatus = 'warn';
-      reasons.push(row.summary || `Hồ sơ ${profile}: cảnh báo plugin runtime.`);
-    } else if (row.status === 'unmeasured') {
-      effectiveStatus = 'unmeasured';
-      reasons.push(row.summary || `Hồ sơ ${profile}: chưa đo plugin runtime.`);
-    } else if (row.status === 'ok') {
-      effectiveStatus = 'ok';
-    } else {
-      effectiveStatus = 'unmeasured';
-      reasons.push(`Hồ sơ ${profile}: trạng thái plugin không xác định — chưa đo.`);
+      const splitNote = diskVersion && diskVersion === expectedVersion ? ` (trên đĩa vẫn là ${diskVersion})` : '';
+      reasons.push(`Hồ sơ ${profile}: plugin ${pluginName} đang nạp bản ${loadedVersion}, lệch bản kỳ vọng ${expectedVersion}${splitNote}.`);
+    }
+    if (duplicateDetected || diskMultiCopy) {
+      effectiveStatus = 'warn';
+      reasons.push(
+        diskMultiCopy
+          ? `Hồ sơ ${profile}: phát hiện ${diskCopyCount} bản ${pluginName} trong vùng quét plugin trên đĩa.`
+          : `Hồ sơ ${profile}: phát hiện bản sao trùng tên của ${pluginName} trong vùng quét runtime.`,
+      );
+    }
+    if (diskReceiptMismatch) {
+      effectiveStatus = 'warn';
+      reasons.push(`Hồ sơ ${profile}: phiên bản ${pluginName} trên đĩa (${diskVersion}) khác biên nhận runtime (${loadedVersion}).`);
+    }
+    if (!versionMismatch && !duplicateDetected && !diskMultiCopy && !diskReceiptMismatch) {
+      if (!expectedVersion) {
+        effectiveStatus = 'unmeasured';
+        reasons.push(`Hồ sơ ${profile}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`);
+      } else if (!runtimeVerified || !loadedVersion) {
+        effectiveStatus = 'unmeasured';
+        reasons.push(`Hồ sơ ${profile}: chưa đo được phiên bản đang nạp thực tế trong runtime (${verificationMethod ?? 'none'}; SHA đĩa và /api/health không đủ).`);
+      } else if (verificationMethod === 'runtime_receipt' && (!diskScanVerified || diskCopyCount !== 1 || diskVersion !== loadedVersion)) {
+        effectiveStatus = 'unmeasured';
+        reasons.push(`Hồ sơ ${profile}: biên nhận runtime thiếu bằng chứng quét đĩa độc lập xác nhận duy nhất 1 bản ${pluginName} khớp phiên bản — chưa đo.`);
+      } else if (ev.missing) {
+        effectiveStatus = 'unmeasured';
+        reasons.push(`Hồ sơ ${profile}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`);
+      } else if (!ev.ok) {
+        effectiveStatus = 'unmeasured';
+        reasons.push(ev.skewed ? `Hồ sơ ${profile}: mốc thời gian bằng chứng plugin lệch tương lai — chưa đo.` : `Hồ sơ ${profile}: bằng chứng bản plugin đang nạp đã cũ — chưa đo.`);
+      } else if (row.status === 'error') {
+        effectiveStatus = 'error';
+        reasons.push(row.summary || `Hồ sơ ${profile}: lỗi kiểm tra plugin runtime.`);
+      } else if (row.status === 'warn') {
+        effectiveStatus = 'warn';
+        reasons.push(row.summary || `Hồ sơ ${profile}: cảnh báo plugin runtime.`);
+      } else if (row.status === 'unmeasured') {
+        effectiveStatus = 'unmeasured';
+        reasons.push(row.summary || `Hồ sơ ${profile}: chưa đo plugin runtime.`);
+      } else if (row.status === 'ok') {
+        effectiveStatus = 'ok';
+      } else {
+        effectiveStatus = 'unmeasured';
+        reasons.push(`Hồ sơ ${profile}: trạng thái plugin không xác định — chưa đo.`);
+      }
     }
   }
 
   const label =
     effectiveStatus === 'ok'
       ? `Đang nạp ${loadedVersion}`
-      : versionMismatch
+      : !pidReceiptFailure && versionMismatch
         ? `Cảnh báo lệch bản (${loadedVersion} ≠ ${expectedVersion})`
         : statusLabel(effectiveStatus);
 
@@ -583,9 +707,10 @@ function evaluatePlugins(
   nowMs: number,
   t: OpsThresholds,
   requiredProfiles: string[],
+  liveGateway: LiveGatewayIdentity | null,
 ): PluginsCheckView {
   const required = requiredProfiles.length ? requiredProfiles : ['libetech'];
-  const profiles = rows.map(r => evaluatePluginProfile(r, nowMs, t));
+  const profiles = rows.map(r => evaluatePluginProfile(r, nowMs, t, liveGateway));
   const seen = new Set(profiles.map(p => p.profile));
 
   for (const reqProf of required) {
@@ -804,7 +929,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
   }
 
   let effectiveStatus: EffectiveStatus = 'unmeasured';
-  const unitNotFound = loadState === 'not-found' || unitState === 'not-found';
+  const unitNotFound = loadState === 'not-found' || (loadState === null && unitState === 'not-found');
   const serviceNotFound = serviceLoadState === 'not-found';
   if (unitState === 'failed' || row.status === 'error') {
     effectiveStatus = 'error';
@@ -816,7 +941,7 @@ function evaluateReminders(row: ObservationRow | undefined, nowMs: number, t: Op
     if (timerEnabled === true) {
       effectiveStatus = 'warn';
       reasons.push('Timer lịch nhắc (031) đang bật, lệch cấu hình kỳ vọng đang tắt (OPS_REMINDERS_EXPECTED=disabled).');
-    } else if (unitNotFound || timerEnabled === false) {
+    } else if (unitNotFound || (timerEnabled === false && unitState === 'inactive')) {
       if (row.status === 'warn') {
         effectiveStatus = 'warn';
         reasons.push(row.summary || 'Lịch nhắc có cảnh báo.');
@@ -1045,8 +1170,10 @@ export function evaluateOpsStatus(
   };
   const pluginRows = [...latest.values()].filter(r => r.kind === 'plugin_runtime');
 
-  const gateway = evaluateGateway(pickSingle('gateway'), nowMs, thresholds);
-  const plugins = evaluatePlugins(pluginRows, nowMs, thresholds, expectations.requiredPluginProfiles);
+  const gatewayRow = pickSingle('gateway');
+  const gateway = evaluateGateway(gatewayRow, nowMs, thresholds);
+  const liveGateway = extractLiveGatewayIdentity(gatewayRow, nowMs, thresholds);
+  const plugins = evaluatePlugins(pluginRows, nowMs, thresholds, expectations.requiredPluginProfiles, liveGateway);
   const outbox = evaluateOutbox(pickSingle('outbox'), nowMs, thresholds);
   const reminders = evaluateReminders(pickSingle('reminders'), nowMs, thresholds);
   const backup = evaluateBackup(pickSingle('backup'), nowMs, thresholds);

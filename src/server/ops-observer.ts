@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -34,6 +34,8 @@ export type SystemdUnitInfo = {
   result: string;
   execMainStatus: number | null;
   execMainExitTimestampUs: string | null;
+  mainPid?: number | null;
+  execMainStartTimestampUs?: string | null;
 };
 
 export type OpsCollectorConfig = {
@@ -48,12 +50,16 @@ export type OpsCollectorConfig = {
   remindersExpected?: RemindersExpectedState | null;
   /** Required plugin profile names that must appear in every observation run (default: ['libetech']). */
   requiredPluginProfiles?: string[];
+  /** Direct read-only path to Hermes `gateway_state.json` (N1; takes precedence over `gatewayStatusFile` when set). */
+  hermesGatewayStateFile?: string;
   gatewayStatusFile?: string;
   pluginRuntimeFile?: string;
   outboxStatusFile?: string;
   backupDir?: string;
   backupVerifyReceiptFile?: string;
   pluginDiskManifestPath?: string;
+  /** Directories scanned independently on disk for duplicate/mismatched plugin copies (S1; defaults to the two measured d1-ai1 Hermes plugin dirs when verifying runtime_receipt). */
+  pluginScanDirs?: string[];
   /** Cap (bytes) for streaming SHA-256 verification of latest backup archive (default: 512 MiB; operator-configurable via OPS_BACKUP_MAX_HASH_BYTES). */
   maxBackupHashBytes?: number;
 };
@@ -72,6 +78,23 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const MAX_JSON_FILE_BYTES = 256 * 1024;
 export const DEFAULT_MAX_BACKUP_HASH_BYTES = 512 * 1024 * 1024;
 const MAX_ALLOWED_BACKUP_HASH_BYTES = 64 * 1024 * 1024 * 1024;
+export const DEFAULT_PLUGIN_SCAN_DIRS = [
+  '/home/iptech/.hermes/hermes-agent/plugins',
+  '/home/iptech/.hermes/profiles/libetech/plugins',
+] as const;
+const PLUGIN_MANIFEST_FILENAMES = ['plugin.yaml', 'plugin.yml', 'plugin.json'] as const;
+const SKIPPED_PLUGIN_DIRS = new Set([
+  '.claude-plugin',
+  '.codex-plugin',
+  '.cursor-plugin',
+  '.devin-plugin',
+  '.kimi-plugin',
+]);
+const YAML_LEADING_INDICATORS = new Set(['>', '&', '*', '!', '[', ']', '{', '}', ',', '#', '%', '@', '`', '|']);
+const YAML_NULL_LITERALS = new Set(['~', 'null']);
+const YAML_BOOL_LITERALS = new Set(['true', 'false']);
+const PLUGIN_INIT_VERSION_RE = /^VERSION\s*=\s*(['"])([^'"]+)\1\s*(?:#.*)?$/;
+const MAX_PLUGIN_SCAN_DEPTH = 2;
 
 /**
  * Single authoritative source of collector expectations & paths (`ops-observe.env`).
@@ -106,6 +129,11 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
       ? parsedMaxHash
       : DEFAULT_MAX_BACKUP_HASH_BYTES;
 
+  const rawScanDirs = env.OPS_PLUGIN_SCAN_DIRS?.trim();
+  const pluginScanDirs = rawScanDirs
+    ? rawScanDirs.split(/[:,]/).map(s => s.trim()).filter(Boolean)
+    : undefined;
+
   return {
     gatewayUnit: env.OPS_GATEWAY_UNIT?.trim() || 'hermes-gateway.service',
     outboxUnit: env.OPS_OUTBOX_UNIT?.trim() || 'libetech-ai-os-outbox',
@@ -114,12 +142,14 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
     expectedProfiles,
     remindersExpected,
     requiredPluginProfiles: requiredPluginProfiles.length ? requiredPluginProfiles : ['libetech'],
+    hermesGatewayStateFile: env.OPS_HERMES_GATEWAY_STATE_FILE?.trim() || undefined,
     gatewayStatusFile: env.OPS_GATEWAY_STATUS_FILE?.trim() || undefined,
     pluginRuntimeFile: env.OPS_PLUGIN_RUNTIME_FILE?.trim() || undefined,
     outboxStatusFile: env.OPS_OUTBOX_STATUS_FILE?.trim() || undefined,
     backupDir: env.OPS_BACKUP_DIR?.trim() || undefined,
     backupVerifyReceiptFile: env.OPS_BACKUP_VERIFY_RECEIPT?.trim() || undefined,
     pluginDiskManifestPath: env.OPS_PLUGIN_DISK_MANIFEST?.trim() || undefined,
+    pluginScanDirs: pluginScanDirs?.length ? pluginScanDirs : undefined,
     maxBackupHashBytes,
   };
 }
@@ -234,6 +264,309 @@ async function readDiskPluginVersion(manifestPath?: string): Promise<string | nu
   }
 }
 
+const YAML_INVALID = Symbol('YAML_INVALID');
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function unquoteStrictYamlScalar(raw: string, strictKey: 'name' | 'version'): string | null | typeof YAML_INVALID {
+  if (!raw) return YAML_INVALID;
+  if (raw[0] === '"') {
+    let out = '';
+    for (let i = 1; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === '\\') return YAML_INVALID; // reject escape sequences in strict name/version (matches preflight.py)
+      if (ch === '"') {
+        const trailing = raw.slice(i + 1).trim();
+        if (trailing && !trailing.startsWith('#')) return YAML_INVALID;
+        if (hasControlChars(out)) return YAML_INVALID;
+        if (strictKey === 'version') return out === '' ? null : out;
+        return out.trim() ? out : YAML_INVALID;
+      }
+      out += ch;
+    }
+    return YAML_INVALID;
+  }
+  if (raw[0] === "'") {
+    let out = '';
+    for (let i = 1; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === "'") {
+        if (raw[i + 1] === "'") {
+          out += "'";
+          i += 1;
+          continue;
+        }
+        const trailing = raw.slice(i + 1).trim();
+        if (trailing && !trailing.startsWith('#')) return YAML_INVALID;
+        if (hasControlChars(out)) return YAML_INVALID;
+        if (strictKey === 'version') return out === '' ? null : out;
+        return out.trim() ? out : YAML_INVALID;
+      }
+      out += ch;
+    }
+    return YAML_INVALID;
+  }
+  const commentIdx = raw.search(/\s+#/);
+  const val = (commentIdx >= 0 ? raw.slice(0, commentIdx) : raw).trimEnd();
+  if (!val || YAML_LEADING_INDICATORS.has(val[0])) return YAML_INVALID;
+  if (val === '-' || val === '?' || val === ':' || /^[-?:][ \t]/.test(val)) return YAML_INVALID;
+  if (val.includes(': ') || val.includes(':\t') || val.endsWith(':')) return YAML_INVALID;
+  if (hasControlChars(val)) return YAML_INVALID;
+  const low = val.toLowerCase();
+  if (YAML_NULL_LITERALS.has(low)) return strictKey === 'version' ? null : YAML_INVALID;
+  if (YAML_BOOL_LITERALS.has(low)) return strictKey === 'version' ? val : YAML_INVALID;
+  return val;
+}
+
+/** Fail-closed top-level plain-scalar YAML parser matching deploy/preflight.py for plugin `name` & `version`. */
+function parseSimpleYamlManifest(text: string): { ok: true; name: string; version: string | null } | { ok: false; reason: string } {
+  const clean = text.startsWith('\ufeff') ? text.slice(1) : text;
+  const values: { name?: string; version?: string | null } = {};
+  const seenStrict = new Set<string>();
+  let prevStrict: 'name' | 'version' | null = null;
+  const lines = clean.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const stripped = raw.trim();
+    if (!stripped || stripped.startsWith('#')) continue;
+    if (stripped === '---' || stripped === '...') {
+      prevStrict = null;
+      continue;
+    }
+    if (raw[0] === ' ' || raw[0] === '\t') {
+      if (prevStrict !== null) return { ok: false, reason: `unexpected indented continuation after '${prevStrict}'` };
+      continue;
+    }
+    if (raw[0] === '-') {
+      prevStrict = null;
+      continue;
+    }
+    prevStrict = null;
+    if (raw.startsWith('<<:') || raw.startsWith('<< ') || raw.startsWith('? ') || raw === '?' || /^[&!*{\[]/.test(raw)) {
+      return { ok: false, reason: 'unsupported top-level YAML syntax' };
+    }
+    if (/^"[^"]*\\[^"]*"\s*:/.test(raw)) {
+      return { ok: false, reason: 'escaped double-quoted top-level key not allowed' };
+    }
+    if (/^(?:"(?:name|version)"|'(?:name|version)')\s*:[^ \t]/.test(raw)) {
+      return { ok: false, reason: 'quoted key must be followed by whitespace' };
+    }
+    let key: string | null = null;
+    let rest = '';
+    const quotedKey = raw.match(/^(?:"(name|version)"|'(name|version)')\s*:(?:[ \t]+(.*)|\s*)$/);
+    if (quotedKey) {
+      key = quotedKey[1] || quotedKey[2];
+      rest = quotedKey[3] ?? '';
+    } else {
+      const colon = raw.indexOf(':');
+      if (colon < 0) continue;
+      const cand = raw.slice(0, colon).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(cand)) continue;
+      key = cand;
+      rest = raw.slice(colon + 1);
+    }
+    if (key !== 'name' && key !== 'version') continue;
+    prevStrict = key;
+    if (seenStrict.has(key)) return { ok: false, reason: `duplicate top-level key '${key}'` };
+    seenStrict.add(key);
+    const val = rest.trim();
+    if (!val || val.startsWith('#')) {
+      if (key === 'version') {
+        values.version = null;
+        continue;
+      }
+      return { ok: false, reason: `missing scalar for '${key}'` };
+    }
+    const parsed = unquoteStrictYamlScalar(val, key);
+    if (parsed === YAML_INVALID) return { ok: false, reason: `invalid scalar for '${key}'` };
+    if (key === 'name') {
+      if (typeof parsed !== 'string' || !parsed.trim()) return { ok: false, reason: 'missing plugin name' };
+      values.name = parsed;
+    } else {
+      values.version = parsed;
+    }
+  }
+  if (!values.name) return { ok: false, reason: 'missing top-level name' };
+  return { ok: true, name: values.name, version: values.version ?? null };
+}
+
+async function parsePluginManifestFile(
+  filePath: string,
+): Promise<{ ok: true; name: string; version: string | null } | { ok: false; reason: string }> {
+  try {
+    const st = await stat(filePath);
+    if (!st.isFile() || st.size > 65536) return { ok: false, reason: 'manifest unreadable or oversized' };
+    const text = await readFile(filePath, 'utf8');
+    if (filePath.endsWith('.json')) {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, reason: 'plugin.json must be a JSON object' };
+      }
+      const obj = parsed as Record<string, unknown>;
+      const name = typeof obj.name === 'string' && obj.name.trim() && !hasControlChars(obj.name) ? obj.name.trim() : null;
+      if (!name) return { ok: false, reason: 'plugin.json missing plain name' };
+      const version =
+        obj.version === undefined || obj.version === null || obj.version === ''
+          ? null
+          : typeof obj.version === 'string' && !hasControlChars(obj.version)
+            ? obj.version.trim()
+            : null;
+      if (obj.version !== undefined && obj.version !== null && obj.version !== '' && version === null) {
+        return { ok: false, reason: 'plugin.json has non-string version' };
+      }
+      return { ok: true, name, version };
+    }
+    return parseSimpleYamlManifest(text);
+  } catch {
+    return { ok: false, reason: 'cannot read plugin manifest' };
+  }
+}
+
+async function readPluginInitVersion(dirPath: string): Promise<string | null> {
+  const initPath = path.join(dirPath, '__init__.py');
+  try {
+    const st = await stat(initPath);
+    if (!st.isFile() || st.size > 256 * 1024) return null;
+    const text = await readFile(initPath, 'utf8');
+    for (const line of text.split(/\r?\n/)) {
+      const m = line.trim().match(PLUGIN_INIT_VERSION_RE);
+      if (m) return m[2];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isSkippedPluginDir(name: string): boolean {
+  return (name.startsWith('__') && name.endsWith('__')) || SKIPPED_PLUGIN_DIRS.has(name);
+}
+
+export type DiskPluginCopy = {
+  dir: string;
+  realpath: string;
+  version: string | null;
+  initVersion: string | null;
+};
+
+export type PluginDiskScanResult = {
+  ok: boolean;
+  copies: DiskPluginCopy[];
+  errors: string[];
+};
+
+/**
+ * Independent fail-closed disk scan matching Hermes discovery (`hermes_cli/plugins_discovery.py` + `deploy/preflight.py`):
+ * scans depth 1–2 under each configured plugin directory, inspects `plugin.yaml`/`plugin.yml`/`plugin.json`,
+ * never descends into a directory that already holds a manifest, and deduplicates copies by canonical realpath.
+ */
+export async function scanPluginDirsForBridge(
+  scanDirs: readonly string[],
+  pluginName: string,
+): Promise<PluginDiskScanResult> {
+  const errors: string[] = [];
+  const copiesByRealpath = new Map<string, DiskPluginCopy>();
+
+  const walk = async (current: string, depth: number, ancestors: Set<string>): Promise<void> => {
+    if (depth >= MAX_PLUGIN_SCAN_DEPTH) return;
+    let names: string[];
+    try {
+      names = (await readdir(current)).sort();
+    } catch {
+      errors.push(`cannot list plugin scan directory: ${path.basename(current)}`);
+      return;
+    }
+    for (const name of names) {
+      if (isSkippedPluginDir(name)) continue;
+      const child = path.join(current, name);
+      let st;
+      try {
+        st = await stat(child);
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EACCES' || code === 'EPERM') {
+          errors.push(`cannot access plugin directory entry: ${name}`);
+        }
+        continue;
+      }
+      if (!st.isDirectory()) continue;
+      const nodeId = `${st.dev}:${st.ino}`;
+      if (ancestors.has(nodeId)) continue;
+
+      let childEntries: string[];
+      try {
+        childEntries = await readdir(child);
+      } catch {
+        errors.push(`cannot list plugin directory: ${name}`);
+        continue;
+      }
+      const manifests = PLUGIN_MANIFEST_FILENAMES.filter(mf => childEntries.includes(mf)).map(mf => path.join(child, mf));
+      if (manifests.length > 0) {
+        let matched = false;
+        let matchedVersion: string | null = null;
+        for (const mfPath of manifests) {
+          const parsed = await parsePluginManifestFile(mfPath);
+          if (!parsed.ok) {
+            errors.push(`invalid plugin manifest in ${name}: ${parsed.reason}`);
+            continue;
+          }
+          if (parsed.name === pluginName) {
+            matched = true;
+            if (matchedVersion === null) matchedVersion = parsed.version;
+          }
+        }
+        if (matched) {
+          const canon = await realpath(child).catch(() => path.resolve(child));
+          const initVersion = await readPluginInitVersion(child);
+          copiesByRealpath.set(canon, {
+            dir: child,
+            realpath: canon,
+            version: matchedVersion,
+            initVersion,
+          });
+        }
+        continue;
+      }
+      if (depth + 1 < MAX_PLUGIN_SCAN_DEPTH) {
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(nodeId);
+        await walk(child, depth + 1, nextAncestors);
+      }
+    }
+  };
+
+  for (const rawDir of scanDirs) {
+    const dir = rawDir.trim();
+    if (!dir) continue;
+    let rootStat;
+    try {
+      rootStat = await stat(dir);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') continue;
+      errors.push(`cannot access plugin scan root: ${path.basename(dir)}`);
+      continue;
+    }
+    if (!rootStat.isDirectory()) {
+      errors.push(`plugin scan root is not a directory: ${path.basename(dir)}`);
+      continue;
+    }
+    await walk(dir, 0, new Set([`${rootStat.dev}:${rootStat.ino}`]));
+  }
+
+  return {
+    ok: errors.length === 0,
+    copies: [...copiesByRealpath.values()],
+    errors,
+  };
+}
+
 export function parseSystemdTimestampToUs(raw: string | undefined): string | null {
   if (!raw || raw === 'n/a' || raw === '0') return null;
   const trimmed = raw.trim();
@@ -261,7 +594,7 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
           'show',
           '--timestamp=unix',
           unitName,
-          '--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ExecMainExitTimestamp',
+          '--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ExecMainExitTimestamp,MainPID,ExecMainStartTimestamp',
         ],
         { encoding: 'utf8', timeout: 5000 },
         (error, stdout) => {
@@ -273,6 +606,8 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
           }
           const rawStatus = map.ExecMainStatus;
           const execMainStatus = rawStatus !== undefined && /^\d+$/.test(rawStatus) ? Number(rawStatus) : null;
+          const rawMainPid = map.MainPID;
+          const mainPid = rawMainPid !== undefined && /^[1-9]\d*$/.test(rawMainPid) ? Number(rawMainPid) : null;
           resolve({
             loadState: map.LoadState || 'unknown',
             activeState: map.ActiveState || 'unknown',
@@ -281,6 +616,8 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
             result: map.Result || 'unknown',
             execMainStatus,
             execMainExitTimestampUs: parseSystemdTimestampToUs(map.ExecMainExitTimestamp),
+            mainPid,
+            execMainStartTimestampUs: parseSystemdTimestampToUs(map.ExecMainStartTimestamp),
           });
         },
       );
@@ -292,10 +629,7 @@ export function defaultReadSystemdUnit(unitName: string): Promise<SystemdUnitInf
 
 function isUnitNotFound(unit: SystemdUnitInfo | null): boolean {
   if (!unit) return false;
-  if (unit.loadState === 'not-found') return true;
-  if (unit.unitFileState === 'not-found') return true;
-  if (unit.unitFileState === '' && unit.activeState === 'inactive') return true;
-  return false;
+  return unit.loadState === 'not-found';
 }
 
 function usToIso(us: string | null): string | null {
@@ -324,6 +658,92 @@ function checkCollectorEvidenceAge(
   return { ok: !stale, missing: false, skewed: false, stale };
 }
 
+const CENTISEC_EPOCH_MIN = 94_668_480_000; // 2000-01-01T00:00:00Z in centiseconds
+const CENTISEC_EPOCH_MAX = 410_244_480_000; // 2100-01-01T00:00:00Z in centiseconds
+
+function resolveGatewayStartedAtIso(
+  hermesStartTime: number | string | null,
+  gwUnit: SystemdUnitInfo | null,
+): string | null {
+  if (typeof hermesStartTime === 'string') {
+    return cleanIso(hermesStartTime);
+  }
+  const fromSystemd = gwUnit ? usToIso(gwUnit.execMainStartTimestampUs ?? null) : null;
+  if (fromSystemd) return fromSystemd;
+  if (
+    typeof hermesStartTime === 'number' &&
+    Number.isInteger(hermesStartTime) &&
+    hermesStartTime >= CENTISEC_EPOCH_MIN &&
+    hermesStartTime <= CENTISEC_EPOCH_MAX
+  ) {
+    return new Date(hermesStartTime * 10).toISOString();
+  }
+  return null;
+}
+
+/**
+ * Counts Telegram adapters in `state === 'connected'` strictly within Hermes's `served_profiles`.
+ * Per NousResearch/hermes-agent@bf0203a7 (`gateway/status.py:1359-1376`, `gateway/platforms/base.py:2151-2154`),
+ * secondary profiles use `<profile>:telegram` while the `default` profile uses bare `telegram` (or `default:telegram`).
+ */
+export function countHermesConnectedTelegramProfiles(
+  servedProfiles: string[],
+  platforms: Record<string, { state: string }>,
+): number {
+  let connected = 0;
+  const seen = new Set<string>();
+  for (const rawName of servedProfiles) {
+    const name = rawName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const entry = platforms[`${name}:telegram`] ?? (name === 'default' ? platforms.telegram : undefined);
+    if (entry && entry.state === 'connected') {
+      connected += 1;
+    }
+  }
+  return connected;
+}
+
+/**
+ * Exact shape written by NousResearch/hermes-agent@bf0203a7 (`gateway/status.py:40-41,789-832,1089-1158`).
+ * Unknown top-level or platform keys fail closed (`.strict()` -> «chưa đo»).
+ */
+const hermesPlatformEntrySchema = z.object({
+  state: z.string().min(1).max(64),
+  error_code: z.string().max(128).nullable().optional(),
+  error_message: z.string().max(4096).nullable().optional(),
+  needs_attention: z.boolean().optional(),
+  retrying_since: z.string().nullable().optional(),
+  metrics: z.unknown().optional(),
+  ingress_url: z.string().max(1024).nullable().optional(),
+  listener_base: z.string().max(1024).nullable().optional(),
+  updated_at: z.string().optional(),
+  writer_pid: z.number().int().positive().optional(),
+  writer_start_time: z.number().int().nonnegative().nullable().optional(),
+  mirrored_from: z.string().max(64).optional(),
+}).strict();
+
+const hermesGatewayStateSchema = z.object({
+  pid: z.number().int().positive(),
+  kind: z.literal('hermes-gateway').optional(),
+  argv: z.array(z.string()).optional(),
+  start_time: z.union([z.number().int().nonnegative(), z.string().datetime({ offset: true })]).nullable(),
+  hermes_home: z.string().min(1).optional(),
+  code_sha: z.string().nullable().optional(),
+  code_version: z.string().nullable().optional(),
+  gateway_state: z.string().min(1).max(64),
+  exit_reason: z.string().nullable().optional(),
+  restart_requested: z.boolean().optional(),
+  active_agents: z.number().int().min(0).optional(),
+  active_work: z.array(z.unknown()).nullable().optional(),
+  served_profiles: z.array(z.string().min(1).max(64)),
+  parked_profiles: z.record(z.string(), z.string()).optional(),
+  multiplex_standalone_reason: z.string().nullable().optional(),
+  session_store: z.object({ status: z.string().min(1).max(64) }).strict().optional(),
+  platforms: z.record(z.string(), hermesPlatformEntrySchema),
+  updated_at: z.string().datetime({ offset: true }),
+}).strict();
+
 const gatewayStatusFileSchema = z.object({
   connectedProfiles: z.number().int().min(0).max(1000),
   expectedProfiles: z.number().int().min(1).max(1000).optional(),
@@ -339,6 +759,8 @@ const pluginProfileEntrySchema = z.object({
   verificationMethod: z.enum(['runtime_probe', 'runtime_log', 'runtime_receipt', 'disk_only', 'none']),
   duplicateDetected: z.boolean().optional(),
   observedAt: z.string().datetime({ offset: true }).optional(),
+  gatewayPid: z.number().int().positive().nullable().optional(),
+  gatewayStartTime: z.number().int().nonnegative().nullable().optional(),
 }).strict();
 
 const pluginRuntimeFileSchema = z.object({
@@ -572,8 +994,48 @@ export async function collectOpsObservations(
   let reportedExpectedProfiles: number | null = null;
   let measurementSource = 'systemd_only_profiles_unmeasured';
   let gwEvidenceAt: string | null = null;
+  let hermesLiveVerified = false;
+  let hermesPid: number | null = null;
+  let hermesStartTime: number | string | null = null;
+  let hermesStartedAtIso: string | null = null;
+  let hermesGatewayState: string | null = null;
+  let hermesUnmeasuredReason: string | null = null;
 
-  if (config.gatewayStatusFile) {
+  if (config.hermesGatewayStateFile) {
+    measurementSource = 'hermes_gateway_state';
+    const safeFile = await readSafeJsonFile(config.hermesGatewayStateFile);
+    if (!safeFile) {
+      hermesUnmeasuredReason = 'Không đọc được tệp gateway_state.json của Hermes (thiếu, symlink, quyền world-writable hoặc JSON hỏng) — chưa đo.';
+    } else {
+      const parsed = hermesGatewayStateSchema.safeParse(safeFile.data);
+      if (!parsed.success) {
+        hermesUnmeasuredReason = 'Tệp gateway_state.json của Hermes thiếu trường bắt buộc hoặc có trường lạ — chưa đo.';
+      } else {
+        hermesPid = parsed.data.pid;
+        hermesStartTime = parsed.data.start_time;
+        hermesGatewayState = parsed.data.gateway_state;
+        gwEvidenceAt = cleanIso(parsed.data.updated_at);
+        hermesStartedAtIso = resolveGatewayStartedAtIso(hermesStartTime, gwUnit);
+        const gwMainPid = gwUnit && !gwNotFound ? (gwUnit.mainPid ?? null) : null;
+        const gwEvAge = checkCollectorEvidenceAge(gwEvidenceAt, now.getTime());
+
+        if (gwActive !== true) {
+          hermesUnmeasuredReason = `Unit ${config.gatewayUnit} chưa ở trạng thái active (${gwUnit?.activeState ?? 'unknown'}) — chưa đo.`;
+        } else if (hermesGatewayState !== 'running') {
+          hermesUnmeasuredReason = `Gateway Hermes đang ở trạng thái ${hermesGatewayState} (khác running) — chưa đo.`;
+        } else if (gwMainPid === null || hermesPid !== gwMainPid) {
+          hermesUnmeasuredReason = `PID trong gateway_state.json (${hermesPid}) không khớp MainPID của ${config.gatewayUnit} (${gwMainPid ?? 'không rõ'}) — chưa đo.`;
+        } else if (!gwEvAge.ok) {
+          hermesUnmeasuredReason = gwEvAge.skewed
+            ? 'Mốc updated_at trong gateway_state.json lệch về tương lai — chưa đo.'
+            : 'Mốc updated_at trong gateway_state.json đã quá ngưỡng làm mới — chưa đo.';
+        } else {
+          hermesLiveVerified = true;
+          connectedProfiles = countHermesConnectedTelegramProfiles(parsed.data.served_profiles, parsed.data.platforms);
+        }
+      }
+    }
+  } else if (config.gatewayStatusFile) {
     const safeFile = await readSafeJsonFile(config.gatewayStatusFile);
     if (safeFile) {
       const parsed = gatewayStatusFileSchema.safeParse(safeFile.data);
@@ -596,6 +1058,9 @@ export async function collectOpsObservations(
   } else if (gwActive === false || gwUnit?.activeState === 'failed') {
     gwStatus = 'error';
     gwSummary = `Gateway không chạy (${gwUnit?.activeState ?? 'inactive'}).`;
+  } else if (gwActive === true && hermesUnmeasuredReason) {
+    gwStatus = 'unmeasured';
+    gwSummary = hermesUnmeasuredReason;
   } else if (gwActive === true && expectedProfiles === null) {
     gwStatus = 'unmeasured';
     gwSummary = 'Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo.';
@@ -618,6 +1083,23 @@ export async function collectOpsObservations(
     gwSummary = 'Tiến trình gateway đang chạy nhưng chưa đo được số hồ sơ kết nối thực tế.';
   }
 
+  const gwPayload: Record<string, unknown> = {
+    processActive: gwActive,
+    loadState: gwUnit?.loadState ?? 'unknown',
+    unitState: gwNotFound ? 'not-found' : (gwUnit?.activeState ?? 'unknown'),
+    connectedProfiles,
+    expectedProfiles,
+    reportedExpectedProfiles,
+    measurementSource,
+    evidenceObservedAt: gwEvidenceAt,
+  };
+  if (config.hermesGatewayStateFile) {
+    gwPayload.gatewayPid = hermesLiveVerified ? hermesPid : null;
+    gwPayload.gatewayStartTime = hermesLiveVerified ? hermesStartTime : null;
+    gwPayload.gatewayStartedAt = hermesLiveVerified ? hermesStartedAtIso : null;
+    gwPayload.gatewayState = hermesGatewayState;
+  }
+
   out.push({
     runId,
     observedAt,
@@ -627,16 +1109,7 @@ export async function collectOpsObservations(
     targetKey: 'hermes-gateway',
     status: gwStatus,
     summary: gwSummary,
-    payload: {
-      processActive: gwActive,
-      loadState: gwUnit?.loadState ?? 'unknown',
-      unitState: gwNotFound ? 'not-found' : (gwUnit?.activeState ?? 'unknown'),
-      connectedProfiles,
-      expectedProfiles,
-      reportedExpectedProfiles,
-      measurementSource,
-      evidenceObservedAt: gwEvidenceAt,
-    },
+    payload: gwPayload,
   });
 
   // 2. Loaded plugin version per profile (27-28/11 lesson: runtime evidence, NEVER disk SHA or file mtime alone!)
@@ -647,54 +1120,173 @@ export async function collectOpsObservations(
     if (safeFile) {
       const parsed = pluginRuntimeFileSchema.safeParse(safeFile.data);
       if (parsed.success) {
+        // Group by profile so duplicate copies loaded in the same gateway (e.g. 0.3.2 + 0.3.7) never collide on UNIQUE(run_id, kind, target_key).
+        const byProfile = new Map<string, z.infer<typeof pluginProfileEntrySchema>[]>();
         for (const prof of parsed.data.profiles) {
-          seenProfiles.add(prof.profile);
+          const list = byProfile.get(prof.profile) ?? [];
+          list.push(prof);
+          byProfile.set(prof.profile, list);
+        }
+        for (const [profileName, entries] of byProfile.entries()) {
+          seenProfiles.add(profileName);
+          const allPidBound = entries.every(e => e.verificationMethod === 'runtime_receipt' && e.gatewayPid != null);
+          const relevantEntries = allPidBound && hermesLiveVerified && hermesPid !== null
+            ? entries.filter(e =>
+                e.gatewayPid === hermesPid &&
+                (typeof e.gatewayStartTime !== 'number' || typeof hermesStartTime !== 'number' || e.gatewayStartTime === hermesStartTime),
+              )
+            : entries;
+          const activeEntries = relevantEntries.length ? relevantEntries : entries;
+          const distinctVersions = new Set(activeEntries.map(e => e.loadedVersion).filter(Boolean));
+          const distinctPaths = new Set(activeEntries.map(e => e.loadedPath).filter(Boolean));
+          const duplicate =
+            activeEntries.length > 1 ||
+            activeEntries.some(e => e.duplicateDetected === true) ||
+            distinctVersions.size > 1 ||
+            distinctPaths.size > 1;
+          const prof =
+            activeEntries.find(e => Boolean(expectedPluginVersion && e.loadedVersion && e.loadedVersion !== expectedPluginVersion)) ??
+            activeEntries[activeEntries.length - 1];
+
           // B4: NEVER fall back to file mtime!
           const evAt = cleanIso(prof.observedAt ?? parsed.data.observedAt);
+          const isPidReceipt = prof.verificationMethod === 'runtime_receipt' && prof.gatewayPid != null;
+          let receiptBindingFailure: string | null = null;
+          if (isPidReceipt) {
+            if (!evAt) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: biên nhận plugin runtime thiếu mốc observedAt — chưa đo.`;
+            } else if (Date.parse(evAt) > now.getTime() + DEFAULT_OPS_THRESHOLDS.futureSkewToleranceSeconds * 1000) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: mốc observedAt của biên nhận plugin lệch tương lai — chưa đo.`;
+            } else if (!hermesLiveVerified || hermesPid === null) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: không có trạng thái gateway Hermes hợp lệ để đối chiếu PID biên nhận plugin — chưa đo.`;
+            } else if (prof.gatewayPid !== hermesPid) {
+              receiptBindingFailure = `Hồ sơ ${profileName}: biên nhận plugin thuộc PID ${prof.gatewayPid}, khác PID gateway hiện tại ${hermesPid} — chưa đo.`;
+            } else {
+              let verifiedStartCheck = false;
+              if (typeof prof.gatewayStartTime === 'number' && typeof hermesStartTime === 'number') {
+                if (prof.gatewayStartTime !== hermesStartTime) {
+                  receiptBindingFailure = `Hồ sơ ${profileName}: mốc start_time tiến trình trong biên nhận plugin không khớp gateway hiện tại — chưa đo.`;
+                } else {
+                  verifiedStartCheck = true;
+                }
+              }
+              if (!receiptBindingFailure && hermesStartedAtIso !== null) {
+                if (Date.parse(evAt) < Date.parse(hermesStartedAtIso)) {
+                  receiptBindingFailure = `Hồ sơ ${profileName}: biên nhận plugin (${evAt}) cũ hơn thời điểm khởi động gateway (${hermesStartedAtIso}) — chưa đo.`;
+                } else {
+                  verifiedStartCheck = true;
+                }
+              }
+              if (!receiptBindingFailure && !verifiedStartCheck) {
+                receiptBindingFailure = `Hồ sơ ${profileName}: thiếu căn cứ start_time hợp lệ để xác minh biên nhận plugin thuộc đúng phiên gateway hiện tại — chưa đo.`;
+              }
+            }
+          }
+
+          // S1: Independent disk verification across Hermes plugin scan directories (mandatory for runtime_receipt,
+          // and also applied whenever OPS_PLUGIN_SCAN_DIRS is explicitly configured).
+          const mustDiskScan = prof.verificationMethod === 'runtime_receipt' || Boolean(config.pluginScanDirs?.length);
+          let diskScanVerified: boolean | undefined;
+          let diskCopyCount: number | null | undefined;
+          let diskScanFailure: string | null = null;
+          let diskDuplicateReason: string | null = null;
+          let diskVersionMismatchReason: string | null = null;
+          let scannedDiskVersion: string | null = null;
+          if (mustDiskScan) {
+            const scanDirs = config.pluginScanDirs?.length ? config.pluginScanDirs : DEFAULT_PLUGIN_SCAN_DIRS;
+            const scan = await scanPluginDirsForBridge(scanDirs, prof.pluginName);
+            diskScanVerified = false;
+            diskCopyCount = scan.ok ? scan.copies.length : null;
+            if (!scan.ok) {
+              diskScanFailure = `Hồ sơ ${profileName}: lỗi quét thư mục plugin độc lập (${scan.errors[0] ?? 'không đọc được'}) — chưa đo.`;
+            } else if (scan.copies.length >= 2) {
+              const mismatchCopy = scan.copies.find(c => c.version && c.version !== prof.loadedVersion);
+              scannedDiskVersion = mismatchCopy?.version ?? scan.copies[0].version ?? null;
+              diskDuplicateReason = `Hồ sơ ${profileName}: phát hiện ${scan.copies.length} bản ${prof.pluginName} trong các thư mục quét plugin trên đĩa.`;
+            } else if (scan.copies.length === 0) {
+              diskScanFailure = `Hồ sơ ${profileName}: không tìm thấy bản ${prof.pluginName} nào trong các thư mục quét plugin trên đĩa — chưa đo.`;
+            } else {
+              const only = scan.copies[0];
+              scannedDiskVersion = only.version ?? only.initVersion ?? null;
+              if (!only.version || only.version !== prof.loadedVersion) {
+                diskVersionMismatchReason = `Hồ sơ ${profileName}: phiên bản trên đĩa (${only.version ?? 'thiếu'}) khác biên nhận runtime (${prof.loadedVersion ?? 'thiếu'}).`;
+              } else if (only.initVersion && only.initVersion !== prof.loadedVersion) {
+                diskVersionMismatchReason = `Hồ sơ ${profileName}: VERSION trong __init__.py (${only.initVersion}) lệch biên nhận runtime (${prof.loadedVersion}).`;
+              } else if (prof.loadedPath) {
+                const loadedReal = await realpath(prof.loadedPath).catch(() => path.resolve(prof.loadedPath!));
+                if (loadedReal !== only.realpath) {
+                  diskDuplicateReason = `Hồ sơ ${profileName}: đường dẫn nạp trong biên nhận khác với bản ${prof.pluginName} duy nhất trên đĩa.`;
+                } else {
+                  diskScanVerified = true;
+                }
+              } else {
+                diskScanVerified = true;
+              }
+            }
+          }
+
+          const effectiveDuplicate = duplicate || Boolean(diskDuplicateReason);
           const mismatch = Boolean(expectedPluginVersion && prof.loadedVersion && prof.loadedVersion !== expectedPluginVersion);
-          const duplicate = prof.duplicateDetected === true;
           const verifiedMethod = ['runtime_probe', 'runtime_log', 'runtime_receipt'].includes(prof.verificationMethod);
           let st: RawObservationStatus = 'unmeasured';
-          let sum = `Hồ sơ ${prof.profile}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
-          if (mismatch) {
+          let sum = `Hồ sơ ${profileName}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
+          if (receiptBindingFailure) {
+            st = 'unmeasured';
+            sum = receiptBindingFailure;
+          } else if (mismatch) {
             st = 'warn';
-            sum = `Hồ sơ ${prof.profile}: đang nạp ${prof.loadedVersion}, lệch bản kỳ vọng ${expectedPluginVersion}.`;
-          } else if (duplicate) {
+            sum = `Hồ sơ ${profileName}: đang nạp ${prof.loadedVersion}, lệch bản kỳ vọng ${expectedPluginVersion}.`;
+          } else if (effectiveDuplicate) {
             st = 'warn';
-            sum = `Hồ sơ ${prof.profile}: phát hiện bản sao plugin trùng tên.`;
+            sum = diskDuplicateReason ?? `Hồ sơ ${profileName}: phát hiện bản sao plugin trùng tên/khác phiên bản cùng nạp.`;
+          } else if (diskVersionMismatchReason) {
+            st = 'warn';
+            sum = diskVersionMismatchReason;
+          } else if (diskScanFailure) {
+            st = 'unmeasured';
+            sum = diskScanFailure;
           } else if (!expectedPluginVersion) {
             st = 'unmeasured';
-            sum = `Hồ sơ ${prof.profile}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`;
+            sum = `Hồ sơ ${profileName}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`;
           } else if (!verifiedMethod || !prof.loadedVersion) {
             st = 'unmeasured';
-            sum = `Hồ sơ ${prof.profile}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
+            sum = `Hồ sơ ${profileName}: chưa đo được phiên bản đang nạp thực tế trong runtime.`;
           } else if (!evAt) {
             st = 'unmeasured';
-            sum = `Hồ sơ ${prof.profile}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`;
+            sum = `Hồ sơ ${profileName}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`;
           } else {
             st = 'ok';
-            sum = `Hồ sơ ${prof.profile}: đang nạp ${prof.loadedVersion}.`;
+            sum = `Hồ sơ ${profileName}: đang nạp ${prof.loadedVersion}.`;
           }
+
+          const plPayload: Record<string, unknown> = {
+            profile: profileName,
+            pluginName: prof.pluginName,
+            loadedVersion: prof.loadedVersion,
+            expectedVersion: expectedPluginVersion,
+            diskVersion: scannedDiskVersion ?? prof.diskVersion ?? (profileName === 'libetech' ? diskVersion : null),
+            loadedPath: prof.loadedPath ?? null,
+            verificationMethod: prof.verificationMethod,
+            duplicateDetected: effectiveDuplicate,
+            evidenceObservedAt: evAt,
+          };
+          if (prof.gatewayPid !== undefined) plPayload.gatewayPid = prof.gatewayPid;
+          if (prof.gatewayStartTime !== undefined) plPayload.gatewayStartTime = prof.gatewayStartTime;
+          if (mustDiskScan) {
+            plPayload.diskScanVerified = diskScanVerified === true;
+            plPayload.diskCopyCount = diskCopyCount ?? null;
+          }
+
           out.push({
             runId,
             observedAt,
             collectorHost: rawHost,
             collectorVersion: APP_VERSION,
             kind: 'plugin_runtime',
-            targetKey: `profile:${prof.profile}`,
+            targetKey: `profile:${profileName}`,
             status: st,
             summary: sum,
-            payload: {
-              profile: prof.profile,
-              pluginName: prof.pluginName,
-              loadedVersion: prof.loadedVersion,
-              expectedVersion: expectedPluginVersion,
-              diskVersion: prof.diskVersion ?? (prof.profile === 'libetech' ? diskVersion : null),
-              loadedPath: prof.loadedPath ?? null,
-              verificationMethod: prof.verificationMethod,
-              duplicateDetected: duplicate,
-              evidenceObservedAt: evAt,
-            },
+            payload: plPayload,
           });
         }
       }
@@ -825,8 +1417,7 @@ export async function collectOpsObservations(
   const remExplicitlyDisabled = Boolean(
     remTimer &&
     !remTimerNotFound &&
-    remTimer.activeState !== 'active' &&
-    remTimer.activeState !== 'failed' &&
+    remTimer.activeState === 'inactive' &&
     ['disabled', 'masked', 'static', 'indirect'].includes(remTimer.unitFileState),
   );
   const remEnabled = remTimer && !remTimerNotFound

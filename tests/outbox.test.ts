@@ -73,8 +73,8 @@ test('PM-03 a replayed message and a replayed pull never duplicate a receipt',as
   const d=await pullOne();
   expect((await outbox().pull({limit:5})).deliveries).toEqual([]);
   const r=rcpt(d);
-  expect(await outbox().report({receipts:[r]})).toEqual({accepted:1,replayed:0,rejected:[]});
-  expect(await outbox().report({receipts:[r]})).toEqual({accepted:0,replayed:1,rejected:[]});
+  expect(await outbox().report({receipts:[r]})).toEqual({accepted:1,replayed:0,rejected:[],counts:{pending:0,uncertain:0,dead:0}});
+  expect(await outbox().report({receipts:[r]})).toEqual({accepted:0,replayed:1,rejected:[],counts:{pending:0,uncertain:0,dead:0}});
   expect(await n('delivery_receipts')).toBe(1);
   const q=(await rows<{quality_score:number;source_type:string}>('SELECT quality_score,source_type FROM delivery_receipts'))[0];
   expect(q).toEqual({quality_score:100,source_type:'telegram_gateway'});
@@ -133,16 +133,20 @@ test('network failures back off and stop at six attempts',async()=>{
   for(let a=1;a<=MAX_ATTEMPTS;a++){
     const d=await pullOne();id=d.outboxId;
     expect(d.attemptNo).toBe(a);
-    await outbox().report({receipts:[rcpt(d,{outcome:'failed_retryable',errorCode:'NETWORK',telegramMessageId:undefined})]});
+    const rep=await outbox().report({receipts:[rcpt(d,{outcome:'failed_retryable',errorCode:'NETWORK',telegramMessageId:undefined})]});
     const row=await one(id);
     if(a<MAX_ATTEMPTS){
       expect(row.state).toBe('pending');
+      expect(rep.counts).toEqual({pending:1,uncertain:0,dead:0});
       const wait=(await rows<{s:number}>('SELECT extract(epoch FROM (next_attempt_at-now()))::float s FROM outbox_messages WHERE id=$1',[id]))[0].s;
       expect(wait).toBeGreaterThan(backoffSeconds(a)-5);expect(wait).toBeLessThanOrEqual(backoffSeconds(a)+1);
       // not due yet: nothing is returned until the clock passes
       expect((await outbox().pull({limit:5})).deliveries).toEqual([]);
       await due(id);
-    } else expect(row.state).toBe('dead');
+    } else {
+      expect(row.state).toBe('dead');
+      expect(rep.counts).toEqual({pending:0,uncertain:0,dead:1});
+    }
   }
   await due(id);
   expect((await outbox().pull({limit:5})).deliveries).toEqual([]);
@@ -152,7 +156,7 @@ test('a receipt with an expired or foreign lease, or a second different outcome,
   await intake().ingest(ev({}));
   const d=await pullOne();
   const rej=(o:{outboxId:string;attemptNo:number},code:string)=>({outboxId:o.outboxId,attemptNo:o.attemptNo,code});
-  expect(await outbox().report({receipts:[rcpt({...d,leaseToken:randomUUID()})]})).toEqual({accepted:0,replayed:0,rejected:[rej(d,'LEASE_INVALID')]});
+  expect(await outbox().report({receipts:[rcpt({...d,leaseToken:randomUUID()})]})).toEqual({accepted:0,replayed:0,rejected:[rej(d,'LEASE_INVALID')],counts:{pending:0,uncertain:0,dead:0}});
   expect(await n('delivery_receipts')).toBe(0);
   expect(await outbox().report({receipts:[rcpt({...d,attemptNo:2})]})).toMatchObject({accepted:0,rejected:[{code:'LEASE_INVALID'}]});
   await outboxClock(h.operator,"UPDATE outbox_messages SET lease_expires_at=now()-interval '1 minute' WHERE id=$1",[d.outboxId]);
@@ -178,7 +182,7 @@ test('one bad receipt does not block the valid ones in the same batch, and a res
   await outbox().report({receipts:[rcpt(c)]});            // c is delivered; a later different outcome conflicts
   const batch=[rcpt(a),rcpt({...b,leaseToken:randomUUID()}),rcpt(c,{outcome:'failed_permanent',telegramMessageId:undefined})];
   const rejected=[{outboxId:b.outboxId,attemptNo:1,code:'LEASE_INVALID'},{outboxId:c.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}];
-  expect(await outbox().report({receipts:batch})).toEqual({accepted:1,replayed:0,rejected});
+  expect(await outbox().report({receipts:batch})).toEqual({accepted:1,replayed:0,rejected,counts:{pending:0,uncertain:0,dead:0}});
   expect((await one(a.outboxId)).state).toBe('delivered');
   expect(await rows('SELECT outbox_id FROM delivery_receipts WHERE outbox_id=$1',[a.outboxId])).toHaveLength(1);
   expect(await rows('SELECT outbox_id FROM delivery_receipts WHERE outbox_id=$1',[b.outboxId])).toHaveLength(0);
@@ -186,7 +190,7 @@ test('one bad receipt does not block the valid ones in the same batch, and a res
   expect((await one(c.outboxId)).state).toBe('delivered');
   expect(await rows('SELECT outbox_id FROM delivery_receipts WHERE outbox_id=$1',[c.outboxId])).toHaveLength(1);
   expect(await n('delivery_receipts')).toBe(2);
-  expect(await outbox().report({receipts:batch})).toEqual({accepted:0,replayed:1,rejected});
+  expect(await outbox().report({receipts:batch})).toEqual({accepted:0,replayed:1,rejected,counts:{pending:0,uncertain:0,dead:0}});
   expect(await n('delivery_receipts')).toBe(2);
 });
 
@@ -239,7 +243,7 @@ test('routes: outbox/pull and outbox/receipts work through handleBridgeIo with t
   const call=(p:string,b:unknown)=>handleBridgeIo(signedRequest(p,b),p.replace('/api/bridge/','').split('/'),deps);
   const pulled=await call('/api/bridge/outbox/pull',{limit:5}) as {deliveries:{outboxId:string;attemptNo:number;leaseToken:string}[]};
   expect(pulled.deliveries).toHaveLength(1);
-  expect(await call('/api/bridge/outbox/receipts',{receipts:[rcpt(pulled.deliveries[0])]})).toEqual({accepted:1,replayed:0,rejected:[]});
+  expect(await call('/api/bridge/outbox/receipts',{receipts:[rcpt(pulled.deliveries[0])]})).toEqual({accepted:1,replayed:0,rejected:[],counts:{pending:0,uncertain:0,dead:0}});
   await expect(handleBridgeIo(signedRequest('/api/bridge/outbox/pull',{limit:5},{key:bridgeConfig.key}),['outbox','pull'],deps)).rejects.toMatchObject({code:'BRIDGE_AUTH_DENIED'});
   // events route now queues through the real enqueueReceipt
   await handleBridgeIo(signedRequest('/api/bridge/intake/events',ev({})),['intake','events'],deps);
@@ -395,7 +399,7 @@ test('Codex P1 a receipt that is not delivered must not carry a telegramMessageI
   expect(await n('delivery_receipts')).toBe(0);
   expect((await one(d.outboxId)).state).toBe('leased');
   // control: the same failure without an id is accepted
-  expect(await outbox().report({receipts:[rcpt(d,{outcome:'failed_retryable',errorCode:'SEND_TIMEOUT',telegramMessageId:undefined})]})).toEqual({accepted:1,replayed:0,rejected:[]});
+  expect(await outbox().report({receipts:[rcpt(d,{outcome:'failed_retryable',errorCode:'SEND_TIMEOUT',telegramMessageId:undefined})]})).toEqual({accepted:1,replayed:0,rejected:[],counts:{pending:1,uncertain:0,dead:0}});
 });
 
 // ---- Codex round 1, P2: a replay is the same receipt, not just the same outcome ----
@@ -403,20 +407,20 @@ test('Codex P2 a second delivered receipt with another message id for the same a
   await intake().ingest(ev({}));
   const d=await pullOne();
   const first=rcpt(d,{telegramMessageId:'501'});
-  expect(await outbox().report({receipts:[first]})).toEqual({accepted:1,replayed:0,rejected:[]});
+  expect(await outbox().report({receipts:[first]})).toEqual({accepted:1,replayed:0,rejected:[],counts:{pending:0,uncertain:0,dead:0}});
   const stored=()=>rows('SELECT outcome,telegram_message_id,error_code,reported_at,attempt_no,phase FROM delivery_receipts WHERE outbox_id=$1',[d.outboxId]);
   const row=()=>rows('SELECT state,version,telegram_message_id,delivered_at,updated_at FROM outbox_messages WHERE id=$1',[d.outboxId]);
   const s0=await stored(),r0=await row();
   expect(s0).toMatchObject([{outcome:'delivered',telegram_message_id:'501'}]);
-  expect(await outbox().report({receipts:[rcpt(d,{telegramMessageId:'502'})]})).toEqual({accepted:0,replayed:0,rejected:[{outboxId:d.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}]});
+  expect(await outbox().report({receipts:[rcpt(d,{telegramMessageId:'502'})]})).toEqual({accepted:0,replayed:0,rejected:[{outboxId:d.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}],counts:{pending:0,uncertain:0,dead:0}});
   expect(await stored()).toEqual(s0);
   expect(await row()).toEqual(r0);
-  expect(await outbox().report({receipts:[first]})).toEqual({accepted:0,replayed:1,rejected:[]});
+  expect(await outbox().report({receipts:[first]})).toEqual({accepted:0,replayed:1,rejected:[],counts:{pending:0,uncertain:0,dead:0}});
   // a conflict is one rejected entry; it does not fail the batch, the valid receipt next to it still applies
   await intake().ingest(ev({}));
   const e=await pullOne();
   expect(await outbox().report({receipts:[rcpt(d,{telegramMessageId:'503'}),rcpt(e,{telegramMessageId:'504'})]}))
-    .toEqual({accepted:1,replayed:0,rejected:[{outboxId:d.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}]});
+    .toEqual({accepted:1,replayed:0,rejected:[{outboxId:d.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}],counts:{pending:0,uncertain:0,dead:0}});
   expect((await one(e.outboxId)).state).toBe('delivered');
   expect(await stored()).toEqual(s0);
 });
@@ -425,15 +429,48 @@ test('Codex P2 the error code counts too, with NULL equal to NULL (IS NOT DISTIN
   await intake().ingest(ev({}));await intake().ingest(ev({}));
   const [a,b]=(await outbox().pull({limit:5})).deliveries;
   const fail=(d:typeof a,errorCode?:string)=>rcpt(d,{outcome:'failed_permanent',telegramMessageId:undefined,errorCode});
-  expect(await outbox().report({receipts:[fail(a,'BOT_FORBIDDEN')]})).toMatchObject({accepted:1});
+  expect(await outbox().report({receipts:[fail(a,'BOT_FORBIDDEN')]})).toMatchObject({accepted:1,counts:{pending:0,uncertain:0,dead:1}});
   const v=(await rows<{version:number}>('SELECT version FROM outbox_messages WHERE id=$1',[a.outboxId]))[0].version;
   for(const other of ['BOT_REMOVED',undefined])
-    expect(await outbox().report({receipts:[fail(a,other)]}),String(other)).toEqual({accepted:0,replayed:0,rejected:[{outboxId:a.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}]});
-  expect(await outbox().report({receipts:[fail(a,'BOT_FORBIDDEN')]})).toEqual({accepted:0,replayed:1,rejected:[]});
+    expect(await outbox().report({receipts:[fail(a,other)]}),String(other)).toEqual({accepted:0,replayed:0,rejected:[{outboxId:a.outboxId,attemptNo:1,code:'RECEIPT_CONFLICT'}],counts:{pending:0,uncertain:0,dead:1}});
+  expect(await outbox().report({receipts:[fail(a,'BOT_FORBIDDEN')]})).toEqual({accepted:0,replayed:1,rejected:[],counts:{pending:0,uncertain:0,dead:1}});
   expect(await rows('SELECT state,version,last_error_code FROM outbox_messages WHERE id=$1',[a.outboxId])).toEqual([{state:'dead',version:v,last_error_code:'BOT_FORBIDDEN'}]);
   // no error code stored and none sent: the same receipt
   const unsure=rcpt(b,{outcome:'uncertain',telegramMessageId:undefined});
-  expect(await outbox().report({receipts:[unsure]})).toMatchObject({accepted:1});
-  expect(await outbox().report({receipts:[unsure]})).toEqual({accepted:0,replayed:1,rejected:[]});
-  expect(await outbox().report({receipts:[{...unsure,errorCode:'SEND_TIMEOUT'}]})).toMatchObject({replayed:0,rejected:[{code:'RECEIPT_CONFLICT'}]});
+  expect(await outbox().report({receipts:[unsure]})).toMatchObject({accepted:1,counts:{pending:0,uncertain:1,dead:1}});
+  expect(await outbox().report({receipts:[unsure]})).toEqual({accepted:0,replayed:1,rejected:[],counts:{pending:0,uncertain:1,dead:1}});
+  expect(await outbox().report({receipts:[{...unsure,errorCode:'SEND_TIMEOUT'}]})).toMatchObject({replayed:0,rejected:[{code:'RECEIPT_CONFLICT'}],counts:{pending:0,uncertain:1,dead:1}});
+});
+
+test('N3 pull() returns accurate tenant-scoped counts { pending, uncertain, dead } across state transitions',async()=>{
+  await intake().ingest(ev({}));
+  await intake().ingest(ev({}));
+  await intake().ingest(ev({}));
+
+  // First pull leases 1 of 3 -> 2 remain pending, 0 uncertain, 0 dead
+  const p1=await outbox().pull({limit:1});
+  expect(p1.deliveries).toHaveLength(1);
+  expect(p1.counts).toEqual({pending:2,uncertain:0,dead:0});
+
+  // Mark leased row as dead -> second pull leases 1 of 2 remaining -> 1 pending, 0 uncertain, 1 dead
+  expect(await outbox().report({receipts:[rcpt(p1.deliveries[0],{outcome:'failed_permanent',telegramMessageId:undefined,errorCode:'TELEGRAM_REFUSED'})]})).toMatchObject({accepted:1});
+  const p2=await outbox().pull({limit:1});
+  expect(p2.deliveries).toHaveLength(1);
+  expect(p2.counts).toEqual({pending:1,uncertain:0,dead:1});
+
+  // Mark second leased row as uncertain -> third pull leases last 1 -> 0 pending, 1 uncertain, 1 dead
+  expect(await outbox().report({receipts:[rcpt(p2.deliveries[0],{outcome:'uncertain',telegramMessageId:undefined,errorCode:'SEND_TIMEOUT'})]})).toMatchObject({accepted:1});
+  const p3=await outbox().pull({limit:1});
+  expect(p3.deliveries).toHaveLength(1);
+  expect(p3.counts).toEqual({pending:0,uncertain:1,dead:1});
+  expect(p3.reconcile).toHaveLength(1);
+
+  // Settle third as delivered and reconcile second as delivered -> next idle pull reports {0, 0, 1}
+  expect(await outbox().report({receipts:[
+    rcpt(p3.deliveries[0],{telegramMessageId:'777'}),
+    {outboxId:p2.deliveries[0].outboxId,attemptNo:1,leaseToken:'00000000-0000-0000-0000-000000000000',phase:'reconcile',outcome:'delivered',telegramMessageId:'778',reportedAt:'2026-11-14T01:05:00.000Z'},
+  ]})).toMatchObject({accepted:2});
+  const p4=await outbox().pull({limit:5});
+  expect(p4.deliveries).toHaveLength(0);
+  expect(p4.counts).toEqual({pending:0,uncertain:0,dead:1});
 });

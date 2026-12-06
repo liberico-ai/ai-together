@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
@@ -1669,5 +1670,807 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     expect(pgSnap.reminders.label).toBe('Đang tắt (đúng cấu hình)');
     expect(pgSnap.backup.effectiveStatus).toBe('ok');
     expect(pgSnap.backup.shaVerified).toBe(true);
+  });
+
+  // ---- GV-11 · Lát V3 «nguồn số đo» (N0–N4) ----
+
+  function buildHermesGatewayState(opts: {
+    pid: number;
+    startTime?: number | string | null;
+    gatewayState?: string;
+    updatedAt: string;
+    connectedCount?: number;
+    includeDefaultBareTelegram?: boolean;
+    extraUnservedTelegram?: boolean;
+    extraUnknownKey?: boolean;
+  }): Record<string, unknown> {
+    const connectedCount = opts.connectedCount ?? 20;
+    const includeDefaultBare = opts.includeDefaultBareTelegram ?? true;
+    const servedProfiles = [
+      'default',
+      'libetech',
+      ...Array.from({ length: 18 }, (_, i) => `p${String(i + 1).padStart(2, '0')}`),
+    ];
+    const platforms: Record<string, Record<string, unknown>> = {};
+    servedProfiles.forEach((prof, idx) => {
+      const key = prof === 'default' && includeDefaultBare ? 'telegram' : `${prof}:telegram`;
+      platforms[key] = {
+        state: idx < connectedCount ? 'connected' : 'retrying',
+        error_code: idx < connectedCount ? null : 'NETWORK_ERROR',
+        error_message: null,
+        needs_attention: idx >= connectedCount,
+        retrying_since: idx >= connectedCount ? opts.updatedAt : null,
+        updated_at: opts.updatedAt,
+        writer_pid: opts.pid,
+        writer_start_time: typeof opts.startTime === 'number' ? opts.startTime : null,
+      };
+    });
+    if (opts.extraUnservedTelegram) {
+      platforms['unserved_rogue:telegram'] = {
+        state: 'connected',
+        needs_attention: false,
+        updated_at: opts.updatedAt,
+        writer_pid: opts.pid,
+      };
+    }
+    const payload: Record<string, unknown> = {
+      pid: opts.pid,
+      kind: 'hermes-gateway',
+      argv: ['/usr/bin/python3', '-m', 'gateway.run'],
+      start_time: opts.startTime !== undefined ? opts.startTime : 987654,
+      hermes_home: '/home/iptech/.hermes',
+      code_sha: 'bf0203a794a07aac3ff764972ab9087baa4e4f4e',
+      code_version: '0.22.5',
+      gateway_state: opts.gatewayState ?? 'running',
+      exit_reason: null,
+      restart_requested: false,
+      active_agents: 0,
+      active_work: null,
+      served_profiles: servedProfiles,
+      parked_profiles: {},
+      multiplex_standalone_reason: null,
+      session_store: { status: 'ok' },
+      platforms,
+      updated_at: opts.updatedAt,
+    };
+    if (opts.extraUnknownKey) {
+      payload.unexpected_field = 'must-fail-closed';
+    }
+    return payload;
+  }
+
+  test('N0: reminders expected=disabled fails closed on activating/deactivating/reloading/unknown/empty UnitFileState, while not-found & inactive+disabled stay green', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const fx = await writeFixtureFiles('v3-n0', now);
+
+    const runWithTimer = async (timer: {
+      loadState: string;
+      activeState: string;
+      subState: string;
+      unitFileState: string;
+    }) => {
+      const obs = await collectOpsObservations({
+        gatewayUnit: 'hermes-gateway.service',
+        outboxUnit: 'libetech-ai-os-outbox',
+        remindersUnit: 'libetech-ai-os-reminders',
+        expectedPluginVersion: '0.3.6',
+        expectedProfiles: 20,
+        remindersExpected: 'disabled',
+        gatewayStatusFile: fx.gwFile,
+        pluginRuntimeFile: fx.plFile,
+        outboxStatusFile: fx.obFile,
+        backupDir: fx.bkDir,
+      }, {
+        now: () => now,
+        hostname: () => 'd1-ai1',
+        readSystemdUnit: async unit => {
+          if (unit === 'libetech-ai-os-reminders.timer') {
+            return { ...timer, result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+          }
+          if (unit === 'libetech-ai-os-reminders.service') {
+            return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+          }
+          return makeMockUnits(now, 'not-found')(unit);
+        },
+      });
+      return evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(dbNowMs + 5_000));
+    };
+
+    // Codex round-3 P1 exact cases: transitional/unknown active states OR empty UnitFileState on loaded unit -> unmeasured, NOT green!
+    for (const badTimer of [
+      { loadState: 'loaded', activeState: 'activating', subState: 'start', unitFileState: 'disabled' },
+      { loadState: 'loaded', activeState: 'deactivating', subState: 'stop', unitFileState: 'disabled' },
+      { loadState: 'loaded', activeState: 'reloading', subState: 'reload', unitFileState: 'disabled' },
+      { loadState: 'loaded', activeState: 'unknown', subState: 'unknown', unitFileState: 'disabled' },
+      { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: '' },
+      { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'enabled-runtime' },
+    ]) {
+      const ev = await runWithTimer(badTimer);
+      expect(ev.reminders.effectiveStatus, JSON.stringify(badTimer)).toBe('unmeasured');
+      expect(ev.overallStatus, JSON.stringify(badTimer)).toBe('unmeasured');
+      expect(ev.isGreen, JSON.stringify(badTimer)).toBe(false);
+    }
+
+    // Defense-in-depth in evaluateOpsStatus directly: non-inactive unitState with timerEnabled=false -> unmeasured, NOT green!
+    const baseObs = await collectOpsObservations({
+      gatewayUnit: 'hermes-gateway.service',
+      outboxUnit: 'libetech-ai-os-outbox',
+      remindersUnit: 'libetech-ai-os-reminders',
+      expectedPluginVersion: '0.3.6',
+      expectedProfiles: 20,
+      remindersExpected: 'disabled',
+      gatewayStatusFile: fx.gwFile,
+      pluginRuntimeFile: fx.plFile,
+      outboxStatusFile: fx.obFile,
+      backupDir: fx.bkDir,
+    }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now, 'disabled') });
+    const forgedRows = toRows(baseObs, now.toISOString()).map(r =>
+      r.kind === 'reminders'
+        ? { ...r, status: 'disabled' as const, payload: { ...r.payload, loadState: 'loaded', unitState: 'activating', timerEnabled: false } }
+        : r,
+    );
+    const forgedEv = evaluateOpsStatus(forgedRows, new Date(dbNowMs + 5_000));
+    expect(forgedEv.reminders.effectiveStatus).toBe('unmeasured');
+    expect(forgedEv.isGreen).toBe(false);
+
+    // Positive controls: true not-found and inactive + disabled/masked/static/indirect stay GREEN
+    for (const goodTimer of [
+      { loadState: 'not-found', activeState: 'inactive', subState: 'dead', unitFileState: '' },
+      { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'disabled' },
+      { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'masked' },
+      { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static' },
+      { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'indirect' },
+    ]) {
+      const ev = await runWithTimer(goodTimer);
+      expect(ev.reminders.effectiveStatus, JSON.stringify(goodTimer)).toBe('disabled');
+      expect(ev.isGreen, JSON.stringify(goodTimer)).toBe(true);
+    }
+  });
+
+  test('N1: OPS_HERMES_GATEWAY_STATE_FILE reads Hermes bf0203a7 gateway_state.json read-only (0664 ok, 0666/symlink rejected, bare telegram counted, strict checks)', async () => {
+    const { buildOpsCollectorConfigFromEnv, collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const fx = await writeFixtureFiles('v3-n1', now);
+    const hermesFile = path.join(tmpDir, 'v3-n1', 'gateway_state.json');
+    const gwPid = 42420;
+    const gwStartTime = 1234567;
+    const gwStartUs = String((now.getTime() - 3600_000) * 1000);
+
+    const readUnits = async (unit: string) => {
+      if (unit === 'hermes-gateway.service') {
+        return {
+          loadState: 'loaded',
+          activeState: 'active',
+          subState: 'running',
+          unitFileState: 'enabled',
+          result: 'success',
+          execMainStatus: 0,
+          execMainExitTimestampUs: null,
+          mainPid: gwPid,
+          execMainStartTimestampUs: gwStartUs,
+        };
+      }
+      return makeMockUnits(now, 'not-found')(unit);
+    };
+
+    const run = async (filePath = hermesFile) => {
+      const cfg = buildOpsCollectorConfigFromEnv({
+        OPS_EXPECTED_PLUGIN_VERSION: '0.3.6',
+        OPS_EXPECTED_PROFILES: '20',
+        OPS_REMINDERS_EXPECTED: 'disabled',
+        OPS_HERMES_GATEWAY_STATE_FILE: filePath,
+        // Legacy file also set -> OPS_HERMES_GATEWAY_STATE_FILE must take precedence
+        OPS_GATEWAY_STATUS_FILE: fx.gwFile,
+        OPS_PLUGIN_RUNTIME_FILE: fx.plFile,
+        OPS_OUTBOX_STATUS_FILE: fx.obFile,
+        OPS_BACKUP_DIR: fx.bkDir,
+      });
+      const obs = await collectOpsObservations(cfg, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: readUnits });
+      return evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(dbNowMs + 5_000));
+    };
+
+    // 1) Healthy 20/20 (19 profile:telegram + bare telegram for default), extra unserved profile ignored, mode 0664 accepted, file untouched
+    const healthyJson = JSON.stringify(buildHermesGatewayState({
+      pid: gwPid,
+      startTime: gwStartTime,
+      updatedAt: new Date(now.getTime() - 15_000).toISOString(),
+      connectedCount: 20,
+      extraUnservedTelegram: true,
+    }));
+    await writeFile(hermesFile, healthyJson, 'utf8');
+    await chmod(hermesFile, 0o664);
+    const beforeStat = await stat(hermesFile);
+    const evOk = await run();
+    const afterStat = await stat(hermesFile);
+    expect(evOk.gateway.effectiveStatus).toBe('ok');
+    expect(evOk.gateway.connectedProfiles).toBe(20);
+    expect(evOk.gateway.expectedProfiles).toBe(20);
+    expect(evOk.gateway.measurementSource).toBe('hermes_gateway_state');
+    expect(evOk.isGreen).toBe(true);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(await readFile(hermesFile, 'utf8')).toBe(healthyJson);
+
+    // 2) 19/20 connected -> WARN, NOT green
+    await writeFile(hermesFile, JSON.stringify(buildHermesGatewayState({
+      pid: gwPid,
+      startTime: gwStartTime,
+      updatedAt: now.toISOString(),
+      connectedCount: 19,
+      extraUnservedTelegram: true, // unserved profile must NOT inflate 19 to 20!
+    })), 'utf8');
+    await chmod(hermesFile, 0o664);
+    const ev19 = await run();
+    expect(ev19.gateway.effectiveStatus).toBe('warn');
+    expect(ev19.gateway.connectedProfiles).toBe(19);
+    expect(ev19.isGreen).toBe(false);
+
+    // 3) gateway_state !== 'running' -> unmeasured, NOT green
+    for (const badState of ['starting', 'degraded', 'startup_failed']) {
+      await writeFile(hermesFile, JSON.stringify(buildHermesGatewayState({
+        pid: gwPid,
+        startTime: gwStartTime,
+        gatewayState: badState,
+        updatedAt: now.toISOString(),
+      })), 'utf8');
+      await chmod(hermesFile, 0o664);
+      const evState = await run();
+      expect(evState.gateway.effectiveStatus, badState).toBe('unmeasured');
+      expect(evState.isGreen, badState).toBe(false);
+    }
+
+    // 4) pid !== MainPID -> unmeasured, NOT green
+    await writeFile(hermesFile, JSON.stringify(buildHermesGatewayState({
+      pid: gwPid + 999,
+      startTime: gwStartTime,
+      updatedAt: now.toISOString(),
+    })), 'utf8');
+    await chmod(hermesFile, 0o664);
+    const evPid = await run();
+    expect(evPid.gateway.effectiveStatus).toBe('unmeasured');
+    expect(evPid.isGreen).toBe(false);
+
+    // 5) Stale updated_at (> 15m) even when file mtime is brand new -> unmeasured, NOT green
+    await writeFile(hermesFile, JSON.stringify(buildHermesGatewayState({
+      pid: gwPid,
+      startTime: gwStartTime,
+      updatedAt: new Date(now.getTime() - 20 * 60 * 1000).toISOString(),
+    })), 'utf8');
+    await chmod(hermesFile, 0o664);
+    const evStale = await run();
+    expect(evStale.gateway.effectiveStatus).toBe('unmeasured');
+    expect(evStale.isGreen).toBe(false);
+
+    // 6) Unknown extra field -> unmeasured, NOT green (strict schema)
+    await writeFile(hermesFile, JSON.stringify(buildHermesGatewayState({
+      pid: gwPid,
+      startTime: gwStartTime,
+      updatedAt: now.toISOString(),
+      extraUnknownKey: true,
+    })), 'utf8');
+    await chmod(hermesFile, 0o664);
+    const evUnknown = await run();
+    expect(evUnknown.gateway.effectiveStatus).toBe('unmeasured');
+    expect(evUnknown.isGreen).toBe(false);
+
+    // 7) Mode 0666 (world-writable) -> rejected -> unmeasured
+    await writeFile(hermesFile, healthyJson, 'utf8');
+    await chmod(hermesFile, 0o666);
+    const evWorld = await run();
+    expect(evWorld.gateway.effectiveStatus).toBe('unmeasured');
+    expect(evWorld.isGreen).toBe(false);
+    await chmod(hermesFile, 0o664);
+
+    // 8) Symlink -> rejected -> unmeasured
+    const symPath = path.join(tmpDir, 'v3-n1', 'gateway_state_symlink.json');
+    await symlink(hermesFile, symPath);
+    const evSym = await run(symPath);
+    expect(evSym.gateway.effectiveStatus).toBe('unmeasured');
+    expect(evSym.isGreen).toBe(false);
+  });
+
+  test('N2 + S1: PID-bound runtime_receipt requires matching PID+start_time AND independent single-copy disk scan; catches silent 0.3.2 duplicate on disk', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus } = await import('../src/server/ops-status');
+
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const fx = await writeFixtureFiles('v3-n2', now);
+    const hermesFile = path.join(tmpDir, 'v3-n2', 'gateway_state.json');
+    const plReceiptFile = path.join(tmpDir, 'v3-n2', 'plugin-runtime.json');
+    const bundledPluginsDir = path.join(tmpDir, 'v3-n2', 'hermes-agent-plugins');
+    const userPluginsDir = path.join(tmpDir, 'v3-n2', 'profile-plugins');
+    const bridgeCopyDir = path.join(userPluginsDir, 'libetech-ai-os-bridge');
+    await mkdir(bundledPluginsDir, { recursive: true });
+    await mkdir(bridgeCopyDir, { recursive: true });
+    await writeFile(path.join(bridgeCopyDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.7"\n', 'utf8');
+    await writeFile(path.join(bridgeCopyDir, '__init__.py'), 'VERSION = "0.3.7"\n', 'utf8');
+
+    const gwPid = 55100;
+    const gwStartTime = 777888;
+    // Gateway booted 2 hours ago, plugin loaded 2 hours ago (well past 15-min TTL!)
+    const gwBootMs = now.getTime() - 2 * 3600 * 1000;
+    const pluginLoadedAt = new Date(gwBootMs + 2000).toISOString();
+
+    await writeFile(hermesFile, JSON.stringify(buildHermesGatewayState({
+      pid: gwPid,
+      startTime: gwStartTime,
+      updatedAt: new Date(now.getTime() - 10_000).toISOString(),
+    })), 'utf8');
+    await chmod(hermesFile, 0o664);
+
+    const run = async (opts?: { mainPid?: number; startUs?: string | null; scanDirs?: string[] }) => {
+      const obs = await collectOpsObservations({
+        gatewayUnit: 'hermes-gateway.service',
+        outboxUnit: 'libetech-ai-os-outbox',
+        remindersUnit: 'libetech-ai-os-reminders',
+        expectedPluginVersion: '0.3.7',
+        expectedProfiles: 20,
+        remindersExpected: 'disabled',
+        hermesGatewayStateFile: hermesFile,
+        pluginRuntimeFile: plReceiptFile,
+        pluginScanDirs: opts?.scanDirs ?? [bundledPluginsDir, userPluginsDir],
+        outboxStatusFile: fx.obFile,
+        backupDir: fx.bkDir,
+      }, {
+        now: () => now,
+        hostname: () => 'd1-ai1',
+        readSystemdUnit: async unit => {
+          if (unit === 'hermes-gateway.service') {
+            return {
+              loadState: 'loaded',
+              activeState: 'active',
+              subState: 'running',
+              unitFileState: 'enabled',
+              result: 'success',
+              execMainStatus: 0,
+              execMainExitTimestampUs: null,
+              mainPid: opts?.mainPid ?? gwPid,
+              execMainStartTimestampUs: opts && 'startUs' in opts ? opts.startUs : String(gwBootMs * 1000),
+            };
+          }
+          return makeMockUnits(now, 'not-found')(unit);
+        },
+      });
+      return { obs, ev: evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(dbNowMs + 5_000)) };
+    };
+
+    // 1) Receipt 2 hours old with matching PID + start_time + single matching 0.3.7 copy on disk -> STILL GREEN!
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: pluginLoadedAt,
+      profiles: [{
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        loadedPath: bridgeCopyDir,
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        observedAt: pluginLoadedAt,
+        gatewayPid: gwPid,
+        gatewayStartTime: gwStartTime,
+      }],
+    }), 'utf8');
+    await chmod(plReceiptFile, 0o600);
+    const ok2h = await run();
+    expect(ok2h.ev.plugins.effectiveStatus).toBe('ok');
+    expect(ok2h.ev.isGreen).toBe(true);
+
+    // 1b) S1 (Codex P1-1): Silent old 0.3.2 copy added in scan dirs while receipt ONLY claims 0.3.7 (duplicateDetected=false) -> WARN, NOT green!
+    const old032Dir = path.join(bundledPluginsDir, 'libetech-ai-os-bridge-0.3.2');
+    await mkdir(old032Dir, { recursive: true });
+    await writeFile(path.join(old032Dir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
+    await writeFile(path.join(old032Dir, '__init__.py'), 'VERSION = "0.3.2"\n', 'utf8');
+    const silentDup = await run();
+    expect(silentDup.ev.plugins.effectiveStatus).toBe('warn');
+    expect(silentDup.ev.plugins.profiles[0].duplicateDetected).toBe(true);
+    expect(silentDup.ev.isGreen).toBe(false);
+    await rm(old032Dir, { recursive: true, force: true });
+
+    // 1c) S1: Single copy on disk has version 0.3.2 while receipt claims 0.3.7 -> WARN, NOT green!
+    await writeFile(path.join(bridgeCopyDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
+    const diskVerMismatch = await run();
+    expect(diskVerMismatch.ev.plugins.effectiveStatus).toBe('warn');
+    expect(diskVerMismatch.ev.isGreen).toBe(false);
+    await writeFile(path.join(bridgeCopyDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.7"\n', 'utf8');
+
+    // 1d) S1: Scan dirs contain 0 copies -> unmeasured, NOT green!
+    const emptyScanDir = path.join(tmpDir, 'v3-n2', 'empty-scan');
+    await mkdir(emptyScanDir, { recursive: true });
+    const zeroCopies = await run({ scanDirs: [emptyScanDir] });
+    expect(zeroCopies.ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(zeroCopies.ev.isGreen).toBe(false);
+
+    // 1e) S1 evaluator defense-in-depth: runtime_receipt row lacking diskScanVerified/diskCopyCount=1 -> unmeasured, NOT green!
+    const strippedRows = toRows(ok2h.obs, now.toISOString()).map(r =>
+      r.kind === 'plugin_runtime'
+        ? { ...r, payload: { ...r.payload, diskScanVerified: false, diskCopyCount: 0 } }
+        : r,
+    );
+    const strippedEv = evaluateOpsStatus(strippedRows, new Date(dbNowMs + 5_000));
+    expect(strippedEv.plugins.effectiveStatus).toBe('unmeasured');
+    expect(strippedEv.isGreen).toBe(false);
+
+    // 2) Different PID (gateway restarted without reloading plugin) -> unmeasured, NOT green
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: pluginLoadedAt,
+      profiles: [{
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        loadedPath: bridgeCopyDir,
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        observedAt: pluginLoadedAt,
+        gatewayPid: gwPid - 1,
+        gatewayStartTime: gwStartTime,
+      }],
+    }), 'utf8');
+    await chmod(plReceiptFile, 0o600);
+    const badPid = await run();
+    expect(badPid.ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(badPid.ev.isGreen).toBe(false);
+
+    // 3) Same PID but mismatched gatewayStartTime (recycled PID) -> unmeasured, NOT green
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: pluginLoadedAt,
+      profiles: [{
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        loadedPath: bridgeCopyDir,
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        observedAt: pluginLoadedAt,
+        gatewayPid: gwPid,
+        gatewayStartTime: gwStartTime - 10,
+      }],
+    }), 'utf8');
+    await chmod(plReceiptFile, 0o600);
+    const badTick = await run();
+    expect(badTick.ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(badTick.ev.isGreen).toBe(false);
+
+    // 4) Receipt observedAt BEFORE gateway boot -> unmeasured, NOT green
+    const beforeBoot = new Date(gwBootMs - 60_000).toISOString();
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: beforeBoot,
+      profiles: [{
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        loadedPath: bridgeCopyDir,
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        observedAt: beforeBoot,
+        gatewayPid: gwPid,
+      }],
+    }), 'utf8');
+    await chmod(plReceiptFile, 0o600);
+    const preBoot = await run();
+    expect(preBoot.ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(preBoot.ev.isGreen).toBe(false);
+
+    // 5) No start-time proof at all (receipt omits gatewayStartTime AND systemd has no startUs AND gateway start_time is Linux ticks) -> fail closed!
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: pluginLoadedAt,
+      profiles: [{
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        loadedPath: bridgeCopyDir,
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        observedAt: pluginLoadedAt,
+        gatewayPid: gwPid,
+      }],
+    }), 'utf8');
+    await chmod(plReceiptFile, 0o600);
+    const noStartProof = await run({ startUs: null });
+    expect(noStartProof.ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(noStartProof.ev.isGreen).toBe(false);
+
+    // 6) Two copies loaded in same PID (27/11: 0.3.2 + 0.3.7) -> grouped into ONE row (UNIQUE-safe), duplicateDetected=true, WARN, NOT green
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: pluginLoadedAt,
+      profiles: [
+        {
+          profile: 'libetech',
+          pluginName: 'libetech-ai-os-bridge',
+          loadedVersion: '0.3.2',
+          loadedPath: '/home/iptech/.hermes/plugins/libetech-ai-os-bridge.bak',
+          verificationMethod: 'runtime_receipt',
+          duplicateDetected: true,
+          observedAt: pluginLoadedAt,
+          gatewayPid: gwPid,
+          gatewayStartTime: gwStartTime,
+        },
+        {
+          profile: 'libetech',
+          pluginName: 'libetech-ai-os-bridge',
+          loadedVersion: '0.3.7',
+          loadedPath: bridgeCopyDir,
+          verificationMethod: 'runtime_receipt',
+          duplicateDetected: true,
+          observedAt: pluginLoadedAt,
+          gatewayPid: gwPid,
+          gatewayStartTime: gwStartTime,
+        },
+      ],
+    }), 'utf8');
+    await chmod(plReceiptFile, 0o600);
+    const dup = await run();
+    expect(dup.obs.filter(o => o.kind === 'plugin_runtime')).toHaveLength(1);
+    expect(dup.ev.plugins.effectiveStatus).toBe('warn');
+    expect(dup.ev.plugins.profiles[0].duplicateDetected).toBe(true);
+    expect(dup.ev.isGreen).toBe(false);
+  });
+
+  test('V3 fake-server end-to-end on PG16: real bot-plugin 0.3.7 register(ctx) + --once + Hermes gateway_state.json -> GREEN; every failure case (incl. S1/S2) -> NOT green', async () => {
+    const { buildOpsCollectorConfigFromEnv, collectOpsObservations, writeOpsObservations } = await import('../src/server/ops-observer');
+    const { OpsStatusService } = await import('../src/server/ops-status');
+
+    const py = process.env.PYTHON || 'python3';
+    const fakeRoot = path.join(tmpDir, 'v3-fake-server');
+    const hermesHome = path.join(fakeRoot, 'hermes');
+    const bundledPluginsDir = path.join(hermesHome, 'hermes-agent', 'plugins');
+    const profileHome = path.join(hermesHome, 'profiles', 'libetech');
+    const userPluginsDir = path.join(profileHome, 'plugins');
+    const installedPluginDir = path.join(userPluginsDir, 'libetech-ai-os-bridge');
+    const runtimeDir = path.join(profileHome, 'runtime', 'libetech-ai-os');
+    const bkDir = path.join(fakeRoot, 'backups');
+    await mkdir(bundledPluginsDir, { recursive: true });
+    await mkdir(installedPluginDir, { recursive: true });
+    await mkdir(runtimeDir, { recursive: true });
+    await mkdir(bkDir, { recursive: true });
+    await writeFile(path.join(installedPluginDir, 'plugin.yaml'), await readFile(path.join(process.cwd(), 'bot-plugin', 'plugin.yaml'), 'utf8'), 'utf8');
+    await writeFile(path.join(installedPluginDir, '__init__.py'), await readFile(path.join(process.cwd(), 'bot-plugin', '__init__.py'), 'utf8'), 'utf8');
+    await writeFile(path.join(profileHome, '.env'), 'TELEGRAM_BOT_TOKEN="123456:' + 'a'.repeat(24) + '"\n', 'utf8');
+    await chmod(path.join(profileHome, '.env'), 0o600);
+    await writeFile(path.join(runtimeDir, 'intake.json'), JSON.stringify({ key: 'synthetic-intake-key-' + 'k'.repeat(40), hookEnabled: false, chats: ['-1001234567890'] }), 'utf8');
+    await chmod(path.join(runtimeDir, 'intake.json'), 0o600);
+
+    // Backup fixture with matching SHA-256
+    const bkArchive = path.join(bkDir, 'libetech-20261205.dump');
+    const bkBytes = Buffer.from('PGDMP-synthetic-v3-fake-server-backup', 'utf8');
+    await writeFile(bkArchive, bkBytes);
+    const bkSha = createHash('sha256').update(bkBytes).digest('hex');
+    await writeFile(bkArchive + '.sha256', `${bkSha}  libetech-20261205.dump\n`, 'utf8');
+
+    const pluginInit = path.join(installedPluginDir, '__init__.py');
+    const runPy = (script: string, extraEnv: Record<string, string> = {}) => {
+      const stdout = execFileSync(py, ['-c', script], {
+        encoding: 'utf8',
+        env: { ...process.env, PLUGIN_INIT: pluginInit, FAKE_PROFILE_HOME: profileHome, ...extraEnv },
+      });
+      return JSON.parse(stdout.trim());
+    };
+
+    // 1) Execute real bot-plugin 0.3.7 register(ctx) -> writes atomic 0600 plugin-runtime.json
+    const regInfo = runPy(`
+import importlib.util, json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
+bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
+ctx = SimpleNamespace(register_tool=lambda **kw: None, register_command=lambda name, **kw: None)
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(sys.modules, {'hermes_constants': SimpleNamespace(get_hermes_home=lambda: home)}):
+    bridge.register(ctx)
+print(json.dumps({'pid': os.getpid(), 'startTime': bridge._process_start_time(), 'version': bridge.VERSION}))
+`) as { pid: number; startTime: number | null; version: string };
+    expect(regInfo.version).toBe('0.3.7');
+    const pluginRuntimePath = path.join(runtimeDir, 'plugin-runtime.json');
+    const pluginReceiptStat = await stat(pluginRuntimePath);
+    expect(pluginReceiptStat.mode & 0o777).toBe(0o600);
+
+    // 2) Execute real bot-plugin 0.3.7 outbox_worker_once (--once) -> writes atomic 0600 outbox-status.json, NEVER touches plugin-runtime.json
+    const pluginBeforeOnce = await readFile(pluginRuntimePath, 'utf8');
+    const onceOk = runPy(`
+import importlib.util, json, os
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
+bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
+def fake_backend(_home, _payload, *, path='/api/bridge', key_file='bridge.json'):
+    return {'deliveries': [], 'reconcile': [], 'counts': {'pending': 0, 'uncertain': 0, 'dead': 0}}
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERMES_HOME': str(home)}), patch.object(bridge, 'call_backend', side_effect=fake_backend):
+    summary = bridge.outbox_worker_once(home)
+print(json.dumps(summary))
+`) as { ok: boolean };
+    expect(onceOk.ok).toBe(true);
+    expect(await readFile(pluginRuntimePath, 'utf8')).toBe(pluginBeforeOnce);
+    const outboxStatusPath = path.join(runtimeDir, 'outbox-status.json');
+    expect((await stat(outboxStatusPath)).mode & 0o777).toBe(0o600);
+
+    // 3) Write real-shape Hermes gateway_state.json (mode 0664, 20/20 Telegram connected)
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const gwBootMs = dbNowMs - 120_000;
+    const hermesStatePath = path.join(hermesHome, 'gateway_state.json');
+    const writeGatewayState = async (overrides: Partial<Parameters<typeof buildHermesGatewayState>[0]> = {}) => {
+      await writeFile(hermesStatePath, JSON.stringify(buildHermesGatewayState({
+        pid: regInfo.pid,
+        startTime: regInfo.startTime ?? 123456,
+        updatedAt: new Date(dbNowMs - 5_000).toISOString(),
+        ...overrides,
+      })), 'utf8');
+      await chmod(hermesStatePath, 0o664);
+    };
+    await writeGatewayState();
+
+    const runPipelineOnPg16 = async (opts?: {
+      mainPid?: number;
+      remTimerState?: { loadState: string; activeState: string; subState: string; unitFileState: string };
+    }) => {
+      const cfg = buildOpsCollectorConfigFromEnv({
+        OPS_EXPECTED_PLUGIN_VERSION: '0.3.7',
+        OPS_EXPECTED_PROFILES: '20',
+        OPS_REMINDERS_EXPECTED: 'disabled',
+        OPS_HERMES_GATEWAY_STATE_FILE: hermesStatePath,
+        OPS_PLUGIN_RUNTIME_FILE: pluginRuntimePath,
+        OPS_PLUGIN_SCAN_DIRS: `${bundledPluginsDir}:${userPluginsDir}`,
+        OPS_OUTBOX_STATUS_FILE: outboxStatusPath,
+        OPS_PLUGIN_DISK_MANIFEST: path.join(installedPluginDir, 'plugin.yaml'),
+        OPS_BACKUP_DIR: bkDir,
+      });
+      const obs = await collectOpsObservations(cfg, {
+        now: () => now,
+        hostname: () => 'd1-ai1',
+        readSystemdUnit: async unit => {
+          if (unit === 'hermes-gateway.service') {
+            return {
+              loadState: 'loaded',
+              activeState: 'active',
+              subState: 'running',
+              unitFileState: 'enabled',
+              result: 'success',
+              execMainStatus: 0,
+              execMainExitTimestampUs: null,
+              mainPid: opts?.mainPid ?? regInfo.pid,
+              execMainStartTimestampUs: String(gwBootMs * 1000),
+            };
+          }
+          if (unit === 'libetech-ai-os-reminders.timer' && opts?.remTimerState) {
+            return { ...opts.remTimerState, result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+          }
+          return makeMockUnits(now, 'not-found')(unit);
+        },
+      });
+      await writeOpsObservations(h.operator, ids.tenant, obs);
+      return new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 5_000) });
+    };
+
+    // Baseline fake-server run on PG16 -> ALL GREEN!
+    const greenSnap = await runPipelineOnPg16();
+    expect(greenSnap.overallStatus).toBe('ok');
+    expect(greenSnap.isGreen).toBe(true);
+    expect(greenSnap.gateway.effectiveStatus).toBe('ok');
+    expect(greenSnap.gateway.connectedProfiles).toBe(20);
+    expect(greenSnap.plugins.effectiveStatus).toBe('ok');
+    expect(greenSnap.plugins.profiles[0].loadedVersion).toBe('0.3.7');
+    expect(greenSnap.plugins.profiles[0].verificationMethod).toBe('runtime_receipt');
+    expect(greenSnap.outbox.effectiveStatus).toBe('ok');
+    expect(greenSnap.reminders.effectiveStatus).toBe('disabled');
+    expect(greenSnap.backup.effectiveStatus).toBe('ok');
+
+    // Negative 1: Mismatched gateway PID (gateway restarted to new PID without plugin reloading) -> NOT green
+    const newPid = regInfo.pid + 11111;
+    await writeGatewayState({ pid: newPid });
+    const badPidSnap = await runPipelineOnPg16({ mainPid: newPid });
+    expect(badPidSnap.isGreen).toBe(false);
+    expect(badPidSnap.plugins.effectiveStatus).toBe('unmeasured');
+    await writeGatewayState();
+
+    // Negative 2: gateway_state !== 'running' -> NOT green
+    await writeGatewayState({ gatewayState: 'degraded' });
+    const degradedSnap = await runPipelineOnPg16();
+    expect(degradedSnap.isGreen).toBe(false);
+    expect(degradedSnap.gateway.effectiveStatus).toBe('unmeasured');
+    await writeGatewayState();
+
+    // Negative 3: Stale gateway updated_at -> NOT green
+    await writeGatewayState({ updatedAt: new Date(dbNowMs - 20 * 60 * 1000).toISOString() });
+    const staleGwSnap = await runPipelineOnPg16();
+    expect(staleGwSnap.isGreen).toBe(false);
+    expect(staleGwSnap.gateway.effectiveStatus).toBe('unmeasured');
+    await writeGatewayState();
+
+    // Negative 4: Reminders timer in activating state -> NOT green
+    const remActSnap = await runPipelineOnPg16({
+      remTimerState: { loadState: 'loaded', activeState: 'activating', subState: 'start', unitFileState: 'disabled' },
+    });
+    expect(remActSnap.isGreen).toBe(false);
+    expect(remActSnap.reminders.effectiveStatus).toBe('unmeasured');
+
+    // Negative 5: Outbox --once reports deadCount=1 -> NOT green (warn)
+    runPy(`
+import importlib.util, json, os
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
+bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
+def fake_backend(_home, _payload, *, path='/api/bridge', key_file='bridge.json'):
+    return {'deliveries': [], 'reconcile': [], 'counts': {'pending': 0, 'uncertain': 0, 'dead': 1}}
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERMES_HOME': str(home)}), patch.object(bridge, 'call_backend', side_effect=fake_backend):
+    print(json.dumps(bridge.outbox_worker_once(home)))
+`);
+    const deadOutboxSnap = await runPipelineOnPg16();
+    expect(deadOutboxSnap.isGreen).toBe(false);
+    expect(deadOutboxSnap.outbox.effectiveStatus).toBe('warn');
+    expect(deadOutboxSnap.outbox.deadCount).toBe(1);
+
+    // Negative 6: Failed outbox --once does NOT overwrite an old expired outbox-status.json -> NOT green (unmeasured)
+    await writeFile(outboxStatusPath, JSON.stringify({
+      observedAt: new Date(dbNowMs - 30 * 60 * 1000).toISOString(),
+      pendingCount: 0,
+      uncertainCount: 0,
+      deadCount: 0,
+    }), 'utf8');
+    await chmod(outboxStatusPath, 0o600);
+    const failedOnce = runPy(`
+import importlib.util, json, os, urllib.error
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
+bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERMES_HOME': str(home)}), patch.object(bridge, 'call_backend', side_effect=urllib.error.URLError('down')):
+    print(json.dumps(bridge.outbox_worker_once(home)))
+`) as { ok: boolean };
+    expect(failedOnce.ok).toBe(false);
+    const staleOutboxSnap = await runPipelineOnPg16();
+    expect(staleOutboxSnap.isGreen).toBe(false);
+    expect(staleOutboxSnap.outbox.effectiveStatus).toBe('unmeasured');
+
+    // Restore fresh outbox-status.json before Negative 7 (duplicate plugin copies in same PID!)
+    runPy(`
+import importlib.util, json, os
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
+bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
+def fake_backend(_home, _payload, *, path='/api/bridge', key_file='bridge.json'):
+    return {'deliveries': [], 'reconcile': [], 'counts': {'pending': 0, 'uncertain': 0, 'dead': 0}}
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERMES_HOME': str(home)}), patch.object(bridge, 'call_backend', side_effect=fake_backend):
+    print(json.dumps(bridge.outbox_worker_once(home)))
+`);
+
+    // Negative 7 (S1 / Codex P1-1): Silent old 0.3.2 copy dropped into bundled scan dir while plugin-runtime.json ONLY claims 0.3.7 (duplicateDetected=false) -> NOT green!
+    const stray032Dir = path.join(bundledPluginsDir, 'libetech-ai-os-bridge-0.3.2');
+    await mkdir(stray032Dir, { recursive: true });
+    await writeFile(path.join(stray032Dir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
+    await writeFile(path.join(stray032Dir, '__init__.py'), 'VERSION = "0.3.2"\n', 'utf8');
+    const silentDupSnap = await runPipelineOnPg16();
+    expect(silentDupSnap.isGreen).toBe(false);
+    expect(silentDupSnap.plugins.effectiveStatus).toBe('warn');
+    expect(silentDupSnap.plugins.profiles[0].duplicateDetected).toBe(true);
+    await rm(stray032Dir, { recursive: true, force: true });
+
+    // Negative 8: Duplicate plugin copy (0.3.2 alongside 0.3.7) in same PID -> NOT green (warn, duplicateDetected: true)
+    runPy(`
+import importlib.util, json, os
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
+bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.object(bridge.os, 'getpid', return_value=int(os.environ['TARGET_PID'])), patch.object(bridge, '_process_start_time', return_value=json.loads(os.environ['TARGET_START'])):
+    bridge._record_plugin_runtime_receipt(home, loaded_path='/home/iptech/.hermes/plugins/libetech-ai-os-bridge-0.3.2', version='0.3.2')
+print(json.dumps({'ok': True}))
+`, { TARGET_PID: String(regInfo.pid), TARGET_START: JSON.stringify(regInfo.startTime) });
+    const dupSnap = await runPipelineOnPg16();
+    expect(dupSnap.isGreen).toBe(false);
+    expect(dupSnap.plugins.effectiveStatus).toBe('warn');
+    expect(dupSnap.plugins.profiles[0].duplicateDetected).toBe(true);
   });
 });
