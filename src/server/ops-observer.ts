@@ -787,6 +787,7 @@ async function inspectBackupDir(
   backupDir?: string,
   receiptFile?: string,
   maxBackupHashBytes: number = DEFAULT_MAX_BACKUP_HASH_BYTES,
+  nowMs: number = Date.now(),
 ): Promise<{
   status: RawObservationStatus;
   summary: string;
@@ -825,7 +826,7 @@ async function inspectBackupDir(
       const full = path.join(backupDir, name);
       const st = await lstat(full).catch(() => null);
       if (!st || st.isSymbolicLink() || !st.isFile()) continue;
-      if (!latest || st.mtimeMs > latest.mtimeMs) {
+      if (!latest || st.mtimeMs > latest.mtimeMs || (st.mtimeMs === latest.mtimeMs && name > latest.name)) {
         latest = { name, fullPath: full, mtimeMs: st.mtimeMs, size: st.size };
       }
     }
@@ -892,24 +893,44 @@ async function inspectBackupDir(
     let restoreVerifiedAt: string | null = null;
     let restoreVerified: boolean | null = null;
     let matchedTables: number | null = null;
+    let restoreReceiptArchiveName: string | null = null;
+    let restoreReceiptMatchesLatest = false;
+    let restoreReceiptStale = false;
     if (receiptFile) {
       const parsedReceipt = await readSafeJsonFile(receiptFile);
       if (parsedReceipt) {
         const res = backupReceiptSchema.safeParse(parsedReceipt.data);
-        if (res.success && res.data.archiveName === latest.name) {
-          const expectedSha = computedSha256 ?? sidecarSha256;
-          if (!expectedSha || res.data.archiveSha256 === expectedSha) {
-            restoreVerifiedAt = res.data.verifiedAt;
-            restoreVerified = res.data.passed;
-            matchedTables = res.data.matchedTables ?? null;
-            if (!archiveSha256) archiveSha256 = res.data.archiveSha256;
+        if (res.success) {
+          restoreReceiptArchiveName = res.data.archiveName;
+          restoreVerifiedAt = res.data.verifiedAt;
+          matchedTables = res.data.matchedTables ?? null;
+          const verifyMaxAge = DEFAULT_OPS_THRESHOLDS.backupVerifyMaxAgeSeconds ?? 8 * 24 * 3600;
+          const evAge = checkCollectorEvidenceAge(
+            restoreVerifiedAt,
+            nowMs,
+            verifyMaxAge,
+            DEFAULT_OPS_THRESHOLDS.futureSkewToleranceSeconds,
+          );
+          restoreReceiptStale = evAge.stale;
+          if (res.data.archiveName === latest.name) {
+            restoreReceiptMatchesLatest = true;
+            const expectedSha = computedSha256 ?? sidecarSha256;
+            if (!expectedSha || res.data.archiveSha256 === expectedSha) {
+              restoreVerified = res.data.passed;
+              if (!archiveSha256) archiveSha256 = res.data.archiveSha256;
+            } else {
+              restoreVerified = false;
+            }
           } else {
-            restoreVerifiedAt = res.data.verifiedAt;
-            restoreVerified = false;
+            // Receipt is for an older/different archive: keep informational fields without downgrading latest backup color.
+            restoreReceiptMatchesLatest = false;
+            restoreVerified = res.data.passed;
           }
         }
       }
     }
+
+    const latestReceiptFailed = restoreReceiptMatchesLatest && !restoreReceiptStale && restoreVerified === false;
 
     let status: RawObservationStatus = 'unmeasured';
     let summary = `Chưa xác minh được SHA-256 cho bản sao lưu ${latest.name}`;
@@ -919,7 +940,7 @@ async function inspectBackupDir(
     } else if (!computedSha256) {
       // F2: Any archive whose current contents the collector could not stream-hash NEVER turns green,
       // even when .sha256 and a prior restore receipt match.
-      if (restoreVerified === false) {
+      if (latestReceiptFailed) {
         status = 'warn';
         summary = `Phục hồi thử gần nhất không đạt hoặc lệch SHA cho ${latest.name}.`;
       } else {
@@ -931,7 +952,7 @@ async function inspectBackupDir(
     } else if (!sidecarSha256) {
       status = 'warn';
       summary = `Thiếu tệp .sha256 hợp lệ cho bản sao lưu ${latest.name}.`;
-    } else if (restoreVerified === false) {
+    } else if (latestReceiptFailed) {
       status = 'warn';
       summary = `Phục hồi thử gần nhất không đạt hoặc lệch SHA cho ${latest.name}.`;
     } else if (shaVerified === true) {
@@ -951,6 +972,7 @@ async function inspectBackupDir(
         restoreVerifiedAt,
         restoreVerified,
         matchedTables,
+        ...(restoreReceiptArchiveName !== null ? { restoreReceiptArchiveName, restoreReceiptMatchesLatest } : {}),
       },
     };
   } catch {
@@ -1522,6 +1544,7 @@ export async function collectOpsObservations(
     config.backupDir,
     config.backupVerifyReceiptFile,
     config.maxBackupHashBytes ?? DEFAULT_MAX_BACKUP_HASH_BYTES,
+    now.getTime(),
   );
   out.push({
     runId,

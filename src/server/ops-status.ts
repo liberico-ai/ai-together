@@ -32,6 +32,8 @@ export type OpsThresholds = {
   remindersRunMaxAgeSeconds: number;
   /** Max age of latest PostgreSQL backup archive before warning (default 93600s = 26h). */
   backupMaxAgeSeconds: number;
+  /** Informational max age of weekly restore-verification receipt (default 691200s = 8d; older receipts never downgrade backup color). */
+  backupVerifyMaxAgeSeconds?: number;
   /** Max allowed clock skew into the future for observed_at vs DB created_at / now (default 60s). */
   futureSkewToleranceSeconds: number;
 };
@@ -41,6 +43,7 @@ export const DEFAULT_OPS_THRESHOLDS: OpsThresholds = {
   outboxRunMaxAgeSeconds: 900,
   remindersRunMaxAgeSeconds: 1800,
   backupMaxAgeSeconds: 26 * 3600,
+  backupVerifyMaxAgeSeconds: 8 * 24 * 3600,
   futureSkewToleranceSeconds: 60,
 };
 
@@ -139,6 +142,8 @@ export type BackupCheckView = BaseCheckView & {
   restoreVerifiedAt: string | null;
   restoreVerified: boolean | null;
   matchedTables: number | null;
+  restoreReceiptArchiveName?: string | null;
+  restoreReceiptStale?: boolean;
 };
 
 export type OpsStatusEvaluation = {
@@ -1048,6 +1053,15 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   const restoreVerifiedAt = asIso(p.restoreVerifiedAt);
   const restoreVerified = asBoolean(p.restoreVerified);
   const matchedTables = asNonNegInt(p.matchedTables);
+  const restoreReceiptArchiveName = asString(p.restoreReceiptArchiveName);
+  const restoreReceiptMatchesLatest =
+    p.restoreReceiptMatchesLatest === false
+      ? false
+      : !restoreReceiptArchiveName || !archiveName || restoreReceiptArchiveName === archiveName;
+  const verifyMaxAge = t.backupVerifyMaxAgeSeconds ?? DEFAULT_OPS_THRESHOLDS.backupVerifyMaxAgeSeconds ?? 8 * 24 * 3600;
+  const restoreReceiptStale = Boolean(
+    restoreVerifiedAt && freshnessOf(restoreVerifiedAt, nowMs, verifyMaxAge, t.futureSkewToleranceSeconds).stale,
+  );
   const reasons: string[] = [];
 
   if (!clk.ok) {
@@ -1094,7 +1108,11 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   } else if (shaVerified === false) {
     effectiveStatus = 'warn';
     reasons.push('SHA-256 thực tế của bản sao lưu không khớp tệp .sha256 đi kèm.');
-  } else if (restoreVerified === false && restoreVerifiedAt !== null) {
+  } else if (
+    restoreVerified === false &&
+    restoreReceiptMatchesLatest &&
+    !restoreReceiptStale
+  ) {
     effectiveStatus = 'warn';
     reasons.push('Biên nhận phục hồi thử gần nhất không đạt.');
   } else if (shaVerified !== true) {
@@ -1132,6 +1150,8 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     restoreVerifiedAt,
     restoreVerified,
     matchedTables,
+    ...(restoreReceiptArchiveName !== null ? { restoreReceiptArchiveName } : {}),
+    ...(restoreVerifiedAt !== null ? { restoreReceiptStale } : {}),
   };
 }
 

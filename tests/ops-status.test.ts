@@ -2474,3 +2474,196 @@ print(json.dumps({'ok': True}))
     expect(dupSnap.plugins.profiles[0].duplicateDetected).toBe(true);
   });
 });
+
+describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exact archive match)', () => {
+  let tmpDir: string;
+
+  beforeAll(async () => {
+    tmpDir = await mkdtemp(path.join(tmpdir(), 'libetech-v4-b2-'));
+  });
+
+  afterAll(async () => {
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const makeMockUnits = (now: Date) => async (unit: string) => {
+    if (unit === 'hermes-gateway.service') {
+      return {
+        loadState: 'loaded',
+        activeState: 'active',
+        subState: 'running',
+        unitFileState: 'enabled',
+        result: 'success',
+        execMainPid: 4242,
+        execMainStatus: 0,
+        execMainStartTimestampUs: String((now.getTime() - 3600_000) * 1000),
+        execMainExitTimestampUs: null,
+      };
+    }
+    if (unit === 'libetech-ai-os-outbox.timer') {
+      return { loadState: 'loaded', activeState: 'active', subState: 'waiting', unitFileState: 'enabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    if (unit === 'libetech-ai-os-outbox.service') {
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: 0, execMainExitTimestampUs: String((now.getTime() - 30_000) * 1000) };
+    }
+    if (unit === 'libetech-ai-os-reminders.timer') {
+      return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'disabled', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+    }
+    return { loadState: 'loaded', activeState: 'inactive', subState: 'dead', unitFileState: 'static', result: 'success', execMainStatus: null, execMainExitTimestampUs: null };
+  };
+
+  function toRows(
+    obs: {
+      runId: string;
+      observedAt: string;
+      collectorHost: string;
+      collectorVersion: string;
+      kind: 'gateway' | 'plugin_runtime' | 'outbox' | 'reminders' | 'backup';
+      targetKey: string;
+      status: 'ok' | 'warn' | 'error' | 'disabled' | 'unmeasured';
+      summary: string;
+      payload: Record<string, unknown>;
+    }[],
+    createdAt: string,
+  ) {
+    return obs.map(o => ({
+      id: randomUUID(),
+      observed_at: o.observedAt,
+      created_at: createdAt,
+      collector_host: o.collectorHost,
+      collector_version: o.collectorVersion,
+      run_id: o.runId,
+      kind: o.kind,
+      target_key: o.targetKey,
+      status: o.status,
+      summary: o.summary,
+      payload: o.payload,
+    }));
+  }
+
+  test('passed=false for EXACT latest archive (within 8d) warns; >8d receipt or DIFFERENT archive does NOT downgrade green', async () => {
+    const { collectOpsObservations } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus, DEFAULT_OPS_THRESHOLDS } = await import('../src/server/ops-status');
+
+    expect(DEFAULT_OPS_THRESHOLDS.backupVerifyMaxAgeSeconds).toBe(8 * 24 * 3600);
+
+    const now = new Date('2026-12-07T04:00:00.000Z');
+    const fxDir = path.join(tmpDir, 'fx');
+    const bkDir = path.join(fxDir, 'backups');
+    await mkdir(bkDir, { recursive: true, mode: 0o700 });
+    const gwFile = path.join(fxDir, 'gw.json');
+    const plFile = path.join(fxDir, 'pl.json');
+    const obFile = path.join(fxDir, 'ob.json');
+    const receiptFile = path.join(bkDir, 'latest-restore-receipt.json');
+
+    await writeFile(gwFile, JSON.stringify({ connectedProfiles: 20, expectedProfiles: 20, observedAt: now.toISOString() }), { mode: 0o600 });
+    await writeFile(plFile, JSON.stringify({
+      observedAt: now.toISOString(),
+      profiles: [{ profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.7', verificationMethod: 'runtime_probe', duplicateDetected: false }],
+    }), { mode: 0o600 });
+    await writeFile(obFile, JSON.stringify({ observedAt: now.toISOString(), pendingCount: 0, uncertainCount: 0, deadCount: 0 }), { mode: 0o600 });
+
+    const latestName = 'libetech-ai-os-20261207T023000Z.dump';
+    const archiveBytes = Buffer.alloc(4096, 11);
+    const archiveSha = createHash('sha256').update(archiveBytes).digest('hex');
+    const latestPath = path.join(bkDir, latestName);
+    await writeFile(latestPath, archiveBytes, { mode: 0o600 });
+    await utimes(latestPath, now, now);
+    await writeFile(latestPath + '.sha256', `${archiveSha}  ${latestName}\n`, { mode: 0o600 });
+
+    const collectAndEval = async () => {
+      const obs = await collectOpsObservations({
+        gatewayUnit: 'hermes-gateway.service',
+        outboxUnit: 'libetech-ai-os-outbox',
+        remindersUnit: 'libetech-ai-os-reminders',
+        expectedPluginVersion: '0.3.7',
+        expectedProfiles: 20,
+        remindersExpected: 'disabled',
+        gatewayStatusFile: gwFile,
+        pluginRuntimeFile: plFile,
+        outboxStatusFile: obFile,
+        backupDir: bkDir,
+        backupVerifyReceiptFile: receiptFile,
+      }, { now: () => now, hostname: () => 'd1-ai1', readSystemdUnit: makeMockUnits(now) });
+      return {
+        obs,
+        ev: evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(now.getTime() + 10_000)),
+      };
+    };
+
+    // 1. Fresh passed=false for EXACT latest archive -> WARN (NOT green)
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: new Date(now.getTime() - 3600_000).toISOString(),
+      archiveName: latestName,
+      archiveSha256: archiveSha,
+      passed: false,
+    }), { mode: 0o600 });
+    const failedLatest = await collectAndEval();
+    expect(failedLatest.obs.find(o => o.kind === 'backup')?.status).toBe('warn');
+    expect(failedLatest.ev.backup.effectiveStatus).toBe('warn');
+    expect(failedLatest.ev.isGreen).toBe(false);
+
+    // Pure evaluator also warns on passed=false for exact latest archive even if collector wrote status='ok'
+    const forcedOkRows = toRows(
+      failedLatest.obs.map(o => (o.kind === 'backup' ? { ...o, status: 'ok' as const } : o)),
+      now.toISOString(),
+    );
+    const evForced = evaluateOpsStatus(forcedOkRows, new Date(now.getTime() + 10_000));
+    expect(evForced.backup.effectiveStatus).toBe('warn');
+    expect(evForced.isGreen).toBe(false);
+
+    // 2. Receipt older than 8 days (9 days old) -> informational ONLY, does NOT downgrade green
+    const nineDaysAgo = new Date(now.getTime() - 9 * 24 * 3600 * 1000).toISOString();
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: nineDaysAgo,
+      archiveName: latestName,
+      archiveSha256: archiveSha,
+      passed: false,
+    }), { mode: 0o600 });
+    const staleFailed = await collectAndEval();
+    expect(staleFailed.ev.backup.effectiveStatus).toBe('ok');
+    expect(staleFailed.ev.backup.restoreReceiptStale).toBe(true);
+    expect(staleFailed.ev.isGreen).toBe(true);
+
+    // 3. Receipt for a DIFFERENT archive (e.g. Sunday's dump on Monday, even if passed=false) -> informational ONLY, stays GREEN
+    const prevName = 'libetech-ai-os-20261206T023000Z.dump';
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
+      archiveName: prevName,
+      archiveSha256: 'b'.repeat(64),
+      passed: false,
+    }), { mode: 0o600 });
+    const diffArchiveFailed = await collectAndEval();
+    expect(diffArchiveFailed.ev.backup.effectiveStatus).toBe('ok');
+    expect(diffArchiveFailed.ev.backup.restoreReceiptArchiveName).toBe(prevName);
+    expect(diffArchiveFailed.ev.isGreen).toBe(true);
+
+    // 4. Receipt for a DIFFERENT archive with passed=true -> stays GREEN and preserves informational fields
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
+      archiveName: prevName,
+      archiveSha256: 'b'.repeat(64),
+      passed: true,
+      matchedTables: 42,
+    }), { mode: 0o600 });
+    const diffArchivePassed = await collectAndEval();
+    expect(diffArchivePassed.ev.backup.effectiveStatus).toBe('ok');
+    expect(diffArchivePassed.ev.backup.restoreReceiptArchiveName).toBe(prevName);
+    expect(diffArchivePassed.ev.backup.matchedTables).toBe(42);
+    expect(diffArchivePassed.ev.isGreen).toBe(true);
+
+    // 5. Receipt for EXACT latest archive with passed=true -> GREEN
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: new Date(now.getTime() - 300_000).toISOString(),
+      archiveName: latestName,
+      archiveSha256: archiveSha,
+      passed: true,
+      matchedTables: 42,
+    }), { mode: 0o600 });
+    const passedLatest = await collectAndEval();
+    expect(passedLatest.ev.backup.effectiveStatus).toBe('ok');
+    expect(passedLatest.ev.backup.restoreVerified).toBe(true);
+    expect(passedLatest.ev.backup.restoreReceiptStale).toBe(false);
+    expect(passedLatest.ev.isGreen).toBe(true);
+  });
+});

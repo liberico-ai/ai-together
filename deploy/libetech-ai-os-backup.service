@@ -1,0 +1,15 @@
+[Unit]
+Description=LibeTech AI OS daily PostgreSQL logical backup (data-only custom format + SHA-256)
+After=libetech-os-postgres.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/iptech/.local/share/libetech-ai-os/app
+# Owner-only 0600 env file (see deploy/backup.env.example); never embed passwords in unit files
+EnvironmentFile=/home/iptech/.local/share/libetech-ai-os/config/backup.env
+ExecStart=/bin/bash /home/iptech/.local/share/libetech-ai-os/app/scripts/backup-db.sh
+TimeoutStartSec=900
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077
