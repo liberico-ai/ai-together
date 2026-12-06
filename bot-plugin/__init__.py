@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import time
 import unicodedata
 import urllib.error
@@ -32,7 +33,6 @@ PROFILE_NAME = "libetech"
 PLUGIN_RUNTIME_FILE = "plugin-runtime.json"
 PLUGIN_RUNTIME_LOCK = "plugin-runtime.lock"
 OUTBOX_STATUS_FILE = "outbox-status.json"
-OUTBOX_MAX_ATTEMPTS = 5
 EXPECTED_HOME = Path("/home/iptech/.hermes/profiles/libetech")
 ORIGIN = "http://127.0.0.1:3148"
 ENDPOINT = ORIGIN + "/api/bridge"
@@ -1057,6 +1057,7 @@ def intake_hook(profile_home, /, *args, **kwargs):
     before download, spool or POST; then at most HOOK_REPLAYS spooled events and one live POST, each with HOOK_TIMEOUT."""
     payload = None
     try:
+        _flag_sibling_duplicate_if_detected(profile_home)
         config = _intake_config(profile_home)
         if not config["hookEnabled"]:
             return None
@@ -1462,12 +1463,69 @@ def _load_existing_runtime_profiles(path):
     profiles = parsed.get("profiles") if isinstance(parsed, dict) else None
     return [item for item in profiles if isinstance(item, dict)] if isinstance(profiles, list) else []
 
+def _detect_sibling_bridge_modules():
+    """Scan sys.modules for any OTHER loaded module representing another copy of this bridge plugin.
+
+    Matches modules with PLUGIN_NAME == "libetech-ai-os-bridge" or bridge route markers (PULL_PATH +
+    INTAKE_PATH + callable register) from a different resolved source file. Never raises.
+    """
+    current_file = None
+    try:
+        current_file = str(Path(__file__).resolve())
+    except Exception:
+        current_file = None
+    siblings = []
+    seen_ids = set()
+    for mod in list(sys.modules.values()):
+        if mod is None or id(mod) in seen_ids:
+            continue
+        seen_ids.add(id(mod))
+        try:
+            mod_dict = getattr(mod, "__dict__", None)
+            if not isinstance(mod_dict, dict) or mod_dict is globals():
+                continue
+            is_bridge = (
+                mod_dict.get("PLUGIN_NAME") == PLUGIN_NAME
+                or (
+                    mod_dict.get("PULL_PATH") == PULL_PATH
+                    and mod_dict.get("INTAKE_PATH") == INTAKE_PATH
+                    and callable(mod_dict.get("register"))
+                )
+            )
+            if not is_bridge:
+                continue
+            mod_file = mod_dict.get("__file__")
+            resolved_mod_file = str(Path(mod_file).resolve()) if isinstance(mod_file, str) and mod_file else None
+            if current_file and resolved_mod_file and resolved_mod_file == current_file:
+                continue
+            raw_ver = mod_dict.get("VERSION")
+            siblings.append({
+                "version": raw_ver if isinstance(raw_ver, str) and re.fullmatch(r"[0-9A-Za-z._-]{1,32}", raw_ver) else None,
+                "path": str(Path(resolved_mod_file).parent)[:240] if resolved_mod_file else None,
+            })
+        except Exception:
+            continue
+    return siblings
+
+def _flag_sibling_duplicate_if_detected(home):
+    """Best-effort runtime check on handler/hook invocation: if a sibling bridge module is loaded in
+    sys.modules (e.g., an older copy loaded after 0.3.7 in the same gateway PID), record duplicateDetected=True.
+    Zero disk I/O when clean; never raises."""
+    try:
+        if Path(home).resolve() != EXPECTED_HOME:
+            return
+        if not _detect_sibling_bridge_modules():
+            return
+        _record_plugin_runtime_receipt(home)
+    except Exception:
+        pass
+
 def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
     """Write atomic 0600 runtime/libetech-ai-os/plugin-runtime.json during register(ctx).
 
     Bound to the live gateway PID (and Linux /proc/self/stat start_time when available). If two copies
-    of this plugin (different version or path) register inside the same gateway PID (27/11 incident),
-    both entries remain in `profiles` with `duplicateDetected: True` so the observer flags a warning.
+    of this plugin (different version or path, or a sibling bridge module detected in sys.modules) exist
+    inside the same gateway PID (27/11 incident), all entries remain with `duplicateDetected: True`.
     """
     folder = _runtime_dir(home)
     target = folder / PLUGIN_RUNTIME_FILE
@@ -1476,6 +1534,7 @@ def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
     now_iso = _now()
     pid = os.getpid()
     start_time = _process_start_time()
+    siblings = _detect_sibling_bridge_modules()
     resolved_path = str(loaded_path if loaded_path is not None else Path(__file__).resolve().parent)[:240]
     loaded_version = str(version if version is not None else VERSION)
     entry = {
@@ -1484,7 +1543,7 @@ def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
         "loadedVersion": loaded_version,
         "loadedPath": resolved_path,
         "verificationMethod": "runtime_receipt",
-        "duplicateDetected": False,
+        "duplicateDetected": bool(siblings),
         "observedAt": now_iso,
         "gatewayPid": pid,
     }
@@ -1513,11 +1572,32 @@ def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
                 kept.append(dict(item))
         if not replaced:
             kept.append(entry)
+        for sib in siblings:
+            if not any(
+                item.get("profile") == PROFILE_NAME
+                and item.get("pluginName") == PLUGIN_NAME
+                and item.get("loadedVersion") == sib["version"]
+                and item.get("loadedPath") == sib["path"]
+                for item in kept
+            ):
+                sib_entry = {
+                    "profile": PROFILE_NAME,
+                    "pluginName": PLUGIN_NAME,
+                    "loadedVersion": sib["version"],
+                    "loadedPath": sib["path"],
+                    "verificationMethod": "runtime_receipt",
+                    "duplicateDetected": True,
+                    "observedAt": now_iso,
+                    "gatewayPid": pid,
+                }
+                if start_time is not None:
+                    sib_entry["gatewayStartTime"] = start_time
+                kept.append(sib_entry)
         same_plugin = [
             i for i, item in enumerate(kept)
             if item.get("profile") == PROFILE_NAME and item.get("pluginName") == PLUGIN_NAME
         ]
-        if len(same_plugin) > 1:
+        if len(same_plugin) > 1 or siblings:
             for i in same_plugin:
                 kept[i] = {**kept[i], "duplicateDetected": True}
         _write_atomic(target, _encode({"observedAt": now_iso, "profiles": kept[:50]}))
@@ -1533,37 +1613,6 @@ def _parse_outbox_counts(raw):
         counts[key] = value
     return counts
 
-def _compute_outbox_status_counts(backend_counts, fresh_settled, journal_pending, skipped_deliveries):
-    pending = backend_counts["pending"] + journal_pending
-    uncertain = backend_counts["uncertain"] + skipped_deliveries
-    dead = backend_counts["dead"]
-    for receipt, accepted in fresh_settled:
-        phase = receipt.get("phase")
-        outcome = receipt.get("outcome")
-        if phase == "send":
-            if not accepted:
-                uncertain += 1
-            elif outcome == "failed_retryable":
-                pending += 1
-            elif outcome == "failed_permanent":
-                dead += 1
-            elif outcome == "uncertain":
-                uncertain += 1
-        elif phase == "reconcile" and accepted:
-            if outcome == "delivered":
-                uncertain = max(0, uncertain - 1)
-            elif outcome == "not_sent":
-                uncertain = max(0, uncertain - 1)
-                if (receipt.get("attemptNo") or 0) >= OUTBOX_MAX_ATTEMPTS:
-                    dead += 1
-                else:
-                    pending += 1
-    return {
-        "pendingCount": min(1_000_000, max(0, pending)),
-        "uncertainCount": min(1_000_000, max(0, uncertain)),
-        "deadCount": min(1_000_000, max(0, dead)),
-    }
-
 def _write_outbox_status(home, counts):
     """Write atomic 0600 runtime/libetech-ai-os/outbox-status.json matching outboxStatusFileSchema."""
     folder = _runtime_dir(home)
@@ -1572,27 +1621,27 @@ def _write_outbox_status(home, counts):
         raise ValueError("RUNTIME_FILE_PERMISSIONS")
     payload = {
         "observedAt": _now(),
-        "pendingCount": counts["pendingCount"],
-        "uncertainCount": counts["uncertainCount"],
-        "deadCount": counts["deadCount"],
+        "pendingCount": counts["pending"],
+        "uncertainCount": counts["uncertain"],
+        "deadCount": counts["dead"],
     }
     _write_atomic(target, _encode(payload))
 
-def _report_batch(home, journal, batch, summary, settled=None):
+def _report_batch(home, journal, batch, summary, report_state=None):
     """True when every receipt of the batch is settled (accepted or refused for good); False leaves them pending."""
+    if report_state is not None:
+        report_state["counts"] = None
     try:
         answer = call_backend(home, {"receipts": batch}, path=RECEIPT_PATH, key_file="intake.json")
     except Exception as error:
         if isinstance(error, BackendError) and error.status in (413, 422):
             if len(batch) > 1:  # refused as a whole: find the bad one instead of refusing all of them
                 for receipt in batch:
-                    if not _report_batch(home, journal, [receipt], summary, settled):
+                    if not _report_batch(home, journal, [receipt], summary, report_state):
                         return False
                 return True
             journal.rejected(batch[0], str(error))
             summary["rejected"] += 1
-            if settled is not None:
-                settled.append((batch[0], False))
             return True
         summary.update(ok=False, error=safe_error(error)["error"])
         return False
@@ -1605,18 +1654,16 @@ def _report_batch(home, journal, batch, summary, settled=None):
         if code:  # refused receipts are journaled with their code and never resubmitted
             journal.rejected(receipt, code)
             summary["rejected"] += 1
-            if settled is not None:
-                settled.append((receipt, False))
         else:
             journal.reported(receipt)
             summary["reported"] += 1
-            if settled is not None:
-                settled.append((receipt, True))
+    if report_state is not None:
+        report_state["counts"] = _parse_outbox_counts(answer.get("counts"))
     return True
 
-def _report(home, journal, receipts, summary, settled=None):
+def _report(home, journal, receipts, summary, report_state=None):
     for batch in _receipt_batches(receipts):
-        if not _report_batch(home, journal, batch, summary, settled):
+        if not _report_batch(home, journal, batch, summary, report_state):
             return
 
 def drain_outbox(home, send, journal, *, limit=10, write_status=False):
@@ -1628,8 +1675,10 @@ def drain_outbox(home, send, journal, *, limit=10, write_status=False):
         raise ValueError("INVALID_LIMIT")
     summary = {"ok": True, "delivered": 0, "failed": 0, "uncertain": 0, "reconciled": 0, "held": 0, "skipped": 0,
                "reported": 0, "rejected": 0, "pending": 0}
-    backend_counts = None
-    fresh_settled = []
+    pull_counts = None
+    pulled_deliveries = 0
+    fresh = []
+    report_state = {"counts": None}
     skipped_deliveries = 0
     try:
         _report(home, journal, journal.view(refresh=True).pending(), summary)
@@ -1638,14 +1687,15 @@ def drain_outbox(home, send, journal, *, limit=10, write_status=False):
                 or not isinstance(pulled.get("reconcile"), list)
                 or len(pulled["deliveries"]) > 10 or len(pulled["reconcile"]) > 10):
             raise ValueError("OUTBOX_RESPONSE_INVALID")
-        backend_counts = _parse_outbox_counts(pulled.get("counts"))
+        pull_counts = _parse_outbox_counts(pulled.get("counts"))
+        pulled_deliveries = len(pulled["deliveries"])
         config = _intake_config(home) if pulled["deliveries"] else None
         allowed = (config["chats"] | config["poolChats"]) if config else frozenset()
         reminder_chats = config["chats"] if config else frozenset()
         fresh = [receipt for receipt in (_deliver(item, send, journal, summary, allowed, reminder_chats) for item in pulled["deliveries"]) if receipt]
         skipped_deliveries = summary["skipped"]
         fresh += [receipt for receipt in (_reconcile(item, journal, summary) for item in pulled["reconcile"]) if receipt]
-        _report(home, journal, fresh, summary, fresh_settled)
+        _report(home, journal, fresh, summary, report_state)
     except Exception as error:
         summary.update(ok=False, error=safe_error(error)["error"])
     final_view = None
@@ -1654,11 +1704,25 @@ def drain_outbox(home, send, journal, *, limit=10, write_status=False):
         summary["pending"] = len(final_view.pending())
     except ValueError as error:
         summary.update(ok=False, error=safe_error(error)["error"])
-    # N3: Write outbox-status.json ONLY after a successful pass with undamaged journal and authoritative backend counts.
-    # Never fabricate 0s on pass failure or when an older backend does not return `counts`.
-    if write_status and summary["ok"] and final_view is not None and not final_view.damaged and backend_counts is not None:
+    # N3 + S2: Write outbox-status.json strictly from authoritative backend counts returned AFTER applying receipts
+    # (from /api/bridge/outbox/receipts when receipts were reported, or /api/bridge/outbox/pull on an idle pass).
+    # Never guess state transitions on the worker and never fabricate 0s when counts are absent or the pass failed.
+    final_counts = None
+    if (
+        write_status
+        and summary["ok"]
+        and final_view is not None
+        and not final_view.damaged
+        and summary["pending"] == 0
+        and skipped_deliveries == 0
+    ):
+        if fresh:
+            final_counts = report_state["counts"]
+        elif pulled_deliveries == 0:
+            final_counts = pull_counts
+    if final_counts is not None:
         try:
-            _write_outbox_status(home, _compute_outbox_status_counts(backend_counts, fresh_settled, summary["pending"], skipped_deliveries))
+            _write_outbox_status(home, final_counts)
         except Exception as error:
             LOG.warning("libetech outbox status not written: %s", safe_error(error)["error"])
     return summary
@@ -1805,6 +1869,7 @@ def register(ctx):
 
     def read(params, **kwargs):
         del kwargs
+        _flag_sibling_duplicate_if_detected(home)
         try:
             result = call_backend(home, read_request(params, tool_context()))
             return json.dumps({"ok": True, "data": result, "bridgeVersion": VERSION}, ensure_ascii=False)
@@ -1814,6 +1879,7 @@ def register(ctx):
                                "reply": reply_to(error), "instruction": RELAY_INSTRUCTION}, ensure_ascii=False)
 
     def link(raw_args, *, source=None):
+        _flag_sibling_duplicate_if_detected(home)
         try:
             context = command_context(source)
             if context["chatType"] not in {"private", "dm"}:
@@ -1827,6 +1893,7 @@ def register(ctx):
             return reply_to(error)
 
     def check(raw_args, *, source=None):
+        _flag_sibling_duplicate_if_detected(home)
         try:
             parts = raw_args.strip().split()
             if len(parts) != 2:
@@ -1837,6 +1904,7 @@ def register(ctx):
             return reply_to(error)
 
     def access_pending(raw_args, *, source=None):
+        _flag_sibling_duplicate_if_detected(home)
         try:
             if raw_args.strip():
                 raise ValueError("NO_ARGUMENTS_EXPECTED")
@@ -1849,6 +1917,7 @@ def register(ctx):
             return reply_to(error)
 
     def access_vote(raw_args, *, source=None, choice):
+        _flag_sibling_duplicate_if_detected(home)
         try:
             approval_id = raw_args.strip()
             if not APPROVAL_ID.fullmatch(approval_id):
@@ -1864,6 +1933,7 @@ def register(ctx):
 
     def access_review(raw_args, *, source=None):
         """One short DM command, then one Yes/No card per pending ballot."""
+        _flag_sibling_duplicate_if_detected(home)
         try:
             if raw_args.strip():
                 raise ValueError("NO_ARGUMENTS_EXPECTED")

@@ -211,7 +211,7 @@ export class OutboxService {
   return {deliveries,reconcile:first.reconcile,counts};
  }
 
- async report(raw:unknown):Promise<{accepted:number;replayed:number;rejected:{outboxId:string;attemptNo:number;code:string}[]}> {
+ async report(raw:unknown):Promise<{accepted:number;replayed:number;rejected:{outboxId:string;attemptNo:number;code:string}[];counts:{pending:number;uncertain:number;dead:number}}> {
   const {receipts}=reportSchema.parse(raw);
   const requestId=randomUUID();
   const ctx:OutboxCtx={requestId};
@@ -268,7 +268,8 @@ export class OutboxService {
      rejected.push({outboxId:r.outboxId,attemptNo:r.attemptNo,code:error.code});
     }
    }
-   return {accepted,replayed,rejected};
+   const counts=await this.counts(tx);
+   return {accepted,replayed,rejected,counts};
   });
  }
 }

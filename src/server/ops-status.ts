@@ -528,6 +528,8 @@ function evaluatePluginProfile(
   const evidenceObservedAt = asIso(p.evidenceObservedAt);
   const receiptGatewayPid = asPosInt(p.gatewayPid);
   const receiptGatewayStartTime = asNonNegInt(p.gatewayStartTime);
+  const diskScanVerified = p.diskScanVerified === true;
+  const diskCopyCount = asNonNegInt(p.diskCopyCount);
   const versionMismatch = Boolean(loadedVersion && expectedVersion && loadedVersion !== expectedVersion);
   const reasons: string[] = [];
 
@@ -612,22 +614,38 @@ function evaluatePluginProfile(
       ? { ok: true, missing: false, skewed: false, stale: false }
       : checkEvidenceClock(evidenceObservedAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds);
 
+    const diskMultiCopy = diskCopyCount !== null && diskCopyCount >= 2;
+    const diskReceiptMismatch =
+      verificationMethod === 'runtime_receipt' &&
+      Boolean(diskVersion && loadedVersion && diskVersion !== loadedVersion);
+
     if (versionMismatch) {
       effectiveStatus = 'warn';
       const splitNote = diskVersion && diskVersion === expectedVersion ? ` (trên đĩa vẫn là ${diskVersion})` : '';
       reasons.push(`Hồ sơ ${profile}: plugin ${pluginName} đang nạp bản ${loadedVersion}, lệch bản kỳ vọng ${expectedVersion}${splitNote}.`);
     }
-    if (duplicateDetected) {
+    if (duplicateDetected || diskMultiCopy) {
       effectiveStatus = 'warn';
-      reasons.push(`Hồ sơ ${profile}: phát hiện bản sao trùng tên của ${pluginName} trong vùng quét runtime.`);
+      reasons.push(
+        diskMultiCopy
+          ? `Hồ sơ ${profile}: phát hiện ${diskCopyCount} bản ${pluginName} trong vùng quét plugin trên đĩa.`
+          : `Hồ sơ ${profile}: phát hiện bản sao trùng tên của ${pluginName} trong vùng quét runtime.`,
+      );
     }
-    if (!versionMismatch && !duplicateDetected) {
+    if (diskReceiptMismatch) {
+      effectiveStatus = 'warn';
+      reasons.push(`Hồ sơ ${profile}: phiên bản ${pluginName} trên đĩa (${diskVersion}) khác biên nhận runtime (${loadedVersion}).`);
+    }
+    if (!versionMismatch && !duplicateDetected && !diskMultiCopy && !diskReceiptMismatch) {
       if (!expectedVersion) {
         effectiveStatus = 'unmeasured';
         reasons.push(`Hồ sơ ${profile}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`);
       } else if (!runtimeVerified || !loadedVersion) {
         effectiveStatus = 'unmeasured';
         reasons.push(`Hồ sơ ${profile}: chưa đo được phiên bản đang nạp thực tế trong runtime (${verificationMethod ?? 'none'}; SHA đĩa và /api/health không đủ).`);
+      } else if (verificationMethod === 'runtime_receipt' && (!diskScanVerified || diskCopyCount !== 1 || diskVersion !== loadedVersion)) {
+        effectiveStatus = 'unmeasured';
+        reasons.push(`Hồ sơ ${profile}: biên nhận runtime thiếu bằng chứng quét đĩa độc lập xác nhận duy nhất 1 bản ${pluginName} khớp phiên bản — chưa đo.`);
       } else if (ev.missing) {
         effectiveStatus = 'unmeasured';
         reasons.push(`Hồ sơ ${profile}: bằng chứng plugin runtime thiếu mốc observedAt do runtime sinh — chưa đo.`);

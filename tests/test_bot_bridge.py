@@ -1965,12 +1965,14 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             self.assertRegex(status['observedAt'],ISO)
             self.assertEqual((status['pendingCount'],status['uncertainCount'],status['deadCount']),(2,0,1))
 
-    def test_n3_outbox_status_tracks_pass_deltas_and_never_fabricates_zeros_on_errors(self):
-        # 1) Delivery failure (403 -> failed_permanent) increments deadCount; uncertain send increments uncertainCount.
+    def test_n3_outbox_status_uses_post_report_backend_counts_and_never_fabricates_zeros(self):
+        # 1) Active delivery pass uses authoritative backend counts returned by /api/bridge/outbox/receipts (not worker guesswork).
         with profile_home(**HOOK_ON) as home:
             item_dead=delivery(OUTBOX_A,LEASE_A)
             item_unc=delivery(OUTBOX_B,LEASE_B)
-            backend=FakeBackend(pulls=[{'deliveries':[item_dead,item_unc],'reconcile':[],'counts':{'pending':1,'uncertain':0,'dead':0}}])
+            backend=FakeBackend(
+                pulls=[{'deliveries':[item_dead,item_unc],'reconcile':[],'counts':{'pending':1,'uncertain':0,'dead':0}}],
+                report=lambda receipts:{'accepted':len(receipts),'replayed':0,'rejected':[],'counts':{'pending':1,'uncertain':1,'dead':1}})
             calls=iter([bridge.SendRejected('TELEGRAM_REFUSED'),TimeoutError('lost')])
             def fake_send(*_args):
                 raise next(calls)
@@ -1980,16 +1982,51 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             status=json.loads((home/'runtime/libetech-ai-os/outbox-status.json').read_text(encoding='utf-8'))
             self.assertEqual((status['pendingCount'],status['uncertainCount'],status['deadCount']),(1,1,1))
 
-            # Reconcile settles an uncertain row as delivered -> decrements uncertainCount cleanly.
+            # Reconcile pass uses post-reconcile backend counts returned by /api/bridge/outbox/receipts.
             journal=bridge.SendJournal(home)
             journal.sending(OUTBOX_C,1,LEASE_C)
             journal.sent(OUTBOX_C,1,'999')
-            backend2=FakeBackend(pulls=[{'deliveries':[],'reconcile':[{'outboxId':OUTBOX_C,'attemptNo':1}],'counts':{'pending':0,'uncertain':1,'dead':0}}])
+            backend2=FakeBackend(
+                pulls=[{'deliveries':[],'reconcile':[{'outboxId':OUTBOX_C,'attemptNo':1}],'counts':{'pending':0,'uncertain':1,'dead':0}}],
+                report=lambda receipts:{'accepted':len(receipts),'replayed':0,'rejected':[],'counts':{'pending':0,'uncertain':0,'dead':0}})
             with patch.object(bridge,'call_backend',side_effect=backend2):
                 summary2=bridge.drain_outbox(home,lambda *_a:1000,journal,write_status=True)
             self.assertTrue(summary2['ok'])
             status2=json.loads((home/'runtime/libetech-ai-os/outbox-status.json').read_text(encoding='utf-8'))
             self.assertEqual((status2['pendingCount'],status2['uncertainCount'],status2['deadCount']),(0,0,0))
+
+        # 1b) S2 (Codex P1-2): 6th failed_retryable attempt transitions to dead on backend; worker writes backend's exact counts (dead=1, pending=0),
+        #     and if /api/bridge/outbox/receipts omits `counts`, worker MUST NOT write fake pending=1/dead=0.
+        with profile_home(**HOOK_ON) as home:
+            item6=delivery(OUTBOX_A,LEASE_A,attempt=6)
+            no_counts_report=FakeBackend(pulls=[{'deliveries':[item6],'reconcile':[],'counts':{'pending':0,'uncertain':0,'dead':0}}])
+            with patch.object(bridge,'call_backend',side_effect=no_counts_report):
+                res_no_counts=bridge.drain_outbox(home,raising(ConnectionRefusedError('refused')),bridge.SendJournal(home),write_status=True)
+            self.assertTrue(res_no_counts['ok'])
+            self.assertFalse((home/'runtime/libetech-ai-os/outbox-status.json').exists())
+
+        with profile_home(**HOOK_ON) as home:
+            item6=delivery(OUTBOX_A,LEASE_A,attempt=6)
+            real_counts_report=FakeBackend(
+                pulls=[{'deliveries':[item6],'reconcile':[],'counts':{'pending':0,'uncertain':0,'dead':0}}],
+                report=lambda receipts:{'accepted':len(receipts),'replayed':0,'rejected':[],'counts':{'pending':0,'uncertain':0,'dead':1}})
+            with patch.object(bridge,'call_backend',side_effect=real_counts_report):
+                res6=bridge.drain_outbox(home,raising(ConnectionRefusedError('refused')),bridge.SendJournal(home),write_status=True)
+            self.assertTrue(res6['ok'])
+            st6=json.loads((home/'runtime/libetech-ai-os/outbox-status.json').read_text(encoding='utf-8'))
+            self.assertEqual((st6['pendingCount'],st6['uncertainCount'],st6['deadCount']),(0,0,1))
+
+        # 1c) S2 normal retry attempt 2: backend reports pending=1, dead=0 -> worker writes pending=1, dead=0.
+        with profile_home(**HOOK_ON) as home:
+            item2=delivery(OUTBOX_A,LEASE_A,attempt=2)
+            retry_report=FakeBackend(
+                pulls=[{'deliveries':[item2],'reconcile':[],'counts':{'pending':0,'uncertain':0,'dead':0}}],
+                report=lambda receipts:{'accepted':len(receipts),'replayed':0,'rejected':[],'counts':{'pending':1,'uncertain':0,'dead':0}})
+            with patch.object(bridge,'call_backend',side_effect=retry_report):
+                res2=bridge.drain_outbox(home,raising(ConnectionRefusedError('refused')),bridge.SendJournal(home),write_status=True)
+            self.assertTrue(res2['ok'])
+            st2=json.loads((home/'runtime/libetech-ai-os/outbox-status.json').read_text(encoding='utf-8'))
+            self.assertEqual((st2['pendingCount'],st2['uncertainCount'],st2['deadCount']),(1,0,0))
 
         # 2) Failed pass -> MUST NOT write or refresh outbox-status.json (let prior file expire to unmeasured).
         with profile_home(**HOOK_ON) as home:
@@ -2032,3 +2069,45 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             self.assertTrue(status_path.is_symlink())
             self.assertEqual(decoy.read_text(encoding='utf-8'),'{}')
             self.assertTrue(any('outbox status not written' in line for line in logs.output))
+
+    def test_s1b_sys_modules_detects_sibling_old_bridge_on_register_and_on_handler_or_hook(self):
+        import types
+        old_mod=types.ModuleType('hermes_plugin_old_032')
+        old_mod.__file__='/tmp/hermes-old-032/libetech-ai-os-bridge/__init__.py'
+        old_mod.VERSION='0.3.2'
+        old_mod.PULL_PATH=bridge.PULL_PATH
+        old_mod.INTAKE_PATH=bridge.INTAKE_PATH
+        old_mod.register=lambda _ctx:None
+
+        # Case A: old 0.3.2 already loaded in sys.modules BEFORE 0.3.7 register(ctx) -> caught at register()!
+        with profile_home(**HOOK_ON) as home,patch.dict(sys.modules,{'hermes_plugin_old_032':old_mod}):
+            registered,_=register_with(home,register_hook=True)
+            self.assertEqual(len(registered),7)
+            receipt=json.loads((home/'runtime/libetech-ai-os/plugin-runtime.json').read_text(encoding='utf-8'))
+            self.assertTrue(all(p['duplicateDetected'] is True for p in receipt['profiles']))
+            self.assertIn('0.3.2',{p['loadedVersion'] for p in receipt['profiles']})
+
+        # Case B: old 0.3.2 loaded AFTER 0.3.7 register(ctx) -> caught on handler OR hook invocation!
+        with profile_home(**HOOK_ON) as home:
+            registered,hooks=register_with(home,register_hook=True)
+            receipt_path=home/'runtime/libetech-ai-os/plugin-runtime.json'
+            before=json.loads(receipt_path.read_text(encoding='utf-8'))
+            self.assertEqual([p['duplicateDetected'] for p in before['profiles']],[False])
+            (_,hook),=hooks
+            with patch.dict(sys.modules,{'hermes_plugin_old_032':old_mod}):
+                self.assertIsNone(asyncio.run(hook(event=tg_event('tin nháp',source=dict(chat_id='-100999999')))))
+            after=json.loads(receipt_path.read_text(encoding='utf-8'))
+            self.assertTrue(all(p['duplicateDetected'] is True for p in after['profiles']))
+            self.assertIn('0.3.2',{p['loadedVersion'] for p in after['profiles']})
+
+        # Case C: handler invocation also flags sibling without breaking handler reply!
+        with profile_home(**HOOK_ON) as home:
+            registered,_=register_with(home)
+            handlers={name:kwargs['handler'] for name,kwargs in registered}
+            receipt_path=home/'runtime/libetech-ai-os/plugin-runtime.json'
+            self.assertEqual([p['duplicateDetected'] for p in json.loads(receipt_path.read_text())['profiles']],[False])
+            with patch.dict(sys.modules,{'hermes_plugin_old_032':old_mod}):
+                reply=handlers['libetech-check']('bad-args',source=SimpleNamespace(**DM))
+            self.assertEqual(reply,bridge.reply_for('USE_CODE_AND_FULL_SHA'))
+            after=json.loads(receipt_path.read_text(encoding='utf-8'))
+            self.assertTrue(all(p['duplicateDetected'] is True for p in after['profiles']))

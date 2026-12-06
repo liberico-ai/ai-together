@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -58,6 +58,8 @@ export type OpsCollectorConfig = {
   backupDir?: string;
   backupVerifyReceiptFile?: string;
   pluginDiskManifestPath?: string;
+  /** Directories scanned independently on disk for duplicate/mismatched plugin copies (S1; defaults to the two measured d1-ai1 Hermes plugin dirs when verifying runtime_receipt). */
+  pluginScanDirs?: string[];
   /** Cap (bytes) for streaming SHA-256 verification of latest backup archive (default: 512 MiB; operator-configurable via OPS_BACKUP_MAX_HASH_BYTES). */
   maxBackupHashBytes?: number;
 };
@@ -76,6 +78,23 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const MAX_JSON_FILE_BYTES = 256 * 1024;
 export const DEFAULT_MAX_BACKUP_HASH_BYTES = 512 * 1024 * 1024;
 const MAX_ALLOWED_BACKUP_HASH_BYTES = 64 * 1024 * 1024 * 1024;
+export const DEFAULT_PLUGIN_SCAN_DIRS = [
+  '/home/iptech/.hermes/hermes-agent/plugins',
+  '/home/iptech/.hermes/profiles/libetech/plugins',
+] as const;
+const PLUGIN_MANIFEST_FILENAMES = ['plugin.yaml', 'plugin.yml', 'plugin.json'] as const;
+const SKIPPED_PLUGIN_DIRS = new Set([
+  '.claude-plugin',
+  '.codex-plugin',
+  '.cursor-plugin',
+  '.devin-plugin',
+  '.kimi-plugin',
+]);
+const YAML_LEADING_INDICATORS = new Set(['>', '&', '*', '!', '[', ']', '{', '}', ',', '#', '%', '@', '`', '|']);
+const YAML_NULL_LITERALS = new Set(['~', 'null']);
+const YAML_BOOL_LITERALS = new Set(['true', 'false']);
+const PLUGIN_INIT_VERSION_RE = /^VERSION\s*=\s*(['"])([^'"]+)\1\s*(?:#.*)?$/;
+const MAX_PLUGIN_SCAN_DEPTH = 2;
 
 /**
  * Single authoritative source of collector expectations & paths (`ops-observe.env`).
@@ -110,6 +129,11 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
       ? parsedMaxHash
       : DEFAULT_MAX_BACKUP_HASH_BYTES;
 
+  const rawScanDirs = env.OPS_PLUGIN_SCAN_DIRS?.trim();
+  const pluginScanDirs = rawScanDirs
+    ? rawScanDirs.split(/[:,]/).map(s => s.trim()).filter(Boolean)
+    : undefined;
+
   return {
     gatewayUnit: env.OPS_GATEWAY_UNIT?.trim() || 'hermes-gateway.service',
     outboxUnit: env.OPS_OUTBOX_UNIT?.trim() || 'libetech-ai-os-outbox',
@@ -125,6 +149,7 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
     backupDir: env.OPS_BACKUP_DIR?.trim() || undefined,
     backupVerifyReceiptFile: env.OPS_BACKUP_VERIFY_RECEIPT?.trim() || undefined,
     pluginDiskManifestPath: env.OPS_PLUGIN_DISK_MANIFEST?.trim() || undefined,
+    pluginScanDirs: pluginScanDirs?.length ? pluginScanDirs : undefined,
     maxBackupHashBytes,
   };
 }
@@ -237,6 +262,309 @@ async function readDiskPluginVersion(manifestPath?: string): Promise<string | nu
   } catch {
     return null;
   }
+}
+
+const YAML_INVALID = Symbol('YAML_INVALID');
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function unquoteStrictYamlScalar(raw: string, strictKey: 'name' | 'version'): string | null | typeof YAML_INVALID {
+  if (!raw) return YAML_INVALID;
+  if (raw[0] === '"') {
+    let out = '';
+    for (let i = 1; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === '\\') return YAML_INVALID; // reject escape sequences in strict name/version (matches preflight.py)
+      if (ch === '"') {
+        const trailing = raw.slice(i + 1).trim();
+        if (trailing && !trailing.startsWith('#')) return YAML_INVALID;
+        if (hasControlChars(out)) return YAML_INVALID;
+        if (strictKey === 'version') return out === '' ? null : out;
+        return out.trim() ? out : YAML_INVALID;
+      }
+      out += ch;
+    }
+    return YAML_INVALID;
+  }
+  if (raw[0] === "'") {
+    let out = '';
+    for (let i = 1; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === "'") {
+        if (raw[i + 1] === "'") {
+          out += "'";
+          i += 1;
+          continue;
+        }
+        const trailing = raw.slice(i + 1).trim();
+        if (trailing && !trailing.startsWith('#')) return YAML_INVALID;
+        if (hasControlChars(out)) return YAML_INVALID;
+        if (strictKey === 'version') return out === '' ? null : out;
+        return out.trim() ? out : YAML_INVALID;
+      }
+      out += ch;
+    }
+    return YAML_INVALID;
+  }
+  const commentIdx = raw.search(/\s+#/);
+  const val = (commentIdx >= 0 ? raw.slice(0, commentIdx) : raw).trimEnd();
+  if (!val || YAML_LEADING_INDICATORS.has(val[0])) return YAML_INVALID;
+  if (val === '-' || val === '?' || val === ':' || /^[-?:][ \t]/.test(val)) return YAML_INVALID;
+  if (val.includes(': ') || val.includes(':\t') || val.endsWith(':')) return YAML_INVALID;
+  if (hasControlChars(val)) return YAML_INVALID;
+  const low = val.toLowerCase();
+  if (YAML_NULL_LITERALS.has(low)) return strictKey === 'version' ? null : YAML_INVALID;
+  if (YAML_BOOL_LITERALS.has(low)) return strictKey === 'version' ? val : YAML_INVALID;
+  return val;
+}
+
+/** Fail-closed top-level plain-scalar YAML parser matching deploy/preflight.py for plugin `name` & `version`. */
+function parseSimpleYamlManifest(text: string): { ok: true; name: string; version: string | null } | { ok: false; reason: string } {
+  const clean = text.startsWith('\ufeff') ? text.slice(1) : text;
+  const values: { name?: string; version?: string | null } = {};
+  const seenStrict = new Set<string>();
+  let prevStrict: 'name' | 'version' | null = null;
+  const lines = clean.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const stripped = raw.trim();
+    if (!stripped || stripped.startsWith('#')) continue;
+    if (stripped === '---' || stripped === '...') {
+      prevStrict = null;
+      continue;
+    }
+    if (raw[0] === ' ' || raw[0] === '\t') {
+      if (prevStrict !== null) return { ok: false, reason: `unexpected indented continuation after '${prevStrict}'` };
+      continue;
+    }
+    if (raw[0] === '-') {
+      prevStrict = null;
+      continue;
+    }
+    prevStrict = null;
+    if (raw.startsWith('<<:') || raw.startsWith('<< ') || raw.startsWith('? ') || raw === '?' || /^[&!*{\[]/.test(raw)) {
+      return { ok: false, reason: 'unsupported top-level YAML syntax' };
+    }
+    if (/^"[^"]*\\[^"]*"\s*:/.test(raw)) {
+      return { ok: false, reason: 'escaped double-quoted top-level key not allowed' };
+    }
+    if (/^(?:"(?:name|version)"|'(?:name|version)')\s*:[^ \t]/.test(raw)) {
+      return { ok: false, reason: 'quoted key must be followed by whitespace' };
+    }
+    let key: string | null = null;
+    let rest = '';
+    const quotedKey = raw.match(/^(?:"(name|version)"|'(name|version)')\s*:(?:[ \t]+(.*)|\s*)$/);
+    if (quotedKey) {
+      key = quotedKey[1] || quotedKey[2];
+      rest = quotedKey[3] ?? '';
+    } else {
+      const colon = raw.indexOf(':');
+      if (colon < 0) continue;
+      const cand = raw.slice(0, colon).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(cand)) continue;
+      key = cand;
+      rest = raw.slice(colon + 1);
+    }
+    if (key !== 'name' && key !== 'version') continue;
+    prevStrict = key;
+    if (seenStrict.has(key)) return { ok: false, reason: `duplicate top-level key '${key}'` };
+    seenStrict.add(key);
+    const val = rest.trim();
+    if (!val || val.startsWith('#')) {
+      if (key === 'version') {
+        values.version = null;
+        continue;
+      }
+      return { ok: false, reason: `missing scalar for '${key}'` };
+    }
+    const parsed = unquoteStrictYamlScalar(val, key);
+    if (parsed === YAML_INVALID) return { ok: false, reason: `invalid scalar for '${key}'` };
+    if (key === 'name') {
+      if (typeof parsed !== 'string' || !parsed.trim()) return { ok: false, reason: 'missing plugin name' };
+      values.name = parsed;
+    } else {
+      values.version = parsed;
+    }
+  }
+  if (!values.name) return { ok: false, reason: 'missing top-level name' };
+  return { ok: true, name: values.name, version: values.version ?? null };
+}
+
+async function parsePluginManifestFile(
+  filePath: string,
+): Promise<{ ok: true; name: string; version: string | null } | { ok: false; reason: string }> {
+  try {
+    const st = await stat(filePath);
+    if (!st.isFile() || st.size > 65536) return { ok: false, reason: 'manifest unreadable or oversized' };
+    const text = await readFile(filePath, 'utf8');
+    if (filePath.endsWith('.json')) {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, reason: 'plugin.json must be a JSON object' };
+      }
+      const obj = parsed as Record<string, unknown>;
+      const name = typeof obj.name === 'string' && obj.name.trim() && !hasControlChars(obj.name) ? obj.name.trim() : null;
+      if (!name) return { ok: false, reason: 'plugin.json missing plain name' };
+      const version =
+        obj.version === undefined || obj.version === null || obj.version === ''
+          ? null
+          : typeof obj.version === 'string' && !hasControlChars(obj.version)
+            ? obj.version.trim()
+            : null;
+      if (obj.version !== undefined && obj.version !== null && obj.version !== '' && version === null) {
+        return { ok: false, reason: 'plugin.json has non-string version' };
+      }
+      return { ok: true, name, version };
+    }
+    return parseSimpleYamlManifest(text);
+  } catch {
+    return { ok: false, reason: 'cannot read plugin manifest' };
+  }
+}
+
+async function readPluginInitVersion(dirPath: string): Promise<string | null> {
+  const initPath = path.join(dirPath, '__init__.py');
+  try {
+    const st = await stat(initPath);
+    if (!st.isFile() || st.size > 256 * 1024) return null;
+    const text = await readFile(initPath, 'utf8');
+    for (const line of text.split(/\r?\n/)) {
+      const m = line.trim().match(PLUGIN_INIT_VERSION_RE);
+      if (m) return m[2];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isSkippedPluginDir(name: string): boolean {
+  return (name.startsWith('__') && name.endsWith('__')) || SKIPPED_PLUGIN_DIRS.has(name);
+}
+
+export type DiskPluginCopy = {
+  dir: string;
+  realpath: string;
+  version: string | null;
+  initVersion: string | null;
+};
+
+export type PluginDiskScanResult = {
+  ok: boolean;
+  copies: DiskPluginCopy[];
+  errors: string[];
+};
+
+/**
+ * Independent fail-closed disk scan matching Hermes discovery (`hermes_cli/plugins_discovery.py` + `deploy/preflight.py`):
+ * scans depth 1–2 under each configured plugin directory, inspects `plugin.yaml`/`plugin.yml`/`plugin.json`,
+ * never descends into a directory that already holds a manifest, and deduplicates copies by canonical realpath.
+ */
+export async function scanPluginDirsForBridge(
+  scanDirs: readonly string[],
+  pluginName: string,
+): Promise<PluginDiskScanResult> {
+  const errors: string[] = [];
+  const copiesByRealpath = new Map<string, DiskPluginCopy>();
+
+  const walk = async (current: string, depth: number, ancestors: Set<string>): Promise<void> => {
+    if (depth >= MAX_PLUGIN_SCAN_DEPTH) return;
+    let names: string[];
+    try {
+      names = (await readdir(current)).sort();
+    } catch {
+      errors.push(`cannot list plugin scan directory: ${path.basename(current)}`);
+      return;
+    }
+    for (const name of names) {
+      if (isSkippedPluginDir(name)) continue;
+      const child = path.join(current, name);
+      let st;
+      try {
+        st = await stat(child);
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EACCES' || code === 'EPERM') {
+          errors.push(`cannot access plugin directory entry: ${name}`);
+        }
+        continue;
+      }
+      if (!st.isDirectory()) continue;
+      const nodeId = `${st.dev}:${st.ino}`;
+      if (ancestors.has(nodeId)) continue;
+
+      let childEntries: string[];
+      try {
+        childEntries = await readdir(child);
+      } catch {
+        errors.push(`cannot list plugin directory: ${name}`);
+        continue;
+      }
+      const manifests = PLUGIN_MANIFEST_FILENAMES.filter(mf => childEntries.includes(mf)).map(mf => path.join(child, mf));
+      if (manifests.length > 0) {
+        let matched = false;
+        let matchedVersion: string | null = null;
+        for (const mfPath of manifests) {
+          const parsed = await parsePluginManifestFile(mfPath);
+          if (!parsed.ok) {
+            errors.push(`invalid plugin manifest in ${name}: ${parsed.reason}`);
+            continue;
+          }
+          if (parsed.name === pluginName) {
+            matched = true;
+            if (matchedVersion === null) matchedVersion = parsed.version;
+          }
+        }
+        if (matched) {
+          const canon = await realpath(child).catch(() => path.resolve(child));
+          const initVersion = await readPluginInitVersion(child);
+          copiesByRealpath.set(canon, {
+            dir: child,
+            realpath: canon,
+            version: matchedVersion,
+            initVersion,
+          });
+        }
+        continue;
+      }
+      if (depth + 1 < MAX_PLUGIN_SCAN_DEPTH) {
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(nodeId);
+        await walk(child, depth + 1, nextAncestors);
+      }
+    }
+  };
+
+  for (const rawDir of scanDirs) {
+    const dir = rawDir.trim();
+    if (!dir) continue;
+    let rootStat;
+    try {
+      rootStat = await stat(dir);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') continue;
+      errors.push(`cannot access plugin scan root: ${path.basename(dir)}`);
+      continue;
+    }
+    if (!rootStat.isDirectory()) {
+      errors.push(`plugin scan root is not a directory: ${path.basename(dir)}`);
+      continue;
+    }
+    await walk(dir, 0, new Set([`${rootStat.dev}:${rootStat.ino}`]));
+  }
+
+  return {
+    ok: errors.length === 0,
+    copies: [...copiesByRealpath.values()],
+    errors,
+  };
 }
 
 export function parseSystemdTimestampToUs(raw: string | undefined): string | null {
@@ -855,6 +1183,49 @@ export async function collectOpsObservations(
             }
           }
 
+          // S1: Independent disk verification across Hermes plugin scan directories (mandatory for runtime_receipt,
+          // and also applied whenever OPS_PLUGIN_SCAN_DIRS is explicitly configured).
+          const mustDiskScan = prof.verificationMethod === 'runtime_receipt' || Boolean(config.pluginScanDirs?.length);
+          let diskScanVerified: boolean | undefined;
+          let diskCopyCount: number | null | undefined;
+          let diskScanFailure: string | null = null;
+          let diskDuplicateReason: string | null = null;
+          let diskVersionMismatchReason: string | null = null;
+          let scannedDiskVersion: string | null = null;
+          if (mustDiskScan) {
+            const scanDirs = config.pluginScanDirs?.length ? config.pluginScanDirs : DEFAULT_PLUGIN_SCAN_DIRS;
+            const scan = await scanPluginDirsForBridge(scanDirs, prof.pluginName);
+            diskScanVerified = false;
+            diskCopyCount = scan.ok ? scan.copies.length : null;
+            if (!scan.ok) {
+              diskScanFailure = `Hồ sơ ${profileName}: lỗi quét thư mục plugin độc lập (${scan.errors[0] ?? 'không đọc được'}) — chưa đo.`;
+            } else if (scan.copies.length >= 2) {
+              const mismatchCopy = scan.copies.find(c => c.version && c.version !== prof.loadedVersion);
+              scannedDiskVersion = mismatchCopy?.version ?? scan.copies[0].version ?? null;
+              diskDuplicateReason = `Hồ sơ ${profileName}: phát hiện ${scan.copies.length} bản ${prof.pluginName} trong các thư mục quét plugin trên đĩa.`;
+            } else if (scan.copies.length === 0) {
+              diskScanFailure = `Hồ sơ ${profileName}: không tìm thấy bản ${prof.pluginName} nào trong các thư mục quét plugin trên đĩa — chưa đo.`;
+            } else {
+              const only = scan.copies[0];
+              scannedDiskVersion = only.version ?? only.initVersion ?? null;
+              if (!only.version || only.version !== prof.loadedVersion) {
+                diskVersionMismatchReason = `Hồ sơ ${profileName}: phiên bản trên đĩa (${only.version ?? 'thiếu'}) khác biên nhận runtime (${prof.loadedVersion ?? 'thiếu'}).`;
+              } else if (only.initVersion && only.initVersion !== prof.loadedVersion) {
+                diskVersionMismatchReason = `Hồ sơ ${profileName}: VERSION trong __init__.py (${only.initVersion}) lệch biên nhận runtime (${prof.loadedVersion}).`;
+              } else if (prof.loadedPath) {
+                const loadedReal = await realpath(prof.loadedPath).catch(() => path.resolve(prof.loadedPath!));
+                if (loadedReal !== only.realpath) {
+                  diskDuplicateReason = `Hồ sơ ${profileName}: đường dẫn nạp trong biên nhận khác với bản ${prof.pluginName} duy nhất trên đĩa.`;
+                } else {
+                  diskScanVerified = true;
+                }
+              } else {
+                diskScanVerified = true;
+              }
+            }
+          }
+
+          const effectiveDuplicate = duplicate || Boolean(diskDuplicateReason);
           const mismatch = Boolean(expectedPluginVersion && prof.loadedVersion && prof.loadedVersion !== expectedPluginVersion);
           const verifiedMethod = ['runtime_probe', 'runtime_log', 'runtime_receipt'].includes(prof.verificationMethod);
           let st: RawObservationStatus = 'unmeasured';
@@ -865,9 +1236,15 @@ export async function collectOpsObservations(
           } else if (mismatch) {
             st = 'warn';
             sum = `Hồ sơ ${profileName}: đang nạp ${prof.loadedVersion}, lệch bản kỳ vọng ${expectedPluginVersion}.`;
-          } else if (duplicate) {
+          } else if (effectiveDuplicate) {
             st = 'warn';
-            sum = `Hồ sơ ${profileName}: phát hiện bản sao plugin trùng tên/khác phiên bản cùng nạp.`;
+            sum = diskDuplicateReason ?? `Hồ sơ ${profileName}: phát hiện bản sao plugin trùng tên/khác phiên bản cùng nạp.`;
+          } else if (diskVersionMismatchReason) {
+            st = 'warn';
+            sum = diskVersionMismatchReason;
+          } else if (diskScanFailure) {
+            st = 'unmeasured';
+            sum = diskScanFailure;
           } else if (!expectedPluginVersion) {
             st = 'unmeasured';
             sum = `Hồ sơ ${profileName}: thiếu cấu hình phiên bản plugin kỳ vọng (OPS_EXPECTED_PLUGIN_VERSION) — chưa đo.`;
@@ -887,14 +1264,18 @@ export async function collectOpsObservations(
             pluginName: prof.pluginName,
             loadedVersion: prof.loadedVersion,
             expectedVersion: expectedPluginVersion,
-            diskVersion: prof.diskVersion ?? (profileName === 'libetech' ? diskVersion : null),
+            diskVersion: scannedDiskVersion ?? prof.diskVersion ?? (profileName === 'libetech' ? diskVersion : null),
             loadedPath: prof.loadedPath ?? null,
             verificationMethod: prof.verificationMethod,
-            duplicateDetected: duplicate,
+            duplicateDetected: effectiveDuplicate,
             evidenceObservedAt: evAt,
           };
           if (prof.gatewayPid !== undefined) plPayload.gatewayPid = prof.gatewayPid;
           if (prof.gatewayStartTime !== undefined) plPayload.gatewayStartTime = prof.gatewayStartTime;
+          if (mustDiskScan) {
+            plPayload.diskScanVerified = diskScanVerified === true;
+            plPayload.diskCopyCount = diskCopyCount ?? null;
+          }
 
           out.push({
             runId,

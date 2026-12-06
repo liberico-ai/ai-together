@@ -1975,7 +1975,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     expect(evSym.isGreen).toBe(false);
   });
 
-  test('N2: PID-bound runtime_receipt stays green >15m while PID+start_time match; fails closed on PID mismatch, start_time mismatch, pre-start observedAt, or duplicates', async () => {
+  test('N2 + S1: PID-bound runtime_receipt requires matching PID+start_time AND independent single-copy disk scan; catches silent 0.3.2 duplicate on disk', async () => {
     const { collectOpsObservations } = await import('../src/server/ops-observer');
     const { evaluateOpsStatus } = await import('../src/server/ops-status');
 
@@ -1984,6 +1984,14 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     const fx = await writeFixtureFiles('v3-n2', now);
     const hermesFile = path.join(tmpDir, 'v3-n2', 'gateway_state.json');
     const plReceiptFile = path.join(tmpDir, 'v3-n2', 'plugin-runtime.json');
+    const bundledPluginsDir = path.join(tmpDir, 'v3-n2', 'hermes-agent-plugins');
+    const userPluginsDir = path.join(tmpDir, 'v3-n2', 'profile-plugins');
+    const bridgeCopyDir = path.join(userPluginsDir, 'libetech-ai-os-bridge');
+    await mkdir(bundledPluginsDir, { recursive: true });
+    await mkdir(bridgeCopyDir, { recursive: true });
+    await writeFile(path.join(bridgeCopyDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.7"\n', 'utf8');
+    await writeFile(path.join(bridgeCopyDir, '__init__.py'), 'VERSION = "0.3.7"\n', 'utf8');
+
     const gwPid = 55100;
     const gwStartTime = 777888;
     // Gateway booted 2 hours ago, plugin loaded 2 hours ago (well past 15-min TTL!)
@@ -1997,7 +2005,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     })), 'utf8');
     await chmod(hermesFile, 0o664);
 
-    const run = async (opts?: { mainPid?: number; startUs?: string | null }) => {
+    const run = async (opts?: { mainPid?: number; startUs?: string | null; scanDirs?: string[] }) => {
       const obs = await collectOpsObservations({
         gatewayUnit: 'hermes-gateway.service',
         outboxUnit: 'libetech-ai-os-outbox',
@@ -2007,6 +2015,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
         remindersExpected: 'disabled',
         hermesGatewayStateFile: hermesFile,
         pluginRuntimeFile: plReceiptFile,
+        pluginScanDirs: opts?.scanDirs ?? [bundledPluginsDir, userPluginsDir],
         outboxStatusFile: fx.obFile,
         backupDir: fx.bkDir,
       }, {
@@ -2032,14 +2041,14 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
       return { obs, ev: evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(dbNowMs + 5_000)) };
     };
 
-    // 1) Receipt 2 hours old with matching PID + start_time -> STILL GREEN (no 15-min expiry while same gateway runs!)
+    // 1) Receipt 2 hours old with matching PID + start_time + single matching 0.3.7 copy on disk -> STILL GREEN!
     await writeFile(plReceiptFile, JSON.stringify({
       observedAt: pluginLoadedAt,
       profiles: [{
         profile: 'libetech',
         pluginName: 'libetech-ai-os-bridge',
         loadedVersion: '0.3.7',
-        loadedPath: '/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge',
+        loadedPath: bridgeCopyDir,
         verificationMethod: 'runtime_receipt',
         duplicateDetected: false,
         observedAt: pluginLoadedAt,
@@ -2052,6 +2061,41 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     expect(ok2h.ev.plugins.effectiveStatus).toBe('ok');
     expect(ok2h.ev.isGreen).toBe(true);
 
+    // 1b) S1 (Codex P1-1): Silent old 0.3.2 copy added in scan dirs while receipt ONLY claims 0.3.7 (duplicateDetected=false) -> WARN, NOT green!
+    const old032Dir = path.join(bundledPluginsDir, 'libetech-ai-os-bridge-0.3.2');
+    await mkdir(old032Dir, { recursive: true });
+    await writeFile(path.join(old032Dir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
+    await writeFile(path.join(old032Dir, '__init__.py'), 'VERSION = "0.3.2"\n', 'utf8');
+    const silentDup = await run();
+    expect(silentDup.ev.plugins.effectiveStatus).toBe('warn');
+    expect(silentDup.ev.plugins.profiles[0].duplicateDetected).toBe(true);
+    expect(silentDup.ev.isGreen).toBe(false);
+    await rm(old032Dir, { recursive: true, force: true });
+
+    // 1c) S1: Single copy on disk has version 0.3.2 while receipt claims 0.3.7 -> WARN, NOT green!
+    await writeFile(path.join(bridgeCopyDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
+    const diskVerMismatch = await run();
+    expect(diskVerMismatch.ev.plugins.effectiveStatus).toBe('warn');
+    expect(diskVerMismatch.ev.isGreen).toBe(false);
+    await writeFile(path.join(bridgeCopyDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.7"\n', 'utf8');
+
+    // 1d) S1: Scan dirs contain 0 copies -> unmeasured, NOT green!
+    const emptyScanDir = path.join(tmpDir, 'v3-n2', 'empty-scan');
+    await mkdir(emptyScanDir, { recursive: true });
+    const zeroCopies = await run({ scanDirs: [emptyScanDir] });
+    expect(zeroCopies.ev.plugins.effectiveStatus).toBe('unmeasured');
+    expect(zeroCopies.ev.isGreen).toBe(false);
+
+    // 1e) S1 evaluator defense-in-depth: runtime_receipt row lacking diskScanVerified/diskCopyCount=1 -> unmeasured, NOT green!
+    const strippedRows = toRows(ok2h.obs, now.toISOString()).map(r =>
+      r.kind === 'plugin_runtime'
+        ? { ...r, payload: { ...r.payload, diskScanVerified: false, diskCopyCount: 0 } }
+        : r,
+    );
+    const strippedEv = evaluateOpsStatus(strippedRows, new Date(dbNowMs + 5_000));
+    expect(strippedEv.plugins.effectiveStatus).toBe('unmeasured');
+    expect(strippedEv.isGreen).toBe(false);
+
     // 2) Different PID (gateway restarted without reloading plugin) -> unmeasured, NOT green
     await writeFile(plReceiptFile, JSON.stringify({
       observedAt: pluginLoadedAt,
@@ -2059,7 +2103,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
         profile: 'libetech',
         pluginName: 'libetech-ai-os-bridge',
         loadedVersion: '0.3.7',
-        loadedPath: '/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge',
+        loadedPath: bridgeCopyDir,
         verificationMethod: 'runtime_receipt',
         duplicateDetected: false,
         observedAt: pluginLoadedAt,
@@ -2079,7 +2123,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
         profile: 'libetech',
         pluginName: 'libetech-ai-os-bridge',
         loadedVersion: '0.3.7',
-        loadedPath: '/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge',
+        loadedPath: bridgeCopyDir,
         verificationMethod: 'runtime_receipt',
         duplicateDetected: false,
         observedAt: pluginLoadedAt,
@@ -2100,7 +2144,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
         profile: 'libetech',
         pluginName: 'libetech-ai-os-bridge',
         loadedVersion: '0.3.7',
-        loadedPath: '/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge',
+        loadedPath: bridgeCopyDir,
         verificationMethod: 'runtime_receipt',
         duplicateDetected: false,
         observedAt: beforeBoot,
@@ -2119,7 +2163,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
         profile: 'libetech',
         pluginName: 'libetech-ai-os-bridge',
         loadedVersion: '0.3.7',
-        loadedPath: '/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge',
+        loadedPath: bridgeCopyDir,
         verificationMethod: 'runtime_receipt',
         duplicateDetected: false,
         observedAt: pluginLoadedAt,
@@ -2150,7 +2194,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
           profile: 'libetech',
           pluginName: 'libetech-ai-os-bridge',
           loadedVersion: '0.3.7',
-          loadedPath: '/home/iptech/.hermes/profiles/libetech/plugins/libetech-ai-os-bridge',
+          loadedPath: bridgeCopyDir,
           verificationMethod: 'runtime_receipt',
           duplicateDetected: true,
           observedAt: pluginLoadedAt,
@@ -2167,18 +2211,25 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     expect(dup.ev.isGreen).toBe(false);
   });
 
-  test('V3 fake-server end-to-end on PG16: real bot-plugin 0.3.7 register(ctx) + --once + Hermes gateway_state.json -> GREEN; every failure case -> NOT green', async () => {
+  test('V3 fake-server end-to-end on PG16: real bot-plugin 0.3.7 register(ctx) + --once + Hermes gateway_state.json -> GREEN; every failure case (incl. S1/S2) -> NOT green', async () => {
     const { buildOpsCollectorConfigFromEnv, collectOpsObservations, writeOpsObservations } = await import('../src/server/ops-observer');
     const { OpsStatusService } = await import('../src/server/ops-status');
 
     const py = process.env.PYTHON || 'python3';
     const fakeRoot = path.join(tmpDir, 'v3-fake-server');
     const hermesHome = path.join(fakeRoot, 'hermes');
+    const bundledPluginsDir = path.join(hermesHome, 'hermes-agent', 'plugins');
     const profileHome = path.join(hermesHome, 'profiles', 'libetech');
+    const userPluginsDir = path.join(profileHome, 'plugins');
+    const installedPluginDir = path.join(userPluginsDir, 'libetech-ai-os-bridge');
     const runtimeDir = path.join(profileHome, 'runtime', 'libetech-ai-os');
     const bkDir = path.join(fakeRoot, 'backups');
+    await mkdir(bundledPluginsDir, { recursive: true });
+    await mkdir(installedPluginDir, { recursive: true });
     await mkdir(runtimeDir, { recursive: true });
     await mkdir(bkDir, { recursive: true });
+    await writeFile(path.join(installedPluginDir, 'plugin.yaml'), await readFile(path.join(process.cwd(), 'bot-plugin', 'plugin.yaml'), 'utf8'), 'utf8');
+    await writeFile(path.join(installedPluginDir, '__init__.py'), await readFile(path.join(process.cwd(), 'bot-plugin', '__init__.py'), 'utf8'), 'utf8');
     await writeFile(path.join(profileHome, '.env'), 'TELEGRAM_BOT_TOKEN="123456:' + 'a'.repeat(24) + '"\n', 'utf8');
     await chmod(path.join(profileHome, '.env'), 0o600);
     await writeFile(path.join(runtimeDir, 'intake.json'), JSON.stringify({ key: 'synthetic-intake-key-' + 'k'.repeat(40), hookEnabled: false, chats: ['-1001234567890'] }), 'utf8');
@@ -2191,7 +2242,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     const bkSha = createHash('sha256').update(bkBytes).digest('hex');
     await writeFile(bkArchive + '.sha256', `${bkSha}  libetech-20261205.dump\n`, 'utf8');
 
-    const pluginInit = path.join(process.cwd(), 'bot-plugin', '__init__.py');
+    const pluginInit = path.join(installedPluginDir, '__init__.py');
     const runPy = (script: string, extraEnv: Record<string, string> = {}) => {
       const stdout = execFileSync(py, ['-c', script], {
         encoding: 'utf8',
@@ -2265,8 +2316,9 @@ print(json.dumps(summary))
         OPS_REMINDERS_EXPECTED: 'disabled',
         OPS_HERMES_GATEWAY_STATE_FILE: hermesStatePath,
         OPS_PLUGIN_RUNTIME_FILE: pluginRuntimePath,
+        OPS_PLUGIN_SCAN_DIRS: `${bundledPluginsDir}:${userPluginsDir}`,
         OPS_OUTBOX_STATUS_FILE: outboxStatusPath,
-        OPS_PLUGIN_DISK_MANIFEST: path.join(process.cwd(), 'bot-plugin', 'plugin.yaml'),
+        OPS_PLUGIN_DISK_MANIFEST: path.join(installedPluginDir, 'plugin.yaml'),
         OPS_BACKUP_DIR: bkDir,
       });
       const obs = await collectOpsObservations(cfg, {
@@ -2393,7 +2445,18 @@ with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERME
     print(json.dumps(bridge.outbox_worker_once(home)))
 `);
 
-    // Negative 7: Duplicate plugin copy (0.3.2 alongside 0.3.7) in same PID -> NOT green (warn, duplicateDetected: true)
+    // Negative 7 (S1 / Codex P1-1): Silent old 0.3.2 copy dropped into bundled scan dir while plugin-runtime.json ONLY claims 0.3.7 (duplicateDetected=false) -> NOT green!
+    const stray032Dir = path.join(bundledPluginsDir, 'libetech-ai-os-bridge-0.3.2');
+    await mkdir(stray032Dir, { recursive: true });
+    await writeFile(path.join(stray032Dir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
+    await writeFile(path.join(stray032Dir, '__init__.py'), 'VERSION = "0.3.2"\n', 'utf8');
+    const silentDupSnap = await runPipelineOnPg16();
+    expect(silentDupSnap.isGreen).toBe(false);
+    expect(silentDupSnap.plugins.effectiveStatus).toBe('warn');
+    expect(silentDupSnap.plugins.profiles[0].duplicateDetected).toBe(true);
+    await rm(stray032Dir, { recursive: true, force: true });
+
+    // Negative 8: Duplicate plugin copy (0.3.2 alongside 0.3.7) in same PID -> NOT green (warn, duplicateDetected: true)
     runPy(`
 import importlib.util, json, os
 from pathlib import Path

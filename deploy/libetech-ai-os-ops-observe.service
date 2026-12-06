@@ -5,7 +5,7 @@ After=network-online.target libetech-ai-os.service
 [Service]
 Type=oneshot
 WorkingDirectory=/home/iptech/.local/share/libetech-ai-os/app
-# OPS_OBSERVER_DATABASE_URL (libetech_ops_observer_svc), LIBETECH_TENANT_ID, OPS_HERMES_GATEWAY_STATE_FILE, OPS_PLUGIN_RUNTIME_FILE, OPS_OUTBOX_STATUS_FILE, OPS_EXPECTED_PROFILES, OPS_EXPECTED_PLUGIN_VERSION, OPS_REMINDERS_EXPECTED, OPS_BACKUP_DIR; owner-only 0600 file made by the operator
+# OPS_OBSERVER_DATABASE_URL (libetech_ops_observer_svc), LIBETECH_TENANT_ID, OPS_HERMES_GATEWAY_STATE_FILE, OPS_PLUGIN_RUNTIME_FILE, OPS_PLUGIN_SCAN_DIRS, OPS_OUTBOX_STATUS_FILE, OPS_EXPECTED_PROFILES, OPS_EXPECTED_PLUGIN_VERSION, OPS_REMINDERS_EXPECTED, OPS_BACKUP_DIR; owner-only 0600 file made by the operator (see deploy/ops-observe.env.example)
 EnvironmentFile=/home/iptech/.local/share/libetech-ai-os/config/ops-observe.env
 ExecStart=/home/iptech/.local/share/libetech-ai-os/node/bin/node --import tsx scripts/observe-ops.ts
 TimeoutStartSec=45
