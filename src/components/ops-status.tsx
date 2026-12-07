@@ -421,7 +421,12 @@ export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; 
             <div><dt>Tên tệp</dt><dd><code>{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveName ?? 'chưa đo')}</code></dd></div>
             <div><dt>SHA-256</dt><dd><code className="doc-wrap">{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveSha256 ?? 'chưa có SHA')}</code></dd></div>
             <div><dt>Kích thước / Phục hồi thử</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : `${sizeText(view.backup.sizeBytes)} · ${view.backup.shaVerified === true ? (view.backup.restoreVerified === true ? `Đã khớp SHA · Diễn tập (${view.backup.matchedTables ?? '?'} bảng)` : view.backup.restoreVerified === false ? 'Đã khớp SHA · Diễn tập lỗi' : 'Đã khớp SHA nội dung') : view.backup.shaVerified === false ? 'Lệch hoặc thiếu SHA' : 'Chưa tự băm xác minh (vượt trần / chưa đo)'}`}</dd></div>
-            {!view.backup.stale && !view.backup.missing && (view.backup.restoreReceiptArchiveName || view.backup.restoreReceiptStale) && (view.backup.restoreReceiptMatchesLatest === false || view.backup.restoreReceiptStale || (Boolean(view.backup.restoreReceiptArchiveName) && view.backup.restoreReceiptArchiveName !== view.backup.archiveName)) && (
+            {!view.backup.stale && !view.backup.missing && view.backup.restoreReceiptShaMismatch ? (
+              <div>
+                <dt>Phục hồi thử</dt>
+                <dd>Phục hồi thử: biên nhận lệch SHA</dd>
+              </div>
+            ) : !view.backup.stale && !view.backup.missing && (view.backup.restoreReceiptArchiveName || view.backup.restoreReceiptStale) && (view.backup.restoreReceiptMatchesLatest === false || view.backup.restoreReceiptStale || (Boolean(view.backup.restoreReceiptArchiveName) && view.backup.restoreReceiptArchiveName !== view.backup.archiveName)) && (
               <div>
                 <dt>Phục hồi thử gần nhất</dt>
                 <dd>

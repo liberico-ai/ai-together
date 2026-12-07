@@ -145,6 +145,7 @@ export type BackupCheckView = BaseCheckView & {
   restoreReceiptArchiveName?: string | null;
   restoreReceiptPassed?: boolean | null;
   restoreReceiptMatchesLatest?: boolean;
+  restoreReceiptShaMismatch?: boolean;
   restoreReceiptStale?: boolean;
 };
 
@@ -1056,13 +1057,19 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   const rawRestoreVerified = asBoolean(p.restoreVerified);
   const rawMatchedTables = asNonNegInt(p.matchedTables);
   const restoreReceiptArchiveName = asString(p.restoreReceiptArchiveName);
+  const restoreReceiptShaMismatch =
+    p.restoreReceiptShaMismatch === true ||
+    (restoreReceiptArchiveName !== null &&
+      archiveName !== null &&
+      restoreReceiptArchiveName === archiveName &&
+      p.restoreReceiptMatchesLatest === false);
   const restoreReceiptMatchesLatest =
-    p.restoreReceiptMatchesLatest === false
+    restoreReceiptShaMismatch || p.restoreReceiptMatchesLatest === false
       ? false
       : !restoreReceiptArchiveName || !archiveName || restoreReceiptArchiveName === archiveName;
   const restoreReceiptPassed =
     asBoolean(p.restoreReceiptPassed) ?? (restoreReceiptArchiveName !== null ? rawRestoreVerified : null);
-  // S4: Only attribute restoreVerified/matchedTables to the latest archive when the receipt matches it.
+  // S4 + T1: Only attribute restoreVerified/matchedTables to the latest archive when receipt matches both name and SHA.
   const restoreVerified = restoreReceiptMatchesLatest ? rawRestoreVerified : null;
   const matchedTables = restoreReceiptMatchesLatest ? rawMatchedTables : null;
   const verifyMaxAge = t.backupVerifyMaxAgeSeconds ?? DEFAULT_OPS_THRESHOLDS.backupVerifyMaxAgeSeconds ?? 8 * 24 * 3600;
@@ -1109,12 +1116,15 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   } else if (backupFresh.stale) {
     effectiveStatus = 'warn';
     reasons.push('Bản sao lưu gần nhất đã quá ngưỡng 26 giờ.');
-  } else if (!archiveSha256) {
-    effectiveStatus = 'warn';
-    reasons.push('Bản sao lưu thiếu SHA-256 hợp lệ.');
   } else if (shaVerified === false) {
     effectiveStatus = 'warn';
     reasons.push('SHA-256 thực tế của bản sao lưu không khớp tệp .sha256 đi kèm.');
+  } else if (restoreReceiptShaMismatch) {
+    effectiveStatus = 'warn';
+    reasons.push('Biên nhận phục hồi thử cùng tên nhưng SHA-256 khác bản đang có — bản sao lưu đã thay đổi sau khi phục hồi thử.');
+  } else if (!archiveSha256) {
+    effectiveStatus = 'warn';
+    reasons.push('Bản sao lưu thiếu SHA-256 hợp lệ.');
   } else if (
     restoreVerified === false &&
     restoreReceiptMatchesLatest &&
@@ -1160,6 +1170,7 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     ...(restoreReceiptArchiveName !== null
       ? { restoreReceiptArchiveName, restoreReceiptPassed, restoreReceiptMatchesLatest }
       : {}),
+    ...(restoreReceiptShaMismatch ? { restoreReceiptShaMismatch: true } : {}),
     ...(restoreVerifiedAt !== null ? { restoreReceiptStale } : {}),
   };
 }
