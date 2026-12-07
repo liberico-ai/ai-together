@@ -1386,3 +1386,15 @@ Các sai khác ghi nhận khi đối chiếu trực tiếp mã nguồn `NousRese
   - **Sai khác 3 (phụ thuộc web 0.9.8 cho `outbox-status.json`):** `bot-plugin` `0.3.7` chỉ ghi `outbox-status.json` sau pass `--once` thành công khi `/api/bridge/outbox/pull` trả kèm `counts: { pending, uncertain, dead }` từ CSDL (bổ sung ở 0.9.8, giữ tương thích ngược với mọi client cũ). Nếu cài plugin `0.3.7` trước khi nâng web 0.9.8, worker vẫn gửi/nhận tin bình thường nhưng cố ý không ghi `outbox-status.json` (không bao giờ bịa số `0`).
   - **Phạm vi sao lưu:** dựng job sao lưu CSDL nằm ngoài phạm vi lát V3; mục sao lưu giữ trạng thái **«chưa đo»** trên `d1-ai1` cho tới khi lát backup tạo bản lưu + `.sha256`.
   - **Phương án:** (1) giữ cơ chế đối chiếu hai lớp (`gatewayStartTime` + `ExecMainStartTimestamp`) và fail-closed khi `isolation: host` hoặc thiếu `counts` từ web 0.9.8; (2) nếu `d1-ai1` có kế hoạch bật `plugins.isolation: host`, mở lát riêng đọc thêm PPID/cổng plugin host. Tạm: (1).
+
+---
+
+## V4 — Sao lưu và phục hồi thử định kỳ (`scripts/backup-db.sh`, `scripts/verify-backup.sh`, 07/12/2026)
+
+Các giới hạn phạm vi và điểm cần Chairman quyết định sau lát V4 (GIAO VIỆC 11). Ghi nối cuối tệp để giữ nguyên số dòng các mục trước.
+
+- **OQ-72 — Chưa có bản sao lưu ngoài máy (off-host) trong lát V4: mất đĩa `d1-ai1` là mất cả bản lưu.**
+  - **Thực trạng V4:** job sao lưu hằng ngày (`scripts/backup-db.sh`) và phục hồi thử hằng tuần (`scripts/verify-backup.sh`) chỉ lưu tối đa `7` bản `.dump` + `.sha256` và biên nhận `latest-restore-receipt.json` ngay trên đĩa cục bộ của `d1-ai1` (`/home/iptech/.local/share/libetech-ai-os/backups`). Cơ chế này bảo vệ trước lỗi thao tác, nâng cấp hỏng, hoặc hỏng dữ liệu logic, **không** bảo vệ nếu ổ đĩa hoặc máy chủ `d1-ai1` hỏng hoàn toàn (cả CSDL đang chạy lẫn mọi bản sao lưu cục bộ mất cùng lúc).
+  - **Lý do chưa làm trong V4:** ngoài phạm vi lát V4 (không cài đích lưu ngoài máy, chưa có quyết định về nơi lưu trữ đáp ứng R6 / phân vùng miền dữ liệu, khoá mã hoá bản lưu trước khi rời máy, và chính sách lưu giữ dài hạn).
+  - **Phương án:** (1) chấp nhận tạm thời lưu cục bộ trên `d1-ai1` trong giai đoạn bật V4, mở lát riêng sau V4 cho bản sao ngoài máy có mã hoá đầu-cuối (ví dụ đồng bộ bản đã mã hoá sang máy thứ hai hoặc object storage được duyệt, tách quyền chỉ ghi/không xoá bản cũ); (2) trì hoãn bật tự động tới khi có đích off-host.
+  - **Ai quyết:** Chairman (về đích lưu off-host, mức chấp nhận rủi ro R6 và kỳ hạn lưu giữ) cùng BoM Tech (cơ chế mã hoá và diễn tập phục hồi trên máy sạch khác). Tạm: (1), chưa triển khai off-host trong V4.

@@ -1,0 +1,12 @@
+# Installed disabled. Enable only after measuring disk space, creating 0600 backup.env, and verifying one manual run (docs/RUNBOOK-BACKUP.md).
+[Unit]
+Description=LibeTech AI OS daily PostgreSQL backup at 02:30 local time
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+AccuracySec=1m
+Persistent=true
+Unit=libetech-ai-os-backup.service
+
+[Install]
+WantedBy=timers.target

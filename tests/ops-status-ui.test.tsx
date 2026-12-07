@@ -250,4 +250,95 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     expect(uiSrc).toContain("api<OpsStatusSnapshot>('/api/ops/status'");
     expect(uiSrc).toMatch(/timeoutMs:\s*OPS_REFRESH_TIMEOUT_MS/);
   });
+
+  test('S4: backup card separates prior-archive restore receipt from latest archive and labels >8d stale receipts', () => {
+    const observedAt = '2026-12-07T04:00:00.000Z';
+    const now = new Date('2026-12-07T04:02:00.000Z');
+    const archiveA = 'libetech-ai-os-20261206T023000Z.dump';
+    const archiveB = 'libetech-ai-os-20261207T023000Z.dump';
+
+    const makeRows = (backupPayload: Record<string, unknown>) => [
+      row('gateway', 'hermes-gateway', observedAt, 'ok', { processActive: true, unitState: 'active', connectedProfiles: 20, expectedProfiles: 20, measurementSource: 'gateway_runtime_status', evidenceObservedAt: observedAt }),
+      row('plugin_runtime', 'profile:libetech', observedAt, 'ok', { profile: 'libetech', pluginName: 'libetech-ai-os-bridge', loadedVersion: '0.3.7', expectedVersion: '0.3.7', diskVersion: '0.3.7', verificationMethod: 'runtime_probe', duplicateDetected: false, evidenceObservedAt: observedAt }),
+      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { expectedState: 'disabled', loadState: 'loaded', unitState: 'inactive', timerEnabled: false, enabledTargets: 0, lastRunAt: null, lastExitCode: null }),
+      row('backup', 'libetech-ai-os-postgres', observedAt, 'ok', backupPayload),
+    ];
+
+    // (b1) Receipt is for archive A (passed), latest archive is B -> MUST NOT render "Diễn tập (", MUST render separate row containing A
+    const evDiffArchive = evaluateOpsStatus(
+      makeRows({
+        lastBackupAt: '2026-12-07T02:30:00.000Z',
+        archiveName: archiveB,
+        archiveSha256: 'b'.repeat(64),
+        shaVerified: true,
+        sizeBytes: 8192,
+        restoreVerifiedAt: '2026-12-06T03:30:00.000Z',
+        restoreVerified: null,
+        matchedTables: null,
+        restoreReceiptArchiveName: archiveA,
+        restoreReceiptPassed: true,
+        restoreReceiptMatchesLatest: false,
+      }),
+      now,
+    );
+    expect(evDiffArchive.isGreen).toBe(true);
+    expect(evDiffArchive.backup.restoreVerified).toBeNull();
+    const htmlDiff = renderToStaticMarkup(<OpsStatusView initial={evDiffArchive} />);
+    expect(htmlDiff).toContain(archiveB);
+    expect(htmlDiff).toContain('Đã khớp SHA nội dung');
+    expect(htmlDiff).not.toContain('Diễn tập (');
+    expect(htmlDiff).toContain('Phục hồi thử gần nhất');
+    expect(htmlDiff).toContain(archiveA);
+    expect(htmlDiff).toContain('đạt');
+    expect(htmlDiff).not.toContain('quá 8 ngày');
+
+    // (b2) Receipt older than 8 days (9 days ago) -> renders "quá 8 ngày" in separate row, keeps green
+    const evStaleReceipt = evaluateOpsStatus(
+      makeRows({
+        lastBackupAt: '2026-12-07T02:30:00.000Z',
+        archiveName: archiveB,
+        archiveSha256: 'b'.repeat(64),
+        shaVerified: true,
+        sizeBytes: 8192,
+        restoreVerifiedAt: '2026-11-28T03:30:00.000Z',
+        restoreVerified: null,
+        matchedTables: null,
+        restoreReceiptArchiveName: archiveA,
+        restoreReceiptPassed: false,
+        restoreReceiptMatchesLatest: false,
+      }),
+      now,
+    );
+    expect(evStaleReceipt.isGreen).toBe(true);
+    expect(evStaleReceipt.backup.restoreReceiptStale).toBe(true);
+    const htmlStale = renderToStaticMarkup(<OpsStatusView initial={evStaleReceipt} />);
+    expect(htmlStale).not.toContain('Diễn tập (');
+    expect(htmlStale).toContain('Phục hồi thử gần nhất');
+    expect(htmlStale).toContain(archiveA);
+    expect(htmlStale).toContain('lỗi');
+    expect(htmlStale).toContain('quá 8 ngày');
+
+    // (c) Receipt matches BOTH name and SHA of latest archive B -> still renders "Diễn tập (42 bảng)"
+    const evExactMatch = evaluateOpsStatus(
+      makeRows({
+        lastBackupAt: '2026-12-07T02:30:00.000Z',
+        archiveName: archiveB,
+        archiveSha256: 'b'.repeat(64),
+        shaVerified: true,
+        sizeBytes: 8192,
+        restoreVerifiedAt: '2026-12-07T03:30:00.000Z',
+        restoreVerified: true,
+        matchedTables: 42,
+        restoreReceiptArchiveName: archiveB,
+        restoreReceiptPassed: true,
+        restoreReceiptMatchesLatest: true,
+      }),
+      now,
+    );
+    expect(evExactMatch.isGreen).toBe(true);
+    const htmlExact = renderToStaticMarkup(<OpsStatusView initial={evExactMatch} />);
+    expect(htmlExact).toContain('Diễn tập (42 bảng)');
+    expect(htmlExact).not.toContain('quá 8 ngày');
+  });
 });
