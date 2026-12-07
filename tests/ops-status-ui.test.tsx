@@ -340,5 +340,32 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     const htmlExact = renderToStaticMarkup(<OpsStatusView initial={evExactMatch} />);
     expect(htmlExact).toContain('Diễn tập (42 bảng)');
     expect(htmlExact).not.toContain('quá 8 ngày');
+
+    // (d) T1: Same archive name as latest B but mismatched SHA -> warn, NOT green, renders "Phục hồi thử: biên nhận lệch SHA" and NEVER "· đạt"
+    const evSameNameBadSha = evaluateOpsStatus(
+      makeRows({
+        lastBackupAt: '2026-12-07T02:30:00.000Z',
+        archiveName: archiveB,
+        archiveSha256: 'b'.repeat(64),
+        shaVerified: true,
+        sizeBytes: 8192,
+        restoreVerifiedAt: '2026-12-07T03:30:00.000Z',
+        restoreVerified: null,
+        matchedTables: null,
+        restoreReceiptArchiveName: archiveB,
+        restoreReceiptPassed: true,
+        restoreReceiptMatchesLatest: false,
+        restoreReceiptShaMismatch: true,
+      }),
+      now,
+    );
+    expect(evSameNameBadSha.isGreen).toBe(false);
+    expect(evSameNameBadSha.backup.effectiveStatus).toBe('warn');
+    const htmlBadSha = renderToStaticMarkup(<OpsStatusView initial={evSameNameBadSha} />);
+    expect(htmlBadSha).toContain('data-overall-status="warn"');
+    expect(htmlBadSha).toContain('data-is-green="false"');
+    expect(htmlBadSha).toContain('Phục hồi thử: biên nhận lệch SHA');
+    expect(htmlBadSha).not.toContain('· đạt');
+    expect(htmlBadSha).not.toContain('Diễn tập (');
   });
 });

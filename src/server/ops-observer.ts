@@ -896,6 +896,7 @@ async function inspectBackupDir(
     let restoreReceiptArchiveName: string | null = null;
     let restoreReceiptPassed: boolean | null = null;
     let restoreReceiptMatchesLatest = false;
+    let restoreReceiptShaMismatch = false;
     let restoreReceiptStale = false;
     if (receiptFile) {
       const parsedReceipt = await readSafeJsonFile(receiptFile);
@@ -914,15 +915,22 @@ async function inspectBackupDir(
           );
           restoreReceiptStale = evAge.stale;
           const expectedSha = computedSha256 ?? sidecarSha256;
-          if (res.data.archiveName === latest.name && expectedSha !== null && res.data.archiveSha256 === expectedSha) {
-            // Exact match of BOTH archiveName and SHA-256 for the latest archive.
+          if (res.data.archiveName !== latest.name) {
+            // Case 1 (S4): Different archive name -> informational only, never attribute to latest or downgrade color.
+            restoreReceiptMatchesLatest = false;
+            restoreReceiptShaMismatch = false;
+            restoreVerified = null;
+            matchedTables = null;
+          } else if (expectedSha !== null && res.data.archiveSha256 === expectedSha) {
+            // Case 2: Same archive name AND matching SHA-256 -> receipt applies to exact latest archive.
             restoreReceiptMatchesLatest = true;
+            restoreReceiptShaMismatch = false;
             restoreVerified = res.data.passed;
             matchedTables = res.data.matchedTables ?? null;
           } else {
-            // S4: Receipt belongs to a different archive (or different SHA): NEVER attribute
-            // restoreVerified/matchedTables to the latest archive; expose informational receipt fields only.
+            // Case 3 (T1): Same archive name BUT mismatched SHA (or expectedSha is null) -> ALWAYS warn regardless of receipt age.
             restoreReceiptMatchesLatest = false;
+            restoreReceiptShaMismatch = true;
             restoreVerified = null;
             matchedTables = null;
           }
@@ -937,6 +945,10 @@ async function inspectBackupDir(
     if (shaMismatch) {
       status = 'warn';
       summary = `SHA-256 thực tế của ${latest.name} không khớp tệp .sha256 đi kèm.`;
+    } else if (restoreReceiptShaMismatch) {
+      // T1: Same archive name with different SHA (or missing expected SHA) is ALWAYS warn, regardless of receipt age.
+      status = 'warn';
+      summary = 'Biên nhận phục hồi thử cùng tên nhưng SHA-256 khác bản đang có — bản sao lưu đã thay đổi sau khi phục hồi thử.';
     } else if (!computedSha256) {
       // F2: Any archive whose current contents the collector could not stream-hash NEVER turns green,
       // even when .sha256 and a prior restore receipt match.
@@ -973,7 +985,12 @@ async function inspectBackupDir(
         restoreVerified,
         matchedTables,
         ...(restoreReceiptArchiveName !== null
-          ? { restoreReceiptArchiveName, restoreReceiptPassed, restoreReceiptMatchesLatest }
+          ? {
+              restoreReceiptArchiveName,
+              restoreReceiptPassed,
+              restoreReceiptMatchesLatest,
+              ...(restoreReceiptShaMismatch ? { restoreReceiptShaMismatch: true } : {}),
+            }
           : {}),
       },
     };

@@ -2663,7 +2663,7 @@ describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exac
     expect(diffArchivePassed.ev.backup.restoreReceiptPassed).toBe(true);
     expect(diffArchivePassed.ev.isGreen).toBe(true);
 
-    // 4b (S4): Receipt with SAME filename as latest B but DIFFERENT SHA -> NEVER attributed to B (restoreVerified === null, matchedTables === null)
+    // 4b (T1): Receipt with SAME filename as latest B but DIFFERENT SHA -> ALWAYS WARN (isGreen=false), regardless of age
     await writeFile(receiptFile, JSON.stringify({
       verifiedAt: new Date(now.getTime() - 300_000).toISOString(),
       archiveName: latestName,
@@ -2672,9 +2672,46 @@ describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exac
       matchedTables: 42,
     }), { mode: 0o600 });
     const wrongShaReceipt = await collectAndEval();
-    expect(wrongShaReceipt.obs.find(o => o.kind === 'backup')?.payload.restoreVerified).toBeNull();
+    const wrongShaObs = wrongShaReceipt.obs.find(o => o.kind === 'backup')!;
+    expect(wrongShaObs.status).toBe('warn');
+    expect(wrongShaObs.summary).toContain('Biên nhận phục hồi thử cùng tên nhưng SHA-256 khác bản đang có');
+    expect(wrongShaObs.payload.restoreVerified).toBeNull();
+    expect(wrongShaObs.payload.matchedTables).toBeNull();
+    expect(wrongShaObs.payload.restoreReceiptShaMismatch).toBe(true);
+    expect(wrongShaReceipt.ev.backup.effectiveStatus).toBe('warn');
     expect(wrongShaReceipt.ev.backup.restoreVerified).toBeNull();
     expect(wrongShaReceipt.ev.backup.matchedTables).toBeNull();
+    expect(wrongShaReceipt.ev.backup.restoreReceiptShaMismatch).toBe(true);
+    expect(wrongShaReceipt.ev.isGreen).toBe(false);
+
+    // 4c (T1): Same-name SHA mismatch STILL warns even when receipt is >8 days old (stale)
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: nineDaysAgo,
+      archiveName: latestName,
+      archiveSha256: 'e'.repeat(64),
+      passed: true,
+      matchedTables: 42,
+    }), { mode: 0o600 });
+    const staleWrongSha = await collectAndEval();
+    expect(staleWrongSha.obs.find(o => o.kind === 'backup')?.status).toBe('warn');
+    expect(staleWrongSha.ev.backup.effectiveStatus).toBe('warn');
+    expect(staleWrongSha.ev.backup.restoreReceiptShaMismatch).toBe(true);
+    expect(staleWrongSha.ev.isGreen).toBe(false);
+
+    // 4d (T1): Pure evaluateOpsStatus defense-in-depth — payload with restoreReceiptArchiveName===archiveName & restoreReceiptMatchesLatest===false (even if status='ok' and restoreReceiptShaMismatch omitted) -> WARN, NEVER green
+    const forgedSameNameNoFlag = toRows(
+      wrongShaReceipt.obs.map(o => {
+        if (o.kind !== 'backup') return o;
+        const payload = { ...o.payload };
+        delete payload.restoreReceiptShaMismatch;
+        return { ...o, status: 'ok' as const, payload };
+      }),
+      now.toISOString(),
+    );
+    const evForged = evaluateOpsStatus(forgedSameNameNoFlag, new Date(now.getTime() + 10_000));
+    expect(evForged.backup.effectiveStatus).toBe('warn');
+    expect(evForged.backup.restoreReceiptShaMismatch).toBe(true);
+    expect(evForged.isGreen).toBe(false);
 
     // 5. Receipt for EXACT latest archive (matching name + SHA) with passed=true -> GREEN & restoreVerified=true
     await writeFile(receiptFile, JSON.stringify({

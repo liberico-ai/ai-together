@@ -31,6 +31,12 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
+FLOCK_BIN="${LIBETECH_FLOCK_BIN:-$(command -v flock || true)}"
+if [[ -z "$FLOCK_BIN" || ! -x "$FLOCK_BIN" ]]; then
+  log_err "VERIFY-ERR-FLOCK-BIN: flock binary not found or not executable"
+  exit 1
+fi
+
 for req_file in "$RESTORE_PLAN" "$PRE_RESTORE_SQL" "$POST_RESTORE_SQL"; do
   if [[ ! -f "$req_file" || -L "$req_file" ]]; then
     log_err "VERIFY-ERR-DEPLOY-FILES: required restore helper missing or invalid"
@@ -70,8 +76,6 @@ if [[ -n "${LIBETECH_PG_LIB_DIR:-}" && -d "${LIBETECH_PG_LIB_DIR}" ]]; then
 fi
 
 SCRATCH_DIR=""
-LOCK_DIR=""
-LOCK_HELD=0
 TEMP_DB=""
 DB_CREATED=0
 ARCHIVE_NAME=""
@@ -171,24 +175,27 @@ cleanup() {
     RECEIPT_WRITTEN=1
   fi
   # S1: DB_CREATED is set ONLY AFTER CREATE DATABASE succeeds, and cleared AFTER verified drop (S2).
+  # T4: If DROP fails on an error path, emit VERIFY-ERR-DROP-TEMP-DB without altering original exit code.
   if [[ "$DB_CREATED" -eq 1 && -n "$TEMP_DB" ]]; then
     "$PSQL_BIN" -X -q -w -d "$MAINT_DB" \
       -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${TEMP_DB}' AND pid <> pg_backend_pid();" \
       >/dev/null 2>&1 || true
-    "$PSQL_BIN" -X -q -w -d "$MAINT_DB" \
-      -c "DROP DATABASE IF EXISTS \"${TEMP_DB}\" WITH (FORCE);" \
-      >/dev/null 2>&1 || \
-    "$PSQL_BIN" -X -q -w -d "$MAINT_DB" \
-      -c "DROP DATABASE IF EXISTS \"${TEMP_DB}\";" \
-      >/dev/null 2>&1 || true
-  fi
-  if [[ "$LOCK_HELD" -eq 1 && -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
-    rm -f "$LOCK_DIR/pid" "$LOCK_DIR/.pid.$$" >/dev/null 2>&1 || true
-    rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+    local drop_ok=0
+    if "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 -v VERBOSITY=terse -v SHOW_CONTEXT=never \
+      -d "$MAINT_DB" -c "DROP DATABASE IF EXISTS \"${TEMP_DB}\" WITH (FORCE);" >/dev/null 2>&1; then
+      drop_ok=1
+    elif "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 -v VERBOSITY=terse -v SHOW_CONTEXT=never \
+      -d "$MAINT_DB" -c "DROP DATABASE IF EXISTS \"${TEMP_DB}\";" >/dev/null 2>&1; then
+      drop_ok=1
+    fi
+    if [[ "$drop_ok" -ne 1 ]]; then
+      log_err "VERIFY-ERR-DROP-TEMP-DB: failed to drop temporary verification database during error cleanup"
+    fi
   fi
   if [[ -n "$SCRATCH_DIR" && -d "$SCRATCH_DIR" ]]; then
     rm -rf "$SCRATCH_DIR" >/dev/null 2>&1 || true
   fi
+  return "$rc"
 }
 trap cleanup EXIT
 trap 'on_signal 130' INT
@@ -272,86 +279,22 @@ for check_path in (backup_dir_raw, str(rp.parent)):
             raise SystemExit(2)
 PY
 
-# Step 2: Acquire atomic verify lock with stale-lock recovery (S6).
+# Step 2 (T2): Acquire non-blocking kernel flock on fixed 0600 lock file (kernel auto-releases on exit/SIGKILL/power loss).
 # Live lock exits VERIFY-ERR-LOCKED without overwriting any existing receipt (S5).
-LOCK_DIR="$BACKUP_DIR/.verify.lock.d"
-acquire_lock() {
-  local attempt status
-  for attempt in 1 2; do
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-      printf '%s\n' "$$" > "$LOCK_DIR/.pid.$$"
-      mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"
-      LOCK_HELD=1
-      return 0
-    fi
-    status="$("$PYTHON_BIN" -I - "$LOCK_DIR" <<'PY'
-import errno, os, re, shutil, sys, time
-
-lock_dir = sys.argv[1]
-pid_file = os.path.join(lock_dir, "pid")
-raw = ""
-for _ in range(3):
-    try:
-        with open(pid_file, "r", encoding="utf-8") as fh:
-            raw = fh.read().strip()
-        if raw:
-            break
-    except OSError:
-        pass
-    time.sleep(0.05)
-
-if not re.fullmatch(r"[1-9][0-9]*", raw):
-    try:
-        age = time.time() - os.lstat(lock_dir).st_mtime
-    except OSError:
-        print("retry")
-        raise SystemExit(0)
-    if age < 5:
-        print("locked")
-        raise SystemExit(0)
-else:
-    pid = int(raw)
-    try:
-        os.kill(pid, 0)
-        print("locked")
-        raise SystemExit(0)
-    except PermissionError:
-        print("locked")
-        raise SystemExit(0)
-    except ProcessLookupError:
-        pass
-    except OSError as exc:
-        if exc.errno != errno.ESRCH:
-            print("locked")
-            raise SystemExit(0)
-
-stale_tmp = f"{lock_dir}.stale.{os.getpid()}"
-try:
-    os.rename(lock_dir, stale_tmp)
-except OSError:
-    print("locked")
-    raise SystemExit(0)
-shutil.rmtree(stale_tmp, ignore_errors=True)
-print("recovered")
-PY
-)"
-    if [[ "$status" == "recovered" ]]; then
-      log_err "VERIFY-WARN-STALE-LOCK: removed stale lock from dead process"
-      continue
-    elif [[ "$status" == "retry" ]]; then
-      continue
-    else
-      log_err "VERIFY-ERR-LOCKED: another backup verification holds the directory lock"
-      LOCK_DIR=""
-      return 1
-    fi
-  done
-  log_err "VERIFY-ERR-LOCKED: another backup verification holds the directory lock"
-  LOCK_DIR=""
-  return 1
-}
-if ! acquire_lock; then
+LOCK_FILE="$BACKUP_DIR/.verify.lock"
+if [[ -L "$LOCK_FILE" || ( -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ) ]]; then
+  log_err "VERIFY-ERR-LOCK-FILE: lock path must be a regular file, not a symlink or directory"
   exit 1
+fi
+exec 9>>"$LOCK_FILE"
+if ! "$FLOCK_BIN" -n 9; then
+  log_err "VERIFY-ERR-LOCKED: another backup verification holds the file lock"
+  exit 1
+fi
+chmod 0600 "$LOCK_FILE"
+# Safely remove any legacy directory lock left over from pre-flock versions (now that we hold flock exclusively).
+if [[ -d "$BACKUP_DIR/.verify.lock.d" && ! -L "$BACKUP_DIR/.verify.lock.d" ]]; then
+  rm -rf "$BACKUP_DIR/.verify.lock.d" >/dev/null 2>&1 || true
 fi
 
 # Step 3 (S5): Discover latest archive + sidecar SHA immediately after acquiring lock so any
@@ -414,16 +357,22 @@ else
 fi
 chmod 0700 "$SCRATCH_DIR"
 
-# Step 4: Resolve superuser PostgreSQL connection cleanly (S3: fail-closed URL parse, never tracebacks; S5: failures leave passed=false).
+# Step 4: Resolve superuser PostgreSQL connection cleanly (S3 + T3: fail-closed URL parse, strict % & UTF-8, never tracebacks; S5: failures leave passed=false).
 PG_ENV_FILE="$SCRATCH_DIR/pg.env"
 PG_PASS_TMP="$SCRATCH_DIR/pgpass"
 set +e
 DB_CFG_ERR="$("$PYTHON_BIN" -I - "$PG_ENV_FILE" "$PG_PASS_TMP" 2>&1 <<'PY'
-import os, shlex, stat, sys
+import os, re, shlex, stat, sys
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 env_out, pgpass_tmp = sys.argv[1:3]
+BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+def strict_unquote(raw: str) -> str:
+    if BAD_PCT_RE.search(raw):
+        raise ValueError("bad percent escape")
+    return unquote(raw, encoding="utf-8", errors="strict")
 
 url = (
     os.environ.get("LIBETECH_VERIFY_ADMIN_DATABASE_URL", "").strip()
@@ -444,9 +393,14 @@ if not url and url_file:
         sys.stderr.write("VERIFY-ERR-DB-PERMS: database URL file must be a regular 0600 file\n")
         raise SystemExit(2)
     try:
-        url = p.read_text(encoding="utf-8").strip()
+        raw_bytes = p.read_bytes()
     except OSError:
         sys.stderr.write("VERIFY-ERR-DB-CONFIG: database URL file is unreadable\n")
+        raise SystemExit(2)
+    try:
+        url = raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        sys.stderr.write("VERIFY-ERR-DB-URL: invalid PostgreSQL connection URL\n")
         raise SystemExit(2)
 
 existing_pgpass = os.environ.get("PGPASSFILE", "").strip()
@@ -464,6 +418,7 @@ if existing_pgpass:
 exports = {}
 if url:
     try:
+        url.encode("utf-8", errors="strict")
         parsed = urlsplit(url)
         if parsed.scheme not in ("postgres", "postgresql"):
             raise ValueError("scheme")
@@ -471,6 +426,8 @@ if url:
             raise ValueError("fragment")
         if not parsed.path or parsed.path == "/":
             raise ValueError("path")
+        if parsed.query and BAD_PCT_RE.search(parsed.query):
+            raise ValueError("query percent")
         qs = parse_qs(parsed.query, keep_blank_values=False)
         host = parsed.hostname or (qs.get("host", [""])[0].strip())
         if parsed.port is not None:
@@ -481,10 +438,10 @@ if url:
         if port_num < 1 or port_num > 65535:
             raise ValueError("port")
         port = str(port_num)
-        user = unquote(parsed.username) if parsed.username else (qs.get("user", [""])[0].strip())
-        password = unquote(parsed.password) if parsed.password is not None else None
+        user = strict_unquote(parsed.username) if parsed.username else (qs.get("user", [""])[0].strip())
+        password = strict_unquote(parsed.password) if parsed.password is not None else None
         sslmode = qs.get("sslmode", [""])[0].strip()
-        dbname = unquote(parsed.path.lstrip("/"))
+        dbname = strict_unquote(parsed.path.lstrip("/"))
         if not dbname or "/" in dbname:
             raise ValueError("dbname")
     except Exception:
@@ -764,6 +721,7 @@ if [[ "$DROP_RC" -ne 0 ]]; then
 fi
 set -e
 if [[ "$DROP_RC" -ne 0 ]]; then
+  DB_CREATED=0
   fail_verify "VERIFY-ERR-DROP-TEMP-DB: failed to drop temporary verification database"
 fi
 
@@ -773,6 +731,7 @@ STILL_EXISTS="$("$PSQL_BIN" -X -q -At -w -v ON_ERROR_STOP=1 -d "$MAINT_DB" \
 CHK_RC=$?
 set -e
 if [[ "$CHK_RC" -ne 0 || -n "${STILL_EXISTS// /}" ]]; then
+  DB_CREATED=0
   fail_verify "VERIFY-ERR-DROP-TEMP-DB: temporary verification database still exists after drop"
 fi
 DB_CREATED=0

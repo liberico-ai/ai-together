@@ -156,10 +156,9 @@ systemctl --user disable --now libetech-ai-os-backup.timer libetech-ai-os-backup
 | `BACKUP-ERR-LOW-SPACE` | Chỗ trống nhỏ hơn `max(2 × bản gần nhất, LIBETECH_BACKUP_MIN_FREE_BYTES)` | Kiểm tra `df -h`, giải phóng đĩa; job không xoá bản cũ nào |
 | `BACKUP-ERR-HERMES-PATH` / `BACKUP-ERR-DIR-SYMLINK` | `LIBETECH_BACKUP_DIR` là symlink hoặc nằm trong đường quét Hermes | Đổi sang thư mục thật ngoài `/home/iptech/.hermes` |
 | `BACKUP-ERR-PGDUMP` | `pg_dump` thất bại (kết nối sai, PostgreSQL dừng, thiếu quyền) | Kiểm `libetech-os-postgres.service` và cấu hình trong `backup.env` (không in mật khẩu ra chat) |
-| `BACKUP-ERR-LOCKED` / `VERIFY-ERR-LOCKED` | Một tiến trình sao lưu hoặc phục hồi thử khác vẫn đang sống và giữ thư mục khoá (`.backup.lock.d` / `.verify.lock.d`) | Đợi tiến trình đang chạy kết thúc (`ps -fp "$(cat .../.backup.lock.d/pid)"`); không ghi đè biên nhận hiện có |
-| `BACKUP-WARN-STALE-LOCK` / `VERIFY-WARN-STALE-LOCK` | Thư mục khoá sót lại từ tiến trình đã chết (sau mất điện / crash); script đã tự thu hồi khoá và tiếp tục chạy | Kiểm tra nhật ký lần chạy trước để xác nhận không có bản dở hoặc CSDL tạm sót |
+| `BACKUP-ERR-LOCKED` / `VERIFY-ERR-LOCKED` | Một tiến trình sao lưu hoặc phục hồi thử khác đang giữ khoá tệp `flock` (`.backup.lock` / `.verify.lock`, quyền `0600`) | Đợi tiến trình đang chạy kết thúc; **khoá tự nhả khi tiến trình dừng** (kể cả `SIGKILL` hay mất điện), không cần xoá tệp khoá bằng tay; không ghi đè biên nhận hiện có |
 | `VERIFY-ERR-SHA-MISMATCH` | Bản `.dump` bị hỏng/đổi nội dung hoặc thiếu `.sha256` | Không dùng bản này để phục hồi; kiểm đĩa và chạy lại sao lưu |
-| `VERIFY-ERR-DROP-TEMP-DB` | Phục hồi thử chạy xong nhưng không xoá được CSDL tạm (biên nhận được ghi `passed=false`) | Kiểm và dọn CSDL tạm sót bằng lệnh bên dưới; không bật xanh cho tới khi dọn xong và chạy lại `verify-backup.sh` |
+| `VERIFY-ERR-DROP-TEMP-DB` | Không xoá được CSDL tạm (trên đường thành công biên nhận được ghi `passed=false`; trên đường lỗi mã được in thêm vào `journalctl` để giữ dấu vết) | Kiểm và dọn CSDL tạm sót bằng lệnh bên dưới; không bật xanh cho tới khi dọn xong và chạy lại `verify-backup.sh` |
 | `PRE-RESTORE-01` / `POST-RESTORE-01` | Chạy `verify-backup.sh` bằng tài khoản không phải superuser hoặc phiên `replica` | Dùng tài khoản superuser (`iptech` qua socket cục bộ) |
 | `POST-RESTORE-02..10` | Lỗi trigger, đánh số luồng `023`, khoá ngoại hoặc ghi thử sau nạp | Xem bảng mã tại `docs/RUNBOOK-RESTORE-AFTER-023.md` §4; không bật dịch vụ từ bản lưu lỗi |
 
