@@ -49,6 +49,7 @@ fi
 SCRATCH_DIR="$(mktemp -d)"
 chmod 0700 "$SCRATCH_DIR"
 LOCK_DIR=""
+LOCK_HELD=0
 TMP_DUMP=""
 TMP_SHA=""
 FINAL_DUMP=""
@@ -65,8 +66,8 @@ cleanup() {
   if [[ "$PUBLISHED" -eq 0 && -n "$FINAL_SHA" && -e "$FINAL_SHA" && ! -e "$FINAL_DUMP" ]]; then
     rm -f "$FINAL_SHA" >/dev/null 2>&1 || true
   fi
-  if [[ -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
-    rm -f "$LOCK_DIR/pid" >/dev/null 2>&1 || true
+  if [[ "$LOCK_HELD" -eq 1 && -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
+    rm -f "$LOCK_DIR/pid" "$LOCK_DIR/.pid.$$" >/dev/null 2>&1 || true
     rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
   fi
   if [[ -n "$SCRATCH_DIR" && -d "$SCRATCH_DIR" ]]; then
@@ -163,16 +164,88 @@ else:
     os.chmod(backup_path, 0o700)
 PY
 
-# Step 2: Acquire atomic per-directory lock so concurrent runs never collide.
+# Step 2: Acquire atomic per-directory lock with stale-lock recovery (S6).
 LOCK_DIR="$BACKUP_DIR/.backup.lock.d"
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+acquire_lock() {
+  local attempt status
+  for attempt in 1 2; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$LOCK_DIR/.pid.$$"
+      mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"
+      LOCK_HELD=1
+      return 0
+    fi
+    status="$("$PYTHON_BIN" -I - "$LOCK_DIR" <<'PY'
+import errno, os, re, shutil, sys, time
+
+lock_dir = sys.argv[1]
+pid_file = os.path.join(lock_dir, "pid")
+raw = ""
+for _ in range(3):
+    try:
+        with open(pid_file, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if raw:
+            break
+    except OSError:
+        pass
+    time.sleep(0.05)
+
+if not re.fullmatch(r"[1-9][0-9]*", raw):
+    try:
+        age = time.time() - os.lstat(lock_dir).st_mtime
+    except OSError:
+        print("retry")
+        raise SystemExit(0)
+    if age < 5:
+        print("locked")
+        raise SystemExit(0)
+else:
+    pid = int(raw)
+    try:
+        os.kill(pid, 0)
+        print("locked")
+        raise SystemExit(0)
+    except PermissionError:
+        print("locked")
+        raise SystemExit(0)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        if exc.errno != errno.ESRCH:
+            print("locked")
+            raise SystemExit(0)
+
+stale_tmp = f"{lock_dir}.stale.{os.getpid()}"
+try:
+    os.rename(lock_dir, stale_tmp)
+except OSError:
+    print("locked")
+    raise SystemExit(0)
+shutil.rmtree(stale_tmp, ignore_errors=True)
+print("recovered")
+PY
+)"
+    if [[ "$status" == "recovered" ]]; then
+      log_err "BACKUP-WARN-STALE-LOCK: removed stale lock from dead process"
+      continue
+    elif [[ "$status" == "retry" ]]; then
+      continue
+    else
+      log_err "BACKUP-ERR-LOCKED: another backup run holds the directory lock"
+      LOCK_DIR=""
+      return 1
+    fi
+  done
   log_err "BACKUP-ERR-LOCKED: another backup run holds the directory lock"
   LOCK_DIR=""
+  return 1
+}
+if ! acquire_lock; then
   exit 1
 fi
-printf '%s\n' "$$" > "$LOCK_DIR/pid"
 
-# Step 3: Resolve PostgreSQL connection without placing passwords in argv or logs.
+# Step 3: Resolve PostgreSQL connection without placing passwords in argv or logs (S3: fail-closed URL parse, never tracebacks).
 PG_ENV_FILE="$SCRATCH_DIR/pg.env"
 PG_PASS_TMP="$SCRATCH_DIR/pgpass"
 "$PYTHON_BIN" -I - "$PG_ENV_FILE" "$PG_PASS_TMP" <<'PY'
@@ -194,7 +267,11 @@ if not url and url_file:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077):
         sys.stderr.write("BACKUP-ERR-DB-PERMS: LIBETECH_BACKUP_DATABASE_URL_FILE must be a regular 0600 file\n")
         raise SystemExit(2)
-    url = p.read_text(encoding="utf-8").strip()
+    try:
+        url = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        sys.stderr.write("BACKUP-ERR-DB-CONFIG: LIBETECH_BACKUP_DATABASE_URL_FILE is unreadable\n")
+        raise SystemExit(2)
 
 existing_pgpass = os.environ.get("PGPASSFILE", "").strip()
 if existing_pgpass:
@@ -210,20 +287,34 @@ if existing_pgpass:
 
 exports = {}
 if url:
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("postgres", "postgresql") or not parsed.path or parsed.path == "/":
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("postgres", "postgresql"):
+            raise ValueError("scheme")
+        if parsed.fragment:
+            raise ValueError("fragment")
+        if not parsed.path or parsed.path == "/":
+            raise ValueError("path")
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        host = parsed.hostname or (qs.get("host", [""])[0].strip())
+        if parsed.port is not None:
+            port_num = int(parsed.port)
+        else:
+            port_raw = qs.get("port", ["5432"])[0].strip() or "5432"
+            port_num = int(port_raw)
+        if port_num < 1 or port_num > 65535:
+            raise ValueError("port")
+        port = str(port_num)
+        user = unquote(parsed.username) if parsed.username else (qs.get("user", [""])[0].strip())
+        password = unquote(parsed.password) if parsed.password is not None else None
+        sslmode = qs.get("sslmode", [""])[0].strip()
+        dbname = unquote(parsed.path.lstrip("/"))
+        if not dbname or "/" in dbname:
+            raise ValueError("dbname")
+    except Exception:
         sys.stderr.write("BACKUP-ERR-DB-URL: invalid PostgreSQL connection URL\n")
         raise SystemExit(2)
-    qs = parse_qs(parsed.query, keep_blank_values=False)
-    host = parsed.hostname or (qs.get("host", [""])[0].strip())
-    port = str(parsed.port) if parsed.port else (qs.get("port", ["5432"])[0].strip() or "5432")
-    user = unquote(parsed.username) if parsed.username else (qs.get("user", [""])[0].strip())
-    password = unquote(parsed.password) if parsed.password is not None else None
-    sslmode = qs.get("sslmode", [""])[0].strip()
-    dbname = unquote(parsed.path.lstrip("/"))
-    if not dbname:
-        sys.stderr.write("BACKUP-ERR-DB-URL: missing database name in connection URL\n")
-        raise SystemExit(2)
+
     if host:
         exports["PGHOST"] = host
     exports["PGPORT"] = port

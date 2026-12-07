@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, open as fsOpen, readdir, readFile, rm, statfs, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -524,6 +524,432 @@ exit 0
     expect(parsedErrReceipt.archiveSha256).toBe(sampleSha);
     expect(Object.keys(parsedErrReceipt).sort()).toEqual(['archiveName', 'archiveSha256', 'passed', 'verifiedAt']);
     expect((await readFile(dropMarker, 'utf8')).trim()).toBe('dropped');
+  });
+
+  test('S1: verify-backup.sh sets DB_CREATED=1 only AFTER CREATE DATABASE succeeds (no terminate/drop when CREATE fails)', async () => {
+    const s1Dir = path.join(tmpDir, 's1-create-fail');
+    await mkdir(s1Dir, { recursive: true, mode: 0o700 });
+    const name = 'libetech-ai-os-20261207T023000Z.dump';
+    const bytes = Buffer.from('s1-sample-archive');
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(s1Dir, name), bytes, { mode: 0o600 });
+    await writeFile(path.join(s1Dir, name + '.sha256'), `${sha}  ${name}\n`, { mode: 0o600 });
+    const receiptPath = path.join(s1Dir, 'latest-restore-receipt.json');
+    const cmdLog = path.join(tmpDir, 's1-psql-cmds.log');
+
+    const s1Bin = path.join(tmpDir, 's1-bin');
+    await mkdir(s1Bin, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(s1Bin, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o700 });
+    await chmod(path.join(s1Bin, 'pg_restore'), 0o700);
+    await writeFile(
+      path.join(s1Bin, 'psql'),
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(cmdLog)}
+if [[ "$*" == *"CREATE DATABASE"* ]]; then
+  echo "ERROR: database already exists" >&2
+  exit 1
+fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    await chmod(path.join(s1Bin, 'psql'), 0o700);
+
+    const res = await runScript(VERIFY_SCRIPT, {
+      LIBETECH_PG_BIN_DIR: s1Bin,
+      LIBETECH_BACKUP_DIR: s1Dir,
+      LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+      LIBETECH_VERIFY_DB_PREFIX: 'slice1_verify_s1_',
+    });
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toContain('VERIFY-ERR-CREATE-DB');
+    const logged = await readFile(cmdLog, 'utf8');
+    expect(logged).toContain('CREATE DATABASE');
+    expect(logged).not.toContain('pg_terminate_backend');
+    expect(logged).not.toContain('DROP DATABASE');
+    const receipt = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean; archiveName: string; archiveSha256: string };
+    expect(receipt.passed).toBe(false);
+    expect(receipt.archiveName).toBe(name);
+    expect(receipt.archiveSha256).toBe(sha);
+  });
+
+  test('S2: verify-backup.sh fails with VERIFY-ERR-DROP-TEMP-DB and passed=false when DROP DATABASE fails or temp DB persists', async () => {
+    const s2Dir = path.join(tmpDir, 's2-drop-fail');
+    await mkdir(s2Dir, { recursive: true, mode: 0o700 });
+    const name = 'libetech-ai-os-20261207T023000Z.dump';
+    const bytes = Buffer.from('s2-sample-archive');
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(s2Dir, name), bytes, { mode: 0o600 });
+    await writeFile(path.join(s2Dir, name + '.sha256'), `${sha}  ${name}\n`, { mode: 0o600 });
+    const receiptPath = path.join(s2Dir, 'latest-restore-receipt.json');
+
+    const makeS2Bin = async (sub: string, dropBehavior: string) => {
+      const bin = path.join(tmpDir, sub);
+      await mkdir(bin, { recursive: true, mode: 0o700 });
+      await writeFile(
+        path.join(bin, 'pg_restore'),
+        `#!/usr/bin/env bash
+if [[ "$1" == "--list" ]]; then
+  printf '1; 0 0 TABLE DATA public projects postgres\\n'
+  printf '2; 0 0 TABLE DATA public source_revision_positions postgres\\n'
+  printf '3; 0 0 TABLE DATA public intake_thread_heads postgres\\n'
+fi
+exit 0
+`,
+        { mode: 0o700 },
+      );
+      await chmod(path.join(bin, 'pg_restore'), 0o700);
+      await writeFile(
+        path.join(bin, 'psql'),
+        `#!/usr/bin/env bash
+args="$*"
+if [[ "$args" == *"pg_class"* ]]; then
+  printf 'public.projects\\npublic.source_revision_positions\\npublic.intake_thread_heads\\n'
+  exit 0
+fi
+if [[ "$args" == *"SET libetech.archive_kind"* ]]; then
+  printf '{"post_restore":"pass","archive_kind":"post-023","held_by_project":[]}\\n'
+  exit 0
+fi
+${dropBehavior}
+exit 0
+`,
+        { mode: 0o700 },
+      );
+      await chmod(path.join(bin, 'psql'), 0o700);
+      return bin;
+    };
+
+    // Case 2a: DROP DATABASE fails with exit 1
+    const binDropErr = await makeS2Bin('s2-bin-err', `
+if [[ "$args" == *"DROP DATABASE"* ]]; then
+  echo "ERROR: database is being accessed by other users" >&2
+  exit 1
+fi`);
+    const rDropErr = await runScript(VERIFY_SCRIPT, {
+      LIBETECH_PG_BIN_DIR: binDropErr,
+      LIBETECH_BACKUP_DIR: s2Dir,
+      LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+      LIBETECH_VERIFY_DB_PREFIX: 'slice1_verify_s2_',
+    });
+    expect(rDropErr.code).not.toBe(0);
+    expect(rDropErr.stderr).toContain('VERIFY-ERR-DROP-TEMP-DB');
+    const rcptErr = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean };
+    expect(rcptErr.passed).toBe(false);
+
+    // Case 2b: DROP exits 0 but verification SELECT 1 FROM pg_database still sees temp DB
+    const binStillExists = await makeS2Bin('s2-bin-exists', `
+if [[ "$args" == *"SELECT 1 FROM pg_database"* ]]; then
+  printf '1\\n'
+  exit 0
+fi`);
+    const rStill = await runScript(VERIFY_SCRIPT, {
+      LIBETECH_PG_BIN_DIR: binStillExists,
+      LIBETECH_BACKUP_DIR: s2Dir,
+      LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+      LIBETECH_VERIFY_DB_PREFIX: 'slice1_verify_s2_',
+    });
+    expect(rStill.code).not.toBe(0);
+    expect(rStill.stderr).toContain('VERIFY-ERR-DROP-TEMP-DB');
+    const rcptStill = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean };
+    expect(rcptStill.passed).toBe(false);
+  });
+
+  test('S3: malformed URLs (password containing "/" or "#", or missing DB path) never leak password or Traceback in backup-db.sh or verify-backup.sh', async () => {
+    const s3Dir = path.join(tmpDir, 's3-url-bk');
+    await mkdir(s3Dir, { recursive: true, mode: 0o700 });
+    const name = 'libetech-ai-os-20261207T023000Z.dump';
+    const bytes = Buffer.from('s3-archive');
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(s3Dir, name), bytes, { mode: 0o600 });
+    await writeFile(path.join(s3Dir, name + '.sha256'), `${sha}  ${name}\n`, { mode: 0o600 });
+    const receiptPath = path.join(s3Dir, 'latest-restore-receipt.json');
+
+    const badUrls = [
+      'postgresql://iptech:Zm9vYmFy/Secret@127.0.0.1:5547/libetech_ai_os',
+      'postgresql://iptech:LongSecretValue#123@127.0.0.1:5547/libetech_ai_os',
+      'postgresql://iptech:1234#LongSecretValue@127.0.0.1:5547/libetech_ai_os',
+      'postgresql://iptech:LongSecretValue@127.0.0.1:5547/',
+    ];
+
+    for (const badUrl of badUrls) {
+      const rBackup = await runScript(BACKUP_SCRIPT, {
+        LIBETECH_PG_BIN_DIR: fakeBinDir,
+        LIBETECH_BACKUP_DIR: s3Dir,
+        LIBETECH_BACKUP_DATABASE_URL: badUrl,
+      });
+      expect(rBackup.code).not.toBe(0);
+      expect(rBackup.stderr).toContain('BACKUP-ERR-DB-URL');
+      const outB = rBackup.stdout + rBackup.stderr;
+      expect(outB).not.toContain('Zm9vYmFy');
+      expect(outB).not.toContain('Secret');
+      expect(outB).not.toContain('LongSecretValue');
+      expect(outB).not.toContain('Traceback');
+
+      // Seed passed=true receipt before verify-backup.sh to also confirm S5 (URL error overwrites with passed=false)
+      await writeFile(
+        receiptPath,
+        JSON.stringify({ verifiedAt: new Date().toISOString(), archiveName: name, archiveSha256: sha, passed: true, matchedTables: 38 }),
+        { mode: 0o600 },
+      );
+      const rVerify = await runScript(VERIFY_SCRIPT, {
+        LIBETECH_PG_BIN_DIR: fakeBinDir,
+        LIBETECH_BACKUP_DIR: s3Dir,
+        LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+        LIBETECH_VERIFY_ADMIN_DATABASE_URL: badUrl,
+      });
+      expect(rVerify.code).not.toBe(0);
+      expect(rVerify.stderr).toContain('VERIFY-ERR-DB-URL');
+      const outV = rVerify.stdout + rVerify.stderr;
+      expect(outV).not.toContain('Zm9vYmFy');
+      expect(outV).not.toContain('Secret');
+      expect(outV).not.toContain('LongSecretValue');
+      expect(outV).not.toContain('Traceback');
+      const rcptAfter = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean };
+      expect(rcptAfter.passed).toBe(false);
+    }
+
+    // backup.env.example documents percent-encoding for URL passwords
+    const envExample = await readFile(path.join(REPO_ROOT, 'deploy/backup.env.example'), 'utf8');
+    expect(envExample).toContain('%2F');
+    expect(envExample).toContain('%23');
+    expect(envExample).toContain('%40');
+  });
+
+  test('S5: early tmpdir/space failure and SIGTERM timeout leave passed=false receipt; live VERIFY-ERR-LOCKED preserves existing receipt', async () => {
+    const s5Dir = path.join(tmpDir, 's5-early-fail');
+    await mkdir(s5Dir, { recursive: true, mode: 0o700 });
+    const name = 'libetech-ai-os-20261207T023000Z.dump';
+    const bytes = Buffer.from('s5-sample-archive');
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(s5Dir, name), bytes, { mode: 0o600 });
+    await writeFile(path.join(s5Dir, name + '.sha256'), `${sha}  ${name}\n`, { mode: 0o600 });
+    const receiptPath = path.join(s5Dir, 'latest-restore-receipt.json');
+
+    const seedPassedReceipt = async () => {
+      await writeFile(
+        receiptPath,
+        JSON.stringify({ verifiedAt: '2026-12-07T03:00:00.000Z', archiveName: name, archiveSha256: sha, passed: true, matchedTables: 40 }),
+        { mode: 0o600 },
+      );
+    };
+
+    // Case 5a: unwritable/out-of-space scratch tmp dir -> overwrites prior passed=true with passed=false
+    await seedPassedReceipt();
+    const roTmp = path.join(tmpDir, 's5-ro-tmp');
+    await mkdir(roTmp, { recursive: true, mode: 0o500 });
+    await chmod(roTmp, 0o500);
+    try {
+      const rTmp = await runScript(VERIFY_SCRIPT, {
+        LIBETECH_PG_BIN_DIR: fakeBinDir,
+        LIBETECH_BACKUP_DIR: s5Dir,
+        LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+        LIBETECH_VERIFY_TMP_DIR: roTmp,
+      });
+      expect(rTmp.code).not.toBe(0);
+      expect(rTmp.stderr).toContain('VERIFY-ERR-TMPDIR');
+      const rcptTmp = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean; archiveName: string; archiveSha256: string };
+      expect(rcptTmp.passed).toBe(false);
+      expect(rcptTmp.archiveName).toBe(name);
+      expect(rcptTmp.archiveSha256).toBe(sha);
+    } finally {
+      await chmod(roTmp, 0o700);
+    }
+
+    // Case 5b: simulated timeout (SIGTERM while verify-backup.sh is in flight) -> writes passed=false receipt and releases lock
+    await seedPassedReceipt();
+    const slowBin = path.join(tmpDir, 's5-slow-bin');
+    await mkdir(slowBin, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(slowBin, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o700 });
+    await chmod(path.join(slowBin, 'pg_restore'), 0o700);
+    const readyMarker = path.join(tmpDir, 's5-slow-ready');
+    await writeFile(
+      path.join(slowBin, 'psql'),
+      `#!/usr/bin/env bash
+touch ${JSON.stringify(readyMarker)}
+sleep 0.4
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    await chmod(path.join(slowBin, 'psql'), 0o700);
+
+    const termResult = await new Promise<ExecResult>(resolve => {
+      const child = spawn('/bin/bash', [VERIFY_SCRIPT], {
+        env: {
+          ...process.env,
+          LIBETECH_PG_BIN_DIR: slowBin,
+          LIBETECH_BACKUP_DIR: s5Dir,
+          LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+          LIBETECH_VERIFY_DB_PREFIX: 'slice1_verify_s5_',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', d => { stderr += d.toString('utf8'); });
+      const timer = setInterval(async () => {
+        try {
+          await lstat(readyMarker);
+          clearInterval(timer);
+          child.kill('SIGTERM');
+        } catch {
+          // still starting
+        }
+      }, 40);
+      child.on('close', (code, signal) => {
+        clearInterval(timer);
+        resolve({ code: code ?? (signal ? 143 : 1), stdout, stderr });
+      });
+    });
+    expect(termResult.code).not.toBe(0);
+    expect(termResult.stderr).toContain('VERIFY-ERR-INTERRUPTED');
+    const rcptTerm = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean };
+    expect(rcptTerm.passed).toBe(false);
+    expect(await readdir(s5Dir)).not.toContain('.verify.lock.d');
+
+    // Case 5c: live lock (VERIFY-ERR-LOCKED) MUST NOT overwrite existing passed=true receipt
+    await seedPassedReceipt();
+    const liveLock = path.join(s5Dir, '.verify.lock.d');
+    await mkdir(liveLock, { mode: 0o700 });
+    await writeFile(path.join(liveLock, 'pid'), `${process.pid}\n`, { mode: 0o600 });
+    try {
+      const rLocked = await runScript(VERIFY_SCRIPT, {
+        LIBETECH_PG_BIN_DIR: fakeBinDir,
+        LIBETECH_BACKUP_DIR: s5Dir,
+        LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+      });
+      expect(rLocked.code).not.toBe(0);
+      expect(rLocked.stderr).toContain('VERIFY-ERR-LOCKED');
+      const rcptLocked = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean; matchedTables?: number };
+      expect(rcptLocked.passed).toBe(true);
+      expect(rcptLocked.matchedTables).toBe(40);
+    } finally {
+      await rm(liveLock, { recursive: true, force: true });
+    }
+  });
+
+  test('S6: stale lock with dead PID is recovered with *-WARN-STALE-LOCK; live PID returns *-ERR-LOCKED (both scripts + RUNBOOK §8)', async () => {
+    const s6Dir = path.join(tmpDir, 's6-locks');
+    await mkdir(s6Dir, { recursive: true, mode: 0o700 });
+    const receiptPath = path.join(s6Dir, 'latest-restore-receipt.json');
+
+    // Mock happy-path binaries for backup-db.sh and verify-backup.sh
+    const okBin = path.join(tmpDir, 's6-ok-bin');
+    await mkdir(okBin, { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(okBin, 'pg_dump'),
+      `#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-f" ]]; then out="$2"; shift 2; else shift; fi
+done
+printf 'S6-SYNTHETIC-DUMP' > "$out"
+`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      path.join(okBin, 'pg_restore'),
+      `#!/usr/bin/env bash
+if [[ "$1" == "--list" ]]; then
+  printf '1; 0 0 TABLE DATA public projects postgres\\n'
+  printf '2; 0 0 TABLE DATA public source_revision_positions postgres\\n'
+  printf '3; 0 0 TABLE DATA public intake_thread_heads postgres\\n'
+fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      path.join(okBin, 'psql'),
+      `#!/usr/bin/env bash
+args="$*"
+if [[ "$args" == *"pg_class"* ]]; then
+  printf 'public.projects\\npublic.source_revision_positions\\npublic.intake_thread_heads\\n'
+  exit 0
+fi
+if [[ "$args" == *"SET libetech.archive_kind"* ]]; then
+  printf '{"post_restore":"pass","archive_kind":"post-023","held_by_project":[]}\\n'
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    for (const t of ['pg_dump', 'pg_restore', 'psql']) await chmod(path.join(okBin, t), 0o700);
+
+    // Dead PID that does not exist (high synthetic PID verified dead via kill(pid, 0))
+    const deadPid = 999999;
+
+    // 1a. backup-db.sh recovers stale lock with dead PID
+    const bkLock = path.join(s6Dir, '.backup.lock.d');
+    await mkdir(bkLock, { mode: 0o700 });
+    await writeFile(path.join(bkLock, 'pid'), `${deadPid}\n`, { mode: 0o600 });
+    const rBkStale = await runScript(BACKUP_SCRIPT, {
+      LIBETECH_PG_BIN_DIR: okBin,
+      LIBETECH_BACKUP_DIR: s6Dir,
+      LIBETECH_BACKUP_MIN_FREE_BYTES: '1024',
+      PGDATABASE: 'libetech_ai_os',
+    });
+    expect(rBkStale.code, rBkStale.stderr).toBe(0);
+    expect(rBkStale.stderr).toContain('BACKUP-WARN-STALE-LOCK');
+    expect(await readdir(s6Dir)).not.toContain('.backup.lock.d');
+
+    // 1b. backup-db.sh refuses live PID with BACKUP-ERR-LOCKED
+    await mkdir(bkLock, { mode: 0o700 });
+    await writeFile(path.join(bkLock, 'pid'), `${process.pid}\n`, { mode: 0o600 });
+    try {
+      const rBkLive = await runScript(BACKUP_SCRIPT, {
+        LIBETECH_PG_BIN_DIR: okBin,
+        LIBETECH_BACKUP_DIR: s6Dir,
+        LIBETECH_BACKUP_MIN_FREE_BYTES: '1024',
+        PGDATABASE: 'libetech_ai_os',
+      });
+      expect(rBkLive.code).not.toBe(0);
+      expect(rBkLive.stderr).toContain('BACKUP-ERR-LOCKED');
+    } finally {
+      await rm(bkLock, { recursive: true, force: true });
+    }
+
+    // 2a. verify-backup.sh recovers stale lock with dead PID
+    const vfLock = path.join(s6Dir, '.verify.lock.d');
+    await mkdir(vfLock, { mode: 0o700 });
+    await writeFile(path.join(vfLock, 'pid'), `${deadPid}\n`, { mode: 0o600 });
+    const rVfStale = await runScript(VERIFY_SCRIPT, {
+      LIBETECH_PG_BIN_DIR: okBin,
+      LIBETECH_BACKUP_DIR: s6Dir,
+      LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+      LIBETECH_VERIFY_DB_PREFIX: 'slice1_verify_s6_',
+    });
+    expect(rVfStale.code, rVfStale.stderr).toBe(0);
+    expect(rVfStale.stderr).toContain('VERIFY-WARN-STALE-LOCK');
+    expect(await readdir(s6Dir)).not.toContain('.verify.lock.d');
+    const rcptOk = JSON.parse(await readFile(receiptPath, 'utf8')) as { passed: boolean };
+    expect(rcptOk.passed).toBe(true);
+
+    // 2b. verify-backup.sh refuses live PID with VERIFY-ERR-LOCKED
+    await mkdir(vfLock, { mode: 0o700 });
+    await writeFile(path.join(vfLock, 'pid'), `${process.pid}\n`, { mode: 0o600 });
+    try {
+      const rVfLive = await runScript(VERIFY_SCRIPT, {
+        LIBETECH_PG_BIN_DIR: okBin,
+        LIBETECH_BACKUP_DIR: s6Dir,
+        LIBETECH_BACKUP_VERIFY_RECEIPT: receiptPath,
+      });
+      expect(rVfLive.code).not.toBe(0);
+      expect(rVfLive.stderr).toContain('VERIFY-ERR-LOCKED');
+    } finally {
+      await rm(vfLock, { recursive: true, force: true });
+    }
+
+    // Runbook §8 documents lock & drop codes plus temp DB cleanup query
+    const runbook = await readFile(path.join(REPO_ROOT, 'docs/RUNBOOK-BACKUP.md'), 'utf8');
+    expect(runbook).toContain('BACKUP-ERR-LOCKED');
+    expect(runbook).toContain('VERIFY-ERR-LOCKED');
+    expect(runbook).toContain('VERIFY-ERR-DROP-TEMP-DB');
+    expect(runbook).toContain('WARN-STALE-LOCK');
+    expect(runbook).toContain("SELECT datname FROM pg_database WHERE datname LIKE 'libetech_verify_%'");
   });
 });
 

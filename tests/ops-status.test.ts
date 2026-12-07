@@ -2625,7 +2625,7 @@ describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exac
     expect(staleFailed.ev.backup.restoreReceiptStale).toBe(true);
     expect(staleFailed.ev.isGreen).toBe(true);
 
-    // 3. Receipt for a DIFFERENT archive (e.g. Sunday's dump on Monday, even if passed=false) -> informational ONLY, stays GREEN
+    // 3. Receipt for a DIFFERENT archive (e.g. Sunday's dump on Monday, even if passed=false) -> informational ONLY, stays GREEN, restoreVerified=null
     const prevName = 'libetech-ai-os-20261206T023000Z.dump';
     await writeFile(receiptFile, JSON.stringify({
       verifiedAt: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
@@ -2635,10 +2635,14 @@ describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exac
     }), { mode: 0o600 });
     const diffArchiveFailed = await collectAndEval();
     expect(diffArchiveFailed.ev.backup.effectiveStatus).toBe('ok');
+    expect(diffArchiveFailed.ev.backup.restoreVerified).toBeNull();
+    expect(diffArchiveFailed.ev.backup.matchedTables).toBeNull();
     expect(diffArchiveFailed.ev.backup.restoreReceiptArchiveName).toBe(prevName);
+    expect(diffArchiveFailed.ev.backup.restoreReceiptPassed).toBe(false);
     expect(diffArchiveFailed.ev.isGreen).toBe(true);
 
-    // 4. Receipt for a DIFFERENT archive with passed=true -> stays GREEN and preserves informational fields
+    // 4 (S4): Receipt for a DIFFERENT archive A with passed=true while latest is B ->
+    // stays GREEN, restoreVerified === null, matchedTables === null, restoreReceiptArchiveName === A, restoreReceiptPassed === true
     await writeFile(receiptFile, JSON.stringify({
       verifiedAt: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
       archiveName: prevName,
@@ -2647,12 +2651,32 @@ describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exac
       matchedTables: 42,
     }), { mode: 0o600 });
     const diffArchivePassed = await collectAndEval();
+    const diffObsBackup = diffArchivePassed.obs.find(o => o.kind === 'backup')!;
+    expect(diffObsBackup.payload.restoreVerified).toBeNull();
+    expect(diffObsBackup.payload.matchedTables).toBeNull();
+    expect(diffObsBackup.payload.restoreReceiptArchiveName).toBe(prevName);
+    expect(diffObsBackup.payload.restoreReceiptPassed).toBe(true);
     expect(diffArchivePassed.ev.backup.effectiveStatus).toBe('ok');
+    expect(diffArchivePassed.ev.backup.restoreVerified).toBeNull();
+    expect(diffArchivePassed.ev.backup.matchedTables).toBeNull();
     expect(diffArchivePassed.ev.backup.restoreReceiptArchiveName).toBe(prevName);
-    expect(diffArchivePassed.ev.backup.matchedTables).toBe(42);
+    expect(diffArchivePassed.ev.backup.restoreReceiptPassed).toBe(true);
     expect(diffArchivePassed.ev.isGreen).toBe(true);
 
-    // 5. Receipt for EXACT latest archive with passed=true -> GREEN
+    // 4b (S4): Receipt with SAME filename as latest B but DIFFERENT SHA -> NEVER attributed to B (restoreVerified === null, matchedTables === null)
+    await writeFile(receiptFile, JSON.stringify({
+      verifiedAt: new Date(now.getTime() - 300_000).toISOString(),
+      archiveName: latestName,
+      archiveSha256: 'e'.repeat(64),
+      passed: true,
+      matchedTables: 42,
+    }), { mode: 0o600 });
+    const wrongShaReceipt = await collectAndEval();
+    expect(wrongShaReceipt.obs.find(o => o.kind === 'backup')?.payload.restoreVerified).toBeNull();
+    expect(wrongShaReceipt.ev.backup.restoreVerified).toBeNull();
+    expect(wrongShaReceipt.ev.backup.matchedTables).toBeNull();
+
+    // 5. Receipt for EXACT latest archive (matching name + SHA) with passed=true -> GREEN & restoreVerified=true
     await writeFile(receiptFile, JSON.stringify({
       verifiedAt: new Date(now.getTime() - 300_000).toISOString(),
       archiveName: latestName,
@@ -2663,6 +2687,7 @@ describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exac
     const passedLatest = await collectAndEval();
     expect(passedLatest.ev.backup.effectiveStatus).toBe('ok');
     expect(passedLatest.ev.backup.restoreVerified).toBe(true);
+    expect(passedLatest.ev.backup.matchedTables).toBe(42);
     expect(passedLatest.ev.backup.restoreReceiptStale).toBe(false);
     expect(passedLatest.ev.isGreen).toBe(true);
   });

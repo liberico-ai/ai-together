@@ -143,6 +143,8 @@ export type BackupCheckView = BaseCheckView & {
   restoreVerified: boolean | null;
   matchedTables: number | null;
   restoreReceiptArchiveName?: string | null;
+  restoreReceiptPassed?: boolean | null;
+  restoreReceiptMatchesLatest?: boolean;
   restoreReceiptStale?: boolean;
 };
 
@@ -1051,13 +1053,18 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
   const shaVerified = asBoolean(p.shaVerified);
   const sizeBytes = asNonNegInt(p.sizeBytes);
   const restoreVerifiedAt = asIso(p.restoreVerifiedAt);
-  const restoreVerified = asBoolean(p.restoreVerified);
-  const matchedTables = asNonNegInt(p.matchedTables);
+  const rawRestoreVerified = asBoolean(p.restoreVerified);
+  const rawMatchedTables = asNonNegInt(p.matchedTables);
   const restoreReceiptArchiveName = asString(p.restoreReceiptArchiveName);
   const restoreReceiptMatchesLatest =
     p.restoreReceiptMatchesLatest === false
       ? false
       : !restoreReceiptArchiveName || !archiveName || restoreReceiptArchiveName === archiveName;
+  const restoreReceiptPassed =
+    asBoolean(p.restoreReceiptPassed) ?? (restoreReceiptArchiveName !== null ? rawRestoreVerified : null);
+  // S4: Only attribute restoreVerified/matchedTables to the latest archive when the receipt matches it.
+  const restoreVerified = restoreReceiptMatchesLatest ? rawRestoreVerified : null;
+  const matchedTables = restoreReceiptMatchesLatest ? rawMatchedTables : null;
   const verifyMaxAge = t.backupVerifyMaxAgeSeconds ?? DEFAULT_OPS_THRESHOLDS.backupVerifyMaxAgeSeconds ?? 8 * 24 * 3600;
   const restoreReceiptStale = Boolean(
     restoreVerifiedAt && freshnessOf(restoreVerifiedAt, nowMs, verifyMaxAge, t.futureSkewToleranceSeconds).stale,
@@ -1150,7 +1157,9 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     restoreVerifiedAt,
     restoreVerified,
     matchedTables,
-    ...(restoreReceiptArchiveName !== null ? { restoreReceiptArchiveName } : {}),
+    ...(restoreReceiptArchiveName !== null
+      ? { restoreReceiptArchiveName, restoreReceiptPassed, restoreReceiptMatchesLatest }
+      : {}),
     ...(restoreVerifiedAt !== null ? { restoreReceiptStale } : {}),
   };
 }

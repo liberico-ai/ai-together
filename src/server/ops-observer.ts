@@ -894,6 +894,7 @@ async function inspectBackupDir(
     let restoreVerified: boolean | null = null;
     let matchedTables: number | null = null;
     let restoreReceiptArchiveName: string | null = null;
+    let restoreReceiptPassed: boolean | null = null;
     let restoreReceiptMatchesLatest = false;
     let restoreReceiptStale = false;
     if (receiptFile) {
@@ -902,8 +903,8 @@ async function inspectBackupDir(
         const res = backupReceiptSchema.safeParse(parsedReceipt.data);
         if (res.success) {
           restoreReceiptArchiveName = res.data.archiveName;
+          restoreReceiptPassed = res.data.passed;
           restoreVerifiedAt = res.data.verifiedAt;
-          matchedTables = res.data.matchedTables ?? null;
           const verifyMaxAge = DEFAULT_OPS_THRESHOLDS.backupVerifyMaxAgeSeconds ?? 8 * 24 * 3600;
           const evAge = checkCollectorEvidenceAge(
             restoreVerifiedAt,
@@ -912,19 +913,18 @@ async function inspectBackupDir(
             DEFAULT_OPS_THRESHOLDS.futureSkewToleranceSeconds,
           );
           restoreReceiptStale = evAge.stale;
-          if (res.data.archiveName === latest.name) {
+          const expectedSha = computedSha256 ?? sidecarSha256;
+          if (res.data.archiveName === latest.name && expectedSha !== null && res.data.archiveSha256 === expectedSha) {
+            // Exact match of BOTH archiveName and SHA-256 for the latest archive.
             restoreReceiptMatchesLatest = true;
-            const expectedSha = computedSha256 ?? sidecarSha256;
-            if (!expectedSha || res.data.archiveSha256 === expectedSha) {
-              restoreVerified = res.data.passed;
-              if (!archiveSha256) archiveSha256 = res.data.archiveSha256;
-            } else {
-              restoreVerified = false;
-            }
-          } else {
-            // Receipt is for an older/different archive: keep informational fields without downgrading latest backup color.
-            restoreReceiptMatchesLatest = false;
             restoreVerified = res.data.passed;
+            matchedTables = res.data.matchedTables ?? null;
+          } else {
+            // S4: Receipt belongs to a different archive (or different SHA): NEVER attribute
+            // restoreVerified/matchedTables to the latest archive; expose informational receipt fields only.
+            restoreReceiptMatchesLatest = false;
+            restoreVerified = null;
+            matchedTables = null;
           }
         }
       }
@@ -972,7 +972,9 @@ async function inspectBackupDir(
         restoreVerifiedAt,
         restoreVerified,
         matchedTables,
-        ...(restoreReceiptArchiveName !== null ? { restoreReceiptArchiveName, restoreReceiptMatchesLatest } : {}),
+        ...(restoreReceiptArchiveName !== null
+          ? { restoreReceiptArchiveName, restoreReceiptPassed, restoreReceiptMatchesLatest }
+          : {}),
       },
     };
   } catch {
