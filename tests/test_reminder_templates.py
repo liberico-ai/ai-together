@@ -47,7 +47,7 @@ class ReminderTemplateTests(unittest.TestCase):
                 self.assertEqual(render(template, params), 'refused: TEMPLATE_PARAMS_INVALID')
 
     def test_the_plugin_version_moved_with_the_new_messages(self):
-        self.assertEqual(bridge.VERSION, '0.3.6')
+        self.assertEqual(bridge.VERSION, '0.3.7')
 
 
 class ReminderDeliveryGuardTests(unittest.TestCase):

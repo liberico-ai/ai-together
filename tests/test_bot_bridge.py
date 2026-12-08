@@ -2111,3 +2111,44 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             self.assertEqual(reply,bridge.reply_for('USE_CODE_AND_FULL_SHA'))
             after=json.loads(receipt_path.read_text(encoding='utf-8'))
             self.assertTrue(all(p['duplicateDetected'] is True for p in after['profiles']))
+
+    def test_r2_runbook_gateway_state_count_snippet_matches_hermes_schema(self):
+        import subprocess
+        # Exact python3 -I -c snippet used in docs/RUNBOOK-098-20261207.md (§0 and §6)
+        runbook_snippet=(
+            'import json; d=json.load(open("/home/iptech/.hermes/gateway_state.json")); '
+            'p=d["platforms"]; '
+            'print(d["gateway_state"], d["pid"], '
+            'sum(((p.get(n+":telegram") or (p.get("telegram") if n=="default" else None) or {}).get("state")=="connected") '
+            'for n in set(d["served_profiles"])))'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path=Path(tmp)/'gateway_state.json'
+            named_profiles=['libetech']+[f'p{i:02d}' for i in range(2,20)]
+            platforms={'telegram':{'state':'connected'},'ghost:telegram':{'state':'connected'},'libetech:discord':{'state':'connected'}}
+            for name in named_profiles:
+                platforms[f'{name}:telegram']={'state':'connected'}
+            # 20 unique served profiles: default (bare "telegram") + 19 "<profile>:telegram", with a duplicate entry in served_profiles
+            payload={
+                'pid':4242,
+                'kind':'hermes-gateway',
+                'start_time':176500000000,
+                'gateway_state':'running',
+                'served_profiles':['default',*named_profiles,'libetech'],
+                'platforms':platforms,
+                'updated_at':'2026-12-08T01:00:00Z',
+            }
+            state_path.write_text(json.dumps(payload),encoding='utf-8')
+            cmd_code=runbook_snippet.replace('/home/iptech/.hermes/gateway_state.json',str(state_path))
+            res=subprocess.run([sys.executable,'-I','-c',cmd_code],capture_output=True,text=True,check=False)
+            self.assertEqual(res.returncode,0,res.stderr)
+            self.assertEqual(res.stdout.strip(),'running 4242 20')
+
+            # Degraded case: one named profile retrying, default has connected default:telegram overriding disconnected bare telegram -> 19
+            payload['platforms']['p02:telegram']={'state':'retrying'}
+            payload['platforms']['telegram']={'state':'disconnected'}
+            payload['platforms']['default:telegram']={'state':'connected'}
+            state_path.write_text(json.dumps(payload),encoding='utf-8')
+            res2=subprocess.run([sys.executable,'-I','-c',cmd_code],capture_output=True,text=True,check=False)
+            self.assertEqual(res2.returncode,0,res2.stderr)
+            self.assertEqual(res2.stdout.strip(),'running 4242 19')
