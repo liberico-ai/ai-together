@@ -368,4 +368,161 @@ describe('V2 UI: «Vận hành › Trạng thái» (OpsStatusView)', () => {
     expect(htmlBadSha).not.toContain('· đạt');
     expect(htmlBadSha).not.toContain('Diễn tập (');
   });
+
+  test('G1 UI: renders per-gateway breakdown (hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20) and hides counts on expiry', () => {
+    const observedAt = '2026-12-09T04:00:00.000Z';
+    const now = new Date('2026-12-09T04:02:00.000Z');
+    const evaluated = evaluateOpsStatus([
+      row('gateway', 'hermes-gateway', observedAt, 'ok', {
+        processActive: true,
+        loadState: 'loaded',
+        unitState: 'active',
+        connectedProfiles: 20,
+        expectedProfiles: 20,
+        reportedExpectedProfiles: null,
+        measurementSource: 'hermes_gateway_multi_state',
+        evidenceObservedAt: observedAt,
+        gatewayPid: 2639568,
+        gatewayStartTime: 1765111111,
+        gatewayStartedAt: '2026-12-09T01:00:00.000Z',
+        gatewayState: 'running',
+        gatewayIdentityObservedAt: observedAt,
+        primaryGatewayUnit: 'hermes-gateway.service',
+        duplicateProfilesDetected: false,
+        duplicateProfileCount: 0,
+        gatewayScopes: [
+          {
+            unit: 'hermes-gateway.service',
+            label: 'hermes-gateway',
+            expectedProfiles: 11,
+            processActive: true,
+            unitState: 'active',
+            gatewayState: 'running',
+            pid: 2639568,
+            connectedProfiles: 11,
+            configuredProfiles: 11,
+            evidenceObservedAt: observedAt,
+            status: 'ok',
+          },
+          {
+            unit: 'hermes-ibs-gateway.service',
+            label: 'hermes-ibs-gateway',
+            expectedProfiles: 9,
+            processActive: true,
+            unitState: 'active',
+            gatewayState: 'running',
+            pid: 2641001,
+            connectedProfiles: 9,
+            configuredProfiles: 9,
+            evidenceObservedAt: observedAt,
+            status: 'ok',
+          },
+        ],
+      }, 'hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20'),
+      row('plugin_runtime', 'profile:libetech', observedAt, 'ok', {
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        expectedVersion: '0.3.7',
+        diskVersion: '0.3.7',
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        evidenceObservedAt: '2026-12-09T01:00:05.000Z',
+        gatewayPid: 2639568,
+        gatewayStartTime: 1765111111,
+        diskScanVerified: true,
+        diskCopyCount: 1,
+      }),
+      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { expectedState: 'disabled', loadState: 'not-found', unitState: 'not-found', timerEnabled: null, enabledTargets: null, lastRunAt: null, lastExitCode: null }),
+      row('backup', 'libetech-ai-os-postgres', observedAt, 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), shaVerified: true, sizeBytes: 4096, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
+    ], now);
+
+    expect(evaluated.isGreen).toBe(true);
+    const html = renderToStaticMarkup(<OpsStatusView initial={evaluated} />);
+    expect(html).toContain('data-overall-status="ok"');
+    expect(html).toContain('data-is-green="true"');
+    expect(html).toContain('hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20');
+    expect(html).toContain('hermes_gateway_multi_state');
+
+    // H1 UI: wrong per-gateway split (12+8=20) renders warn (NOT green) and shows exact per-gateway mismatch
+    const wrongSplit = evaluateOpsStatus([
+      row('gateway', 'hermes-gateway', observedAt, 'warn', {
+        processActive: true,
+        loadState: 'loaded',
+        unitState: 'active',
+        connectedProfiles: 20,
+        expectedProfiles: 20,
+        reportedExpectedProfiles: null,
+        measurementSource: 'hermes_gateway_multi_state',
+        evidenceObservedAt: observedAt,
+        gatewayPid: 2639568,
+        gatewayStartTime: 1765111111,
+        gatewayStartedAt: '2026-12-09T01:00:00.000Z',
+        gatewayState: 'running',
+        gatewayIdentityObservedAt: observedAt,
+        primaryGatewayUnit: 'hermes-gateway.service',
+        duplicateProfilesDetected: false,
+        duplicateProfileCount: 0,
+        gatewayScopes: [
+          {
+            unit: 'hermes-gateway.service',
+            label: 'hermes-gateway',
+            expectedProfiles: 11,
+            processActive: true,
+            unitState: 'active',
+            gatewayState: 'running',
+            pid: 2639568,
+            connectedProfiles: 12,
+            configuredProfiles: 12,
+            evidenceObservedAt: observedAt,
+            status: 'warn',
+          },
+          {
+            unit: 'hermes-ibs-gateway.service',
+            label: 'hermes-ibs-gateway',
+            expectedProfiles: 9,
+            processActive: true,
+            unitState: 'active',
+            gatewayState: 'running',
+            pid: 2641001,
+            connectedProfiles: 8,
+            configuredProfiles: 8,
+            evidenceObservedAt: observedAt,
+            status: 'warn',
+          },
+        ],
+      }, 'hermes-gateway 12/11 · hermes-ibs-gateway 8/9 · tổng 20/20 (lệch: hermes-gateway 12/11, hermes-ibs-gateway 8/9)'),
+      row('plugin_runtime', 'profile:libetech', observedAt, 'ok', {
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        expectedVersion: '0.3.7',
+        diskVersion: '0.3.7',
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        evidenceObservedAt: '2026-12-09T01:00:05.000Z',
+        gatewayPid: 2639568,
+        gatewayStartTime: 1765111111,
+        diskScanVerified: true,
+        diskCopyCount: 1,
+      }),
+      row('outbox', 'libetech-ai-os-outbox', observedAt, 'ok', { unitState: 'active', timerEnabled: true, lastRunAt: observedAt, lastExitCode: 0, pendingCount: 0, uncertainCount: 0, deadCount: 0, evidenceObservedAt: observedAt }),
+      row('reminders', 'libetech-ai-os-reminders', observedAt, 'disabled', { expectedState: 'disabled', loadState: 'not-found', unitState: 'not-found', timerEnabled: null, enabledTargets: null, lastRunAt: null, lastExitCode: null }),
+      row('backup', 'libetech-ai-os-postgres', observedAt, 'ok', { lastBackupAt: observedAt, archiveName: 'libetech.dump', archiveSha256: 'a'.repeat(64), shaVerified: true, sizeBytes: 4096, restoreVerifiedAt: observedAt, restoreVerified: true, matchedTables: 38 }),
+    ], now);
+    expect(wrongSplit.isGreen).toBe(false);
+    expect(wrongSplit.gateway.effectiveStatus).toBe('warn');
+    const htmlWrongSplit = renderToStaticMarkup(<OpsStatusView initial={wrongSplit} />);
+    expect(htmlWrongSplit).toContain('data-overall-status="warn"');
+    expect(htmlWrongSplit).toContain('data-is-green="false"');
+    expect(htmlWrongSplit).toContain('hermes-gateway 12/11 · hermes-ibs-gateway 8/9 · tổng 20/20');
+
+    // Client-side expiry past 15m clears green and hides per-gateway summary
+    const expired = deriveClientOpsStatus(evaluated, now.getTime() + 20 * 60 * 1000, null);
+    expect(expired.isGreen).toBe(false);
+    const htmlExpired = renderToStaticMarkup(<OpsStatusView initial={expired} />);
+    expect(htmlExpired).toContain('data-is-green="false"');
+    expect(htmlExpired).not.toContain('hermes-gateway 11/11 · hermes-ibs-gateway 9/9');
+  });
 });

@@ -81,6 +81,18 @@ export type BaseCheckView = {
   reasons: string[];
 };
 
+export type GatewayScopeView = {
+  unit: string;
+  label: string;
+  expectedProfiles: number | null;
+  processActive: boolean | null;
+  unitState: string | null;
+  connectedProfiles: number | null;
+  configuredProfiles: number | null;
+  status: EffectiveStatus;
+  evidenceObservedAt: string | null;
+};
+
 export type GatewayCheckView = BaseCheckView & {
   processActive: boolean | null;
   unitState: string | null;
@@ -89,6 +101,8 @@ export type GatewayCheckView = BaseCheckView & {
   reportedExpectedProfiles?: number | null;
   measurementSource: string | null;
   evidenceObservedAt: string | null;
+  duplicateProfilesDetected?: boolean;
+  gateways?: GatewayScopeView[];
 };
 
 export type PluginProfileView = BaseCheckView & {
@@ -364,6 +378,11 @@ function baseMissing(maxAgeSeconds: number, message: string): BaseCheckView {
   };
 }
 
+function normalizeUnitKey(unit: string): string {
+  const trimmed = unit.trim();
+  return trimmed.endsWith('.service') ? trimmed : `${trimmed}.service`;
+}
+
 function evaluateGateway(
   row: ObservationRow | undefined,
   nowMs: number,
@@ -393,6 +412,8 @@ function evaluateGateway(
   const evidenceObservedAt = asIso(p.evidenceObservedAt);
   const gatewayPid = asPosInt(p.gatewayPid);
   const gatewayState = asString(p.gatewayState);
+  const isMulti = measurementSource === 'hermes_gateway_multi_state';
+  const duplicateProfilesDetected = p.duplicateProfilesDetected === true;
   const reasons: string[] = [];
 
   if (!clk.ok) {
@@ -419,7 +440,173 @@ function evaluateGateway(
   }
 
   let effectiveStatus: EffectiveStatus = 'unmeasured';
-  if (processActive === false || unitState === 'failed' || unitState === 'inactive' || row.status === 'error') {
+  let multiScopes: GatewayScopeView[] | undefined;
+  let multiValid = false;
+  let multiConfigConsistent = false;
+
+  if (isMulti) {
+    const rawScopes = Array.isArray(p.gatewayScopes) ? p.gatewayScopes : [];
+    const parsedViews: GatewayScopeView[] = [];
+    const seenUnits = new Set<string>();
+    const seenPids = new Set<number>();
+    const scopeEvEpochs: number[] = [];
+    let allEntriesStructured = rawScopes.length >= 1 && rawScopes.length <= 20;
+    let allScopesLiveValid = allEntriesStructured;
+    let allScopesHaveExpected = allEntriesStructured;
+    let scopeConnectedSum = 0;
+    let scopeExpectedSum = 0;
+
+    for (const rawEntry of rawScopes) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        allEntriesStructured = false;
+        allScopesLiveValid = false;
+        allScopesHaveExpected = false;
+        continue;
+      }
+      const entry = rawEntry as Record<string, unknown>;
+      const sUnit = asString(entry.unit);
+      const sLabel = asString(entry.label) ?? (sUnit ? sUnit.replace(/\.service$/, '') : null);
+      const sExpectedRaw = asPosInt(entry.expectedProfiles);
+      const sExpected = sExpectedRaw ?? (rawScopes.length === 1 ? expectedProfiles : null);
+      const sActive = asBoolean(entry.processActive);
+      const sUnitState = asString(entry.unitState);
+      const sGwState = asString(entry.gatewayState);
+      const sPid = asPosInt(entry.pid);
+      const sConnected = asNonNegInt(entry.connectedProfiles);
+      const sConfigured = asNonNegInt(entry.configuredProfiles);
+      const sEvAt = asIso(entry.evidenceObservedAt);
+      const sEvClock = sEvAt
+        ? checkEvidenceClock(sEvAt, clk.createdAt!, nowMs, t.observationMaxAgeSeconds, t.futureSkewToleranceSeconds)
+        : { ok: false, missing: true, skewed: false, stale: true };
+
+      if (!sUnit || !sLabel) {
+        allEntriesStructured = false;
+        allScopesLiveValid = false;
+        allScopesHaveExpected = false;
+        continue;
+      }
+      if (sExpected === null || sExpected > 1000) {
+        allScopesHaveExpected = false;
+      } else {
+        scopeExpectedSum += sExpected;
+      }
+
+      const normUnit = normalizeUnitKey(sUnit);
+      const dupUnit = seenUnits.has(normUnit);
+      seenUnits.add(normUnit);
+      const dupPid = sPid !== null && seenPids.has(sPid);
+      if (sPid !== null) seenPids.add(sPid);
+
+      const scopeLiveOk =
+        !dupUnit &&
+        !dupPid &&
+        sActive === true &&
+        sUnitState === 'active' &&
+        sGwState === 'running' &&
+        sPid !== null &&
+        sConnected !== null &&
+        sConfigured !== null &&
+        sConnected <= sConfigured &&
+        sEvAt !== null &&
+        sEvClock.ok;
+
+      if (!scopeLiveOk) {
+        allScopesLiveValid = false;
+      } else {
+        scopeConnectedSum += sConnected;
+        scopeEvEpochs.push(Date.parse(sEvAt));
+      }
+
+      const scopeExactMatch =
+        scopeLiveOk &&
+        sExpected !== null &&
+        sConnected === sExpected &&
+        sConfigured === sExpected;
+
+      parsedViews.push({
+        unit: sUnit,
+        label: sLabel,
+        expectedProfiles: sExpected,
+        processActive: sActive,
+        unitState: sUnitState,
+        connectedProfiles: scopeLiveOk ? sConnected : null,
+        configuredProfiles: scopeLiveOk ? sConfigured : null,
+        status: !scopeLiveOk || sExpected === null ? 'unmeasured' : scopeExactMatch ? 'ok' : 'warn',
+        evidenceObservedAt: scopeLiveOk ? sEvAt : null,
+      });
+    }
+
+    if (parsedViews.length > 0) {
+      multiScopes = parsedViews;
+    }
+
+    const oldestEpoch = scopeEvEpochs.length ? Math.min(...scopeEvEpochs) : null;
+    const evMatchesOldest =
+      oldestEpoch !== null &&
+      evidenceObservedAt !== null &&
+      Date.parse(evidenceObservedAt) === oldestEpoch;
+    const sumMatches = duplicateProfilesDetected || (connectedProfiles !== null && scopeConnectedSum === connectedProfiles);
+
+    multiValid =
+      allEntriesStructured &&
+      allScopesLiveValid &&
+      processActive === true &&
+      unitState === 'active' &&
+      evMatchesOldest &&
+      sumMatches;
+
+    const mismatchedScopes: string[] = [];
+    if (multiValid && allScopesHaveExpected) {
+      for (const s of parsedViews) {
+        const exp = s.expectedProfiles!;
+        if (s.connectedProfiles !== exp) {
+          mismatchedScopes.push(`${s.label} ${s.connectedProfiles}/${exp}`);
+        } else if (s.configuredProfiles !== exp) {
+          mismatchedScopes.push(`${s.label} cấu hình ${s.configuredProfiles}/${exp}`);
+        }
+      }
+    }
+
+    multiConfigConsistent =
+      allScopesHaveExpected &&
+      expectedProfiles !== null &&
+      expectedProfiles > 0 &&
+      scopeExpectedSum === expectedProfiles;
+
+    if (row.status === 'error') {
+      effectiveStatus = 'error';
+      reasons.push(row.summary || 'Gateway gặp lỗi vận hành.');
+    } else if (duplicateProfilesDetected) {
+      effectiveStatus = 'warn';
+      reasons.push(row.summary || 'Phát hiện trùng tên hồ sơ Telegram giữa các gateway — không đạt ngưỡng xanh.');
+    } else if (!multiValid) {
+      effectiveStatus = 'unmeasured';
+      reasons.push(row.summary || 'Một hoặc nhiều gateway chưa đo đủ (inactive, lệch PID hoặc bằng chứng không hợp lệ) — chưa đo.');
+    } else if (connectedProfiles === null || expectedProfiles === null || expectedProfiles <= 0 || !allScopesHaveExpected) {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Thiếu kỳ vọng riêng từng gateway hoặc tổng mẫu số kỳ vọng (OPS_GATEWAYS / OPS_EXPECTED_PROFILES) — chưa đo.');
+    } else if (!multiConfigConsistent) {
+      effectiveStatus = 'unmeasured';
+      reasons.push(`Tổng kỳ vọng từng gateway (${scopeExpectedSum}) không khớp mẫu số kỳ vọng (${expectedProfiles}) — chưa đo.`);
+    } else if (mismatchedScopes.length > 0 || connectedProfiles !== expectedProfiles) {
+      effectiveStatus = 'warn';
+      const detail = mismatchedScopes.length
+        ? `Gateway lệch kỳ vọng (${mismatchedScopes.join(', ')}; tổng ${connectedProfiles}/${expectedProfiles}).`
+        : `Tổng số hồ sơ gateway kết nối lệch kỳ vọng (${connectedProfiles}/${expectedProfiles}).`;
+      reasons.push(row.summary && row.summary.includes('lệch') ? row.summary : detail);
+    } else if (row.status === 'warn') {
+      effectiveStatus = 'warn';
+      reasons.push(row.summary || 'Gateway có cảnh báo.');
+    } else if (row.status === 'unmeasured') {
+      effectiveStatus = 'unmeasured';
+      reasons.push(row.summary || 'Chưa đo đủ trạng thái gateway.');
+    } else if (row.status === 'ok') {
+      effectiveStatus = 'ok';
+    } else {
+      effectiveStatus = 'unmeasured';
+      reasons.push('Trạng thái gateway không xác định — chưa đo.');
+    }
+  } else if (processActive === false || unitState === 'failed' || unitState === 'inactive' || row.status === 'error') {
     effectiveStatus = 'error';
     reasons.push(`Tiến trình gateway không hoạt động (${unitState ?? 'không rõ'}).`);
   } else if (loadState === 'not-found' || unitState === 'not-found') {
@@ -445,9 +632,9 @@ function evaluateGateway(
     } else if (!ev.ok) {
       effectiveStatus = 'unmeasured';
       reasons.push(ev.skewed ? 'Mốc thời gian bằng chứng gateway lệch tương lai — chưa đo.' : 'Dữ liệu số hồ sơ kết nối từ nguồn gateway đã cũ — chưa đo.');
-    } else if (connectedProfiles < expectedProfiles) {
+    } else if (connectedProfiles !== expectedProfiles) {
       effectiveStatus = 'warn';
-      reasons.push(`Số hồ sơ gateway kết nối thấp hơn kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
+      reasons.push(`Số hồ sơ gateway kết nối lệch kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
     } else if (reportedExpectedProfiles !== null && reportedExpectedProfiles !== expectedProfiles) {
       effectiveStatus = 'warn';
       reasons.push(`Tệp nguồn gateway khai mẫu số ${reportedExpectedProfiles}, lệch cấu hình kỳ vọng ${expectedProfiles}.`);
@@ -465,9 +652,11 @@ function evaluateGateway(
     }
   }
 
+  const exposedConnected = isMulti && (!multiValid || !multiConfigConsistent || duplicateProfilesDetected) ? null : connectedProfiles;
+
   return {
     effectiveStatus,
-    label: effectiveStatus === 'ok' ? `Đang chạy (${connectedProfiles}/${expectedProfiles})` : statusLabel(effectiveStatus),
+    label: effectiveStatus === 'ok' ? `Đang chạy (${exposedConnected}/${expectedProfiles})` : statusLabel(effectiveStatus),
     observedAt: clk.createdAt,
     ageSeconds: clk.ageSeconds,
     maxAgeSeconds: t.observationMaxAgeSeconds,
@@ -478,11 +667,13 @@ function evaluateGateway(
     reasons,
     processActive,
     unitState,
-    connectedProfiles,
+    connectedProfiles: exposedConnected,
     expectedProfiles,
     reportedExpectedProfiles,
     measurementSource,
     evidenceObservedAt,
+    ...(duplicateProfilesDetected ? { duplicateProfilesDetected: true } : {}),
+    ...(multiScopes ? { gateways: multiScopes } : {}),
   };
 }
 
@@ -495,13 +686,49 @@ function extractLiveGatewayIdentity(
   const clk = checkRowClock(row, nowMs, t, 'gateway');
   if (!clk.ok || !clk.createdAt) return null;
   const p = row.payload ?? {};
-  if (asBoolean(p.processActive) !== true) return null;
-  if (asString(p.measurementSource) !== 'hermes_gateway_state') return null;
+  const source = asString(p.measurementSource);
+  if (source !== 'hermes_gateway_state' && source !== 'hermes_gateway_multi_state') return null;
   if (asString(p.gatewayState) !== 'running') return null;
   const pid = asPosInt(p.gatewayPid);
   if (pid === null) return null;
+
+  let identityEvIso: string | null = null;
+  if (source === 'hermes_gateway_multi_state') {
+    const primaryUnit = normalizeUnitKey(asString(p.primaryGatewayUnit) ?? 'hermes-gateway.service');
+    const rawScopes = Array.isArray(p.gatewayScopes) ? p.gatewayScopes : [];
+    let matchedPrimary: Record<string, unknown> | null = null;
+    let matchingPidCount = 0;
+    for (const rawEntry of rawScopes) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+      const entry = rawEntry as Record<string, unknown>;
+      const entryPid = asPosInt(entry.pid);
+      if (entryPid === pid) matchingPidCount += 1;
+      const entryUnit = asString(entry.unit);
+      if (entryUnit && normalizeUnitKey(entryUnit) === primaryUnit) {
+        matchedPrimary = entry;
+      }
+    }
+    if (!matchedPrimary || matchingPidCount !== 1) return null;
+    if (
+      asBoolean(matchedPrimary.processActive) !== true ||
+      asString(matchedPrimary.unitState) !== 'active' ||
+      asString(matchedPrimary.gatewayState) !== 'running' ||
+      asPosInt(matchedPrimary.pid) !== pid
+    ) {
+      return null;
+    }
+    const scopeEv = asIso(matchedPrimary.evidenceObservedAt);
+    const payloadIdentityEv = asIso(p.gatewayIdentityObservedAt);
+    if (!scopeEv) return null;
+    if (payloadIdentityEv && Date.parse(payloadIdentityEv) !== Date.parse(scopeEv)) return null;
+    identityEvIso = scopeEv;
+  } else {
+    if (asBoolean(p.processActive) !== true) return null;
+    identityEvIso = asIso(p.evidenceObservedAt);
+  }
+
   const ev = checkEvidenceClock(
-    asIso(p.evidenceObservedAt),
+    identityEvIso,
     clk.createdAt,
     nowMs,
     t.observationMaxAgeSeconds,
