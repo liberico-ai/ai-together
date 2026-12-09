@@ -2473,6 +2473,406 @@ print(json.dumps({'ok': True}))
     expect(dupSnap.plugins.effectiveStatus).toBe('warn');
     expect(dupSnap.plugins.profiles[0].duplicateDetected).toBe(true);
   });
+
+  test('G1: OPS_GATEWAYS counts 11+9=20 across two gateways (green), fails closed on inactive/PID-mismatch/duplicate-profile/stale/symlink/FA#1, and preserves legacy single-gateway mode', async () => {
+    const {
+      assertNoSecretsInObservation,
+      buildOpsCollectorConfigFromEnv,
+      collectOpsObservations,
+      parseOpsGatewaysEnv,
+      writeOpsObservations,
+    } = await import('../src/server/ops-observer');
+    const { evaluateOpsStatus, OpsStatusService } = await import('../src/server/ops-status');
+
+    const dbNowMs = Date.parse((await h.operator.query<{ n: string }>('SELECT now()::text AS n')).rows[0].n);
+    const now = new Date(dbNowMs);
+    const dir = path.join(tmpDir, 'g1-two-gateways');
+    await mkdir(dir, { recursive: true });
+    const fx = await writeFixtureFiles('g1-two-gateways-fx', now);
+
+    // Prepare single valid plugin copy on disk + PID-bound runtime receipt for libetech on main gateway
+    const bundledPluginsDir = path.join(dir, 'hermes-agent-plugins');
+    const userPluginsDir = path.join(dir, 'profile-plugins');
+    const bridgeDir = path.join(userPluginsDir, 'libetech-ai-os-bridge');
+    await mkdir(bundledPluginsDir, { recursive: true });
+    await mkdir(bridgeDir, { recursive: true });
+    await writeFile(path.join(bridgeDir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.7"\n', 'utf8');
+    await writeFile(path.join(bridgeDir, '__init__.py'), 'VERSION = "0.3.7"\n', 'utf8');
+
+    const mainPid = 2639568;
+    const ibsPid = 2641001;
+    const mainStartTime = 1765111111;
+    const ibsStartTime = 1765222222;
+    const gwBootMs = now.getTime() - 2 * 3600 * 1000;
+    const pluginLoadedAt = new Date(gwBootMs + 2000).toISOString();
+    const plReceiptFile = path.join(dir, 'plugin-runtime.json');
+    await writeFile(plReceiptFile, JSON.stringify({
+      observedAt: pluginLoadedAt,
+      profiles: [{
+        profile: 'libetech',
+        pluginName: 'libetech-ai-os-bridge',
+        loadedVersion: '0.3.7',
+        loadedPath: bridgeDir,
+        verificationMethod: 'runtime_receipt',
+        duplicateDetected: false,
+        observedAt: pluginLoadedAt,
+        gatewayPid: mainPid,
+        gatewayStartTime: mainStartTime,
+      }],
+    }), { mode: 0o600 });
+
+    const mainProfiles = [
+      'default', 'donhang', 'giaovan', 'hcns', 'kho', 'kinhdoanh',
+      'libetech', 'marketing', 'tckt', 'thuky', 'xeca',
+    ];
+    const ibsTelegramProfiles = [
+      'ibshi', 'ibshi-hcns', 'ibshi-kt', 'ibshi-sales', 'ibshi-sx',
+      'ibshi-tb', 'ibshi-tckt', 'ibshi-tm', 'ibshiqaqc',
+    ];
+
+    const buildCustomGatewayJson = (opts: {
+      pid: number;
+      startTime: number;
+      hermesHome: string;
+      servedProfiles: string[];
+      telegramProfiles: string[];
+      disconnectedProfiles?: string[];
+      updatedAt: string;
+      gatewayState?: string;
+    }) => {
+      const disconnected = new Set(opts.disconnectedProfiles ?? []);
+      const platforms: Record<string, Record<string, unknown>> = {};
+      for (const prof of opts.telegramProfiles) {
+        const key = prof === 'default' ? 'telegram' : `${prof}:telegram`;
+        const isDown = disconnected.has(prof);
+        platforms[key] = {
+          state: isDown ? 'retrying' : 'connected',
+          error_code: isDown ? 'NETWORK_ERROR' : null,
+          error_message: null,
+          needs_attention: isDown,
+          retrying_since: isDown ? opts.updatedAt : null,
+          updated_at: opts.updatedAt,
+          writer_pid: opts.pid,
+          writer_start_time: opts.startTime,
+        };
+      }
+      return JSON.stringify({
+        pid: opts.pid,
+        kind: 'hermes-gateway',
+        argv: ['/usr/bin/python3', '-m', 'gateway.run'],
+        start_time: opts.startTime,
+        hermes_home: opts.hermesHome,
+        code_sha: 'bf0203a794a07aac3ff764972ab9087baa4e4f4e',
+        code_version: '0.22.5',
+        gateway_state: opts.gatewayState ?? 'running',
+        exit_reason: null,
+        restart_requested: false,
+        active_agents: 0,
+        active_work: null,
+        served_profiles: opts.servedProfiles,
+        parked_profiles: {},
+        multiplex_standalone_reason: null,
+        session_store: { status: 'ok' },
+        platforms,
+        updated_at: opts.updatedAt,
+      });
+    };
+
+    const mainStateFile = path.join(dir, 'main_gateway_state.json');
+    const ibsStateFile = path.join(dir, 'ibs_gateway_state.json');
+    const writeHealthyTwoGateways = async () => {
+      await writeFile(mainStateFile, buildCustomGatewayJson({
+        pid: mainPid,
+        startTime: mainStartTime,
+        hermesHome: '/home/iptech/.hermes',
+        servedProfiles: mainProfiles,
+        telegramProfiles: mainProfiles,
+        updatedAt: new Date(now.getTime() - 12_000).toISOString(),
+      }), 'utf8');
+      await chmod(mainStateFile, 0o664);
+
+      // IBS gateway has `default` in served_profiles WITHOUT Telegram configured (must NOT be counted or flagged as duplicate!)
+      await writeFile(ibsStateFile, buildCustomGatewayJson({
+        pid: ibsPid,
+        startTime: ibsStartTime,
+        hermesHome: '/home/iptech/.hermes-ibs',
+        servedProfiles: ['default', ...ibsTelegramProfiles],
+        telegramProfiles: ibsTelegramProfiles,
+        updatedAt: new Date(now.getTime() - 18_000).toISOString(),
+      }), 'utf8');
+      await chmod(ibsStateFile, 0o664);
+    };
+    await writeHealthyTwoGateways();
+
+    const makeTwoGwUnits = (overrides?: {
+      mainActive?: string;
+      ibsActive?: string;
+      mainPid?: number | null;
+      ibsPid?: number | null;
+    }) => async (unit: string) => {
+      if (unit === 'hermes-gateway.service') {
+        const st = overrides?.mainActive ?? 'active';
+        return {
+          loadState: 'loaded',
+          activeState: st,
+          subState: st === 'active' ? 'running' : 'dead',
+          unitFileState: 'enabled',
+          result: 'success',
+          execMainStatus: 0,
+          execMainExitTimestampUs: null,
+          mainPid: overrides && 'mainPid' in overrides ? overrides.mainPid : (st === 'active' ? mainPid : 0),
+          execMainStartTimestampUs: String(gwBootMs * 1000),
+        };
+      }
+      if (unit === 'hermes-ibs-gateway.service') {
+        const st = overrides?.ibsActive ?? 'active';
+        return {
+          loadState: 'loaded',
+          activeState: st,
+          subState: st === 'active' ? 'running' : 'dead',
+          unitFileState: 'enabled',
+          result: 'success',
+          execMainStatus: 0,
+          execMainExitTimestampUs: null,
+          mainPid: overrides && 'ibsPid' in overrides ? overrides.ibsPid : (st === 'active' ? ibsPid : 0),
+          execMainStartTimestampUs: String(gwBootMs * 1000),
+        };
+      }
+      return makeMockUnits(now, 'not-found')(unit);
+    };
+
+    const runMulti = async (opts?: {
+      gatewaysEnv?: string;
+      units?: Parameters<typeof makeTwoGwUnits>[0];
+      expectedProfiles?: string;
+    }) => {
+      const cfg = buildOpsCollectorConfigFromEnv({
+        OPS_GATEWAY_UNIT: 'hermes-gateway.service',
+        OPS_GATEWAYS: opts?.gatewaysEnv ?? `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${ibsStateFile}`,
+        OPS_EXPECTED_PLUGIN_VERSION: '0.3.7',
+        OPS_EXPECTED_PROFILES: opts?.expectedProfiles ?? '20',
+        OPS_REMINDERS_EXPECTED: 'disabled',
+        OPS_PLUGIN_RUNTIME_FILE: plReceiptFile,
+        OPS_PLUGIN_SCAN_DIRS: `${bundledPluginsDir}:${userPluginsDir}`,
+        OPS_OUTBOX_STATUS_FILE: fx.obFile,
+        OPS_BACKUP_DIR: fx.bkDir,
+      });
+      const obs = await collectOpsObservations(cfg, {
+        now: () => now,
+        hostname: () => 'd1-ai1',
+        readSystemdUnit: makeTwoGwUnits(opts?.units),
+      });
+      for (const o of obs) assertNoSecretsInObservation(o);
+      return {
+        obs,
+        ev: evaluateOpsStatus(toRows(obs, now.toISOString()), new Date(dbNowMs + 5_000)),
+      };
+    };
+
+    // 1) Two gateways healthy (11/11 + 9/9 = 20/20, comma-separated OPS_GATEWAYS) -> GREEN + exact per-gateway summary + FA #1 isolation
+    const healthy = await runMulti();
+    const gwObs = healthy.obs.find(o => o.kind === 'gateway')!;
+    expect(gwObs.status).toBe('ok');
+    expect(gwObs.summary).toBe('hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20');
+    expect(healthy.ev.isGreen).toBe(true);
+    expect(healthy.ev.overallStatus).toBe('ok');
+    expect(healthy.ev.gateway.effectiveStatus).toBe('ok');
+    expect(healthy.ev.gateway.connectedProfiles).toBe(20);
+    expect(healthy.ev.gateway.expectedProfiles).toBe(20);
+    expect(healthy.ev.gateway.measurementSource).toBe('hermes_gateway_multi_state');
+    expect(healthy.ev.gateway.gateways).toHaveLength(2);
+    expect(healthy.ev.gateway.gateways?.[0]).toMatchObject({ label: 'hermes-gateway', connectedProfiles: 11, configuredProfiles: 11, status: 'ok' });
+    expect(healthy.ev.gateway.gateways?.[1]).toMatchObject({ label: 'hermes-ibs-gateway', connectedProfiles: 9, configuredProfiles: 9, status: 'ok' });
+    expect(healthy.ev.plugins.effectiveStatus).toBe('ok');
+    // FA #1: observation payload MUST NOT persist IBS HI profile rosters or hermes_home
+    const serializedGwPayload = JSON.stringify(gwObs.payload);
+    for (const ibsName of ibsTelegramProfiles) {
+      expect(serializedGwPayload).not.toContain(ibsName);
+    }
+    expect(serializedGwPayload).not.toContain('.hermes-ibs');
+
+    // End-to-end DB write + OpsStatusService.snapshot stays GREEN
+    await writeOpsObservations(h.operator, ids.tenant, healthy.obs);
+    const snap = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 5_000) });
+    expect(snap.isGreen).toBe(true);
+    expect(snap.gateway.summary).toBe('hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20');
+    expect(snap.gateway.gateways?.map(g => `${g.label} ${g.connectedProfiles}/${g.configuredProfiles}`)).toEqual([
+      'hermes-gateway 11/11',
+      'hermes-ibs-gateway 9/9',
+    ]);
+
+    // 1b) Newline-separated OPS_GATEWAYS works identically
+    const newlineRes = await runMulti({
+      gatewaysEnv: `hermes-gateway.service=${mainStateFile}\nhermes-ibs-gateway.service=${ibsStateFile}\n`,
+    });
+    expect(newlineRes.ev.isGreen).toBe(true);
+    expect(newlineRes.ev.gateway.connectedProfiles).toBe(20);
+
+    // 2) One gateway inactive -> «chưa đo» (unmeasured), NEVER green (test BOTH gateway 2 inactive AND gateway 1 inactive)
+    const gw2Inactive = await runMulti({ units: { ibsActive: 'inactive' } });
+    expect(gw2Inactive.obs.find(o => o.kind === 'gateway')?.status).toBe('unmeasured');
+    expect(gw2Inactive.ev.isGreen).toBe(false);
+    expect(gw2Inactive.ev.gateway.effectiveStatus).toBe('unmeasured');
+    expect(gw2Inactive.ev.gateway.label).toContain('chưa đo');
+    expect(gw2Inactive.ev.gateway.connectedProfiles).toBeNull();
+    expect(gw2Inactive.ev.gateway.summary).toContain('hermes-ibs-gateway chưa đo');
+    // Primary gateway is still active -> libetech plugin check remains independently verified
+    expect(gw2Inactive.ev.plugins.effectiveStatus).toBe('ok');
+
+    const gw1Inactive = await runMulti({ units: { mainActive: 'inactive' } });
+    expect(gw1Inactive.ev.isGreen).toBe(false);
+    expect(gw1Inactive.ev.gateway.effectiveStatus).toBe('unmeasured');
+    expect(gw1Inactive.ev.gateway.label).toContain('chưa đo');
+    expect(gw1Inactive.ev.plugins.effectiveStatus).toBe('unmeasured');
+
+    // 3) PID mismatch on gateway 2 -> «chưa đo» (unmeasured), NEVER green
+    const gw2PidMismatch = await runMulti({ units: { ibsPid: ibsPid + 777 } });
+    expect(gw2PidMismatch.obs.find(o => o.kind === 'gateway')?.status).toBe('unmeasured');
+    expect(gw2PidMismatch.ev.isGreen).toBe(false);
+    expect(gw2PidMismatch.ev.gateway.effectiveStatus).toBe('unmeasured');
+    expect(gw2PidMismatch.ev.gateway.label).toContain('chưa đo');
+    expect(gw2PidMismatch.ev.gateway.connectedProfiles).toBeNull();
+    expect(gw2PidMismatch.ev.gateway.summary).toContain('PID tệp');
+
+    // 3b) Same PID reported by both gateways -> «chưa đo» (anti-double-count), NEVER green
+    await writeFile(ibsStateFile, buildCustomGatewayJson({
+      pid: mainPid,
+      startTime: ibsStartTime,
+      hermesHome: '/home/iptech/.hermes-ibs',
+      servedProfiles: ['default', ...ibsTelegramProfiles],
+      telegramProfiles: ibsTelegramProfiles,
+      updatedAt: now.toISOString(),
+    }), 'utf8');
+    await chmod(ibsStateFile, 0o664);
+    const samePidRes = await runMulti({ units: { ibsPid: mainPid } });
+    expect(samePidRes.ev.isGreen).toBe(false);
+    expect(samePidRes.ev.gateway.effectiveStatus).toBe('unmeasured');
+    await writeHealthyTwoGateways();
+
+    // 3c) Symlink or stale updated_at on gateway 2 -> «chưa đo», NEVER green
+    const ibsSymlink = path.join(dir, 'ibs_symlink.json');
+    await symlink(ibsStateFile, ibsSymlink);
+    const symRes = await runMulti({
+      gatewaysEnv: `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${ibsSymlink}`,
+    });
+    expect(symRes.ev.isGreen).toBe(false);
+    expect(symRes.ev.gateway.effectiveStatus).toBe('unmeasured');
+
+    await writeFile(ibsStateFile, buildCustomGatewayJson({
+      pid: ibsPid,
+      startTime: ibsStartTime,
+      hermesHome: '/home/iptech/.hermes-ibs',
+      servedProfiles: ['default', ...ibsTelegramProfiles],
+      telegramProfiles: ibsTelegramProfiles,
+      updatedAt: new Date(now.getTime() - 20 * 60 * 1000).toISOString(),
+    }), 'utf8');
+    await chmod(ibsStateFile, 0o664);
+    const staleGw2 = await runMulti();
+    expect(staleGw2.ev.isGreen).toBe(false);
+    expect(staleGw2.ev.gateway.effectiveStatus).toBe('unmeasured');
+    await writeHealthyTwoGateways();
+
+    // 4) Duplicate Telegram profile name across the two gateways -> NOT green, clear reason
+    await writeFile(ibsStateFile, buildCustomGatewayJson({
+      pid: ibsPid,
+      startTime: ibsStartTime,
+      hermesHome: '/home/iptech/.hermes-ibs',
+      servedProfiles: ['default', 'libetech', ...ibsTelegramProfiles.slice(1)],
+      telegramProfiles: ['libetech', ...ibsTelegramProfiles.slice(1)],
+      updatedAt: now.toISOString(),
+    }), 'utf8');
+    await chmod(ibsStateFile, 0o664);
+    const dupProfileRes = await runMulti();
+    expect(dupProfileRes.ev.isGreen).toBe(false);
+    expect(dupProfileRes.ev.gateway.effectiveStatus).toBe('warn');
+    expect(dupProfileRes.ev.gateway.duplicateProfilesDetected).toBe(true);
+    expect(dupProfileRes.ev.gateway.connectedProfiles).toBeNull();
+    expect(dupProfileRes.ev.gateway.summary).toContain('Trùng tên hồ sơ Telegram');
+    expect(dupProfileRes.ev.gateway.summary).toContain('libetech');
+    // Evaluator defense-in-depth: even a forged DB row with status='ok' + duplicateProfilesDetected=true stays warn (NOT green)
+    const forgedDup = evaluateOpsStatus(
+      toRows(
+        dupProfileRes.obs.map(o => (o.kind === 'gateway' ? { ...o, status: 'ok' as const, payload: { ...o.payload, connectedProfiles: 20 } } : o)),
+        now.toISOString(),
+      ),
+      new Date(dbNowMs + 5_000),
+    );
+    expect(forgedDup.isGreen).toBe(false);
+    expect(forgedDup.gateway.effectiveStatus).toBe('warn');
+    expect(forgedDup.gateway.connectedProfiles).toBeNull();
+    await writeHealthyTwoGateways();
+
+    // 4b) Degraded count (11/11 + 8/9 = 19/20) -> warn, NOT green
+    await writeFile(ibsStateFile, buildCustomGatewayJson({
+      pid: ibsPid,
+      startTime: ibsStartTime,
+      hermesHome: '/home/iptech/.hermes-ibs',
+      servedProfiles: ['default', ...ibsTelegramProfiles],
+      telegramProfiles: ibsTelegramProfiles,
+      disconnectedProfiles: ['ibshiqaqc'],
+      updatedAt: now.toISOString(),
+    }), 'utf8');
+    await chmod(ibsStateFile, 0o664);
+    const degRes = await runMulti();
+    expect(degRes.ev.isGreen).toBe(false);
+    expect(degRes.ev.gateway.effectiveStatus).toBe('warn');
+    expect(degRes.ev.gateway.connectedProfiles).toBe(19);
+    expect(degRes.ev.gateway.summary).toBe('hermes-gateway 11/11 · hermes-ibs-gateway 8/9 · tổng 19/20');
+    await writeHealthyTwoGateways();
+
+    // 4c) Invalid OPS_GATEWAYS syntax / placeholder / duplicate unit / duplicate path fails closed -> «chưa đo»
+    for (const badEnv of [
+      'hermes-gateway.service=/tmp/a.json,hermes-ibs-gateway.service=<đường_tệp_gateway_state_ibs>',
+      'bad_no_equals',
+      `hermes-gateway.service=${mainStateFile},hermes-gateway=${ibsStateFile}`,
+      `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${mainStateFile}`,
+    ]) {
+      expect(parseOpsGatewaysEnv(badEnv).error, badEnv).not.toBeNull();
+      const badRes = await runMulti({ gatewaysEnv: badEnv });
+      expect(badRes.ev.isGreen, badEnv).toBe(false);
+      expect(badRes.ev.gateway.effectiveStatus, badEnv).toBe('unmeasured');
+    }
+
+    // 5) Backward compatibility: OPS_GATEWAYS unset falls back cleanly to legacy OPS_GATEWAY_UNIT + OPS_HERMES_GATEWAY_STATE_FILE
+    const legacyStateFile = path.join(dir, 'legacy_single_20.json');
+    await writeFile(legacyStateFile, JSON.stringify(buildHermesGatewayState({
+      pid: mainPid,
+      startTime: mainStartTime,
+      updatedAt: now.toISOString(),
+      connectedCount: 20,
+    })), 'utf8');
+    await chmod(legacyStateFile, 0o664);
+    const legacyCfg = buildOpsCollectorConfigFromEnv({
+      OPS_GATEWAY_UNIT: 'hermes-gateway.service',
+      OPS_HERMES_GATEWAY_STATE_FILE: legacyStateFile,
+      OPS_EXPECTED_PLUGIN_VERSION: '0.3.7',
+      OPS_EXPECTED_PROFILES: '20',
+      OPS_REMINDERS_EXPECTED: 'disabled',
+      OPS_PLUGIN_RUNTIME_FILE: plReceiptFile,
+      OPS_PLUGIN_SCAN_DIRS: `${bundledPluginsDir}:${userPluginsDir}`,
+      OPS_OUTBOX_STATUS_FILE: fx.obFile,
+      OPS_BACKUP_DIR: fx.bkDir,
+    });
+    expect(legacyCfg.gateways).toBeUndefined();
+    expect(legacyCfg.gatewaysConfigError).toBeNull();
+    const legacyObs = await collectOpsObservations(legacyCfg, {
+      now: () => now,
+      hostname: () => 'd1-ai1',
+      readSystemdUnit: makeTwoGwUnits(),
+    });
+    const legacyEv = evaluateOpsStatus(toRows(legacyObs, now.toISOString()), new Date(dbNowMs + 5_000));
+    expect(legacyEv.isGreen).toBe(true);
+    expect(legacyEv.gateway.measurementSource).toBe('hermes_gateway_state');
+    expect(legacyEv.gateway.connectedProfiles).toBe(20);
+
+    // 6) Deploy templates document OPS_GATEWAYS and preserve sandbox read access under /home/iptech
+    const envExample = await readFile(path.join(process.cwd(), 'deploy/ops-observe.env.example'), 'utf8');
+    const unitFile = await readFile(path.join(process.cwd(), 'deploy/libetech-ai-os-ops-observe.service'), 'utf8');
+    expect(envExample).toContain('OPS_GATEWAYS=');
+    expect(envExample).toContain('OPS_EXPECTED_PROFILES=20');
+    expect(unitFile).toContain('OPS_GATEWAYS');
+    expect(unitFile).not.toMatch(/^\s*ProtectHome\s*=/m);
+  });
 });
 
 describe('GV-11 V4 B2: evaluateBackup restore-receipt rules (8-day window & exact archive match)', () => {

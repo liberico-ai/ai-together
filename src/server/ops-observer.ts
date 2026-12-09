@@ -38,6 +38,11 @@ export type SystemdUnitInfo = {
   execMainStartTimestampUs?: string | null;
 };
 
+export type GatewaySourceConfig = {
+  unit: string;
+  stateFile: string;
+};
+
 export type OpsCollectorConfig = {
   gatewayUnit: string;
   outboxUnit: string;
@@ -50,6 +55,10 @@ export type OpsCollectorConfig = {
   remindersExpected?: RemindersExpectedState | null;
   /** Required plugin profile names that must appear in every observation run (default: ['libetech']). */
   requiredPluginProfiles?: string[];
+  /** Multi-gateway Hermes sources (`OPS_GATEWAYS`, list of `unit=path`). Takes precedence over single-gateway `gatewayUnit` + `hermesGatewayStateFile` when set. */
+  gateways?: GatewaySourceConfig[];
+  /** Non-null if `OPS_GATEWAYS` was provided in env but invalid (forces fail-closed «chưa đo»). */
+  gatewaysConfigError?: string | null;
   /** Direct read-only path to Hermes `gateway_state.json` (N1; takes precedence over `gatewayStatusFile` when set). */
   hermesGatewayStateFile?: string;
   gatewayStatusFile?: string;
@@ -95,6 +104,88 @@ const YAML_NULL_LITERALS = new Set(['~', 'null']);
 const YAML_BOOL_LITERALS = new Set(['true', 'false']);
 const PLUGIN_INIT_VERSION_RE = /^VERSION\s*=\s*(['"])([^'"]+)\1\s*(?:#.*)?$/;
 const MAX_PLUGIN_SCAN_DEPTH = 2;
+const MAX_CONFIGURED_GATEWAYS = 20;
+const SAFE_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function normalizeSystemdUnitName(unit: string): string {
+  const trimmed = unit.trim();
+  return trimmed.endsWith('.service') ? trimmed : `${trimmed}.service`;
+}
+
+function shortGatewayLabel(unit: string): string {
+  return unit.trim().replace(/\.service$/, '');
+}
+
+function validateGatewaySources(
+  sources: GatewaySourceConfig[],
+): { ok: true; sources: GatewaySourceConfig[] } | { ok: false; error: string } {
+  if (!Array.isArray(sources) || sources.length === 0) {
+    return { ok: false, error: 'Cấu hình OPS_GATEWAYS trống — chưa đo.' };
+  }
+  if (sources.length > MAX_CONFIGURED_GATEWAYS) {
+    return { ok: false, error: `Cấu hình OPS_GATEWAYS vượt quá ${MAX_CONFIGURED_GATEWAYS} gateway — chưa đo.` };
+  }
+  const seenUnits = new Set<string>();
+  const seenPaths = new Set<string>();
+  const clean: GatewaySourceConfig[] = [];
+  for (const item of sources) {
+    const unit = typeof item?.unit === 'string' ? item.unit.trim() : '';
+    const stateFile = typeof item?.stateFile === 'string' ? item.stateFile.trim() : '';
+    if (!unit || !SAFE_UNIT_RE.test(unit)) {
+      return { ok: false, error: 'Tên unit trong OPS_GATEWAYS không hợp lệ — chưa đo.' };
+    }
+    if (!stateFile || stateFile.length > 512 || hasControlChars(stateFile) || stateFile.includes('<') || stateFile.includes('>')) {
+      return { ok: false, error: `Đường tệp gateway_state.json của ${shortGatewayLabel(unit)} không hợp lệ hoặc còn placeholder — chưa đo.` };
+    }
+    const normUnit = normalizeSystemdUnitName(unit);
+    if (seenUnits.has(normUnit)) {
+      return { ok: false, error: `Cấu hình OPS_GATEWAYS bị trùng unit (${shortGatewayLabel(unit)}) — chưa đo.` };
+    }
+    seenUnits.add(normUnit);
+    const normPath = path.resolve(stateFile);
+    if (seenPaths.has(normPath)) {
+      return { ok: false, error: 'Cấu hình OPS_GATEWAYS bị trùng đường tệp gateway_state.json — chưa đo.' };
+    }
+    seenPaths.add(normPath);
+    clean.push({ unit, stateFile });
+  }
+  return { ok: true, sources: clean };
+}
+
+/**
+ * Parses `OPS_GATEWAYS` (comma- or newline-separated `unit=state_file` entries).
+ * Returns `{ gateways: undefined, error: null }` when unset/blank so legacy single-gateway config stays active.
+ */
+export function parseOpsGatewaysEnv(
+  raw: string | undefined,
+): { gateways?: GatewaySourceConfig[]; error: string | null } {
+  if (raw === undefined || raw.trim() === '') {
+    return { gateways: undefined, error: null };
+  }
+  const parts = raw
+    .split(/[\r\n,]+/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return { gateways: undefined, error: 'Cấu hình OPS_GATEWAYS không có cặp unit=đường_tệp hợp lệ — chưa đo.' };
+  }
+  const parsed: GatewaySourceConfig[] = [];
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) {
+      return { gateways: undefined, error: 'Cấu hình OPS_GATEWAYS sai cú pháp (phải là unit=đường_tệp) — chưa đo.' };
+    }
+    parsed.push({
+      unit: part.slice(0, eq).trim(),
+      stateFile: part.slice(eq + 1).trim(),
+    });
+  }
+  const validated = validateGatewaySources(parsed);
+  if (!validated.ok) {
+    return { gateways: undefined, error: validated.error };
+  }
+  return { gateways: validated.sources, error: null };
+}
 
 /**
  * Single authoritative source of collector expectations & paths (`ops-observe.env`).
@@ -134,6 +225,8 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
     ? rawScanDirs.split(/[:,]/).map(s => s.trim()).filter(Boolean)
     : undefined;
 
+  const parsedGateways = parseOpsGatewaysEnv(env.OPS_GATEWAYS);
+
   return {
     gatewayUnit: env.OPS_GATEWAY_UNIT?.trim() || 'hermes-gateway.service',
     outboxUnit: env.OPS_OUTBOX_UNIT?.trim() || 'libetech-ai-os-outbox',
@@ -142,6 +235,8 @@ export function buildOpsCollectorConfigFromEnv(env: Record<string, string | unde
     expectedProfiles,
     remindersExpected,
     requiredPluginProfiles: requiredPluginProfiles.length ? requiredPluginProfiles : ['libetech'],
+    gateways: parsedGateways.gateways,
+    gatewaysConfigError: parsedGateways.error,
     hermesGatewayStateFile: env.OPS_HERMES_GATEWAY_STATE_FILE?.trim() || undefined,
     gatewayStatusFile: env.OPS_GATEWAY_STATUS_FILE?.trim() || undefined,
     pluginRuntimeFile: env.OPS_PLUGIN_RUNTIME_FILE?.trim() || undefined,
@@ -210,14 +305,14 @@ export function assertNoSecretsInObservation(obs: ObservationInput): void {
 }
 
 /** Reads an operator-managed JSON status file fail-closed: rejects symlinks, world-writable files, and oversized files. */
-async function readSafeJsonFile(filePath: string): Promise<{ data: unknown } | null> {
+async function readSafeJsonFile(filePath: string): Promise<{ data: unknown; fileIdentity: string } | null> {
   try {
     const st = await lstat(filePath);
     if (st.isSymbolicLink() || !st.isFile()) return null;
     if ((st.mode & 0o002) !== 0) return null;
     if (st.size > MAX_JSON_FILE_BYTES) return null;
     const raw = await readFile(filePath, 'utf8');
-    return { data: JSON.parse(raw) };
+    return { data: JSON.parse(raw), fileIdentity: `${st.dev}:${st.ino}` };
   } catch {
     return null;
   }
@@ -682,26 +777,41 @@ function resolveGatewayStartedAtIso(
 }
 
 /**
- * Counts Telegram adapters in `state === 'connected'` strictly within Hermes's `served_profiles`.
+ * Extracts Telegram-configured and connected profile names strictly within Hermes's `served_profiles`.
  * Per NousResearch/hermes-agent@bf0203a7 (`gateway/status.py:1359-1376`, `gateway/platforms/base.py:2151-2154`),
  * secondary profiles use `<profile>:telegram` while the `default` profile uses bare `telegram` (or `default:telegram`).
+ * Profiles in `served_profiles` without a Telegram adapter entry (e.g., `default` on IBS HI gateway) are excluded.
  */
-export function countHermesConnectedTelegramProfiles(
+export function inspectHermesTelegramProfiles(
   servedProfiles: string[],
   platforms: Record<string, { state: string }>,
-): number {
-  let connected = 0;
+): { configuredProfiles: string[]; connectedProfiles: string[] } {
+  const configuredProfiles: string[] = [];
+  const connectedProfiles: string[] = [];
   const seen = new Set<string>();
   for (const rawName of servedProfiles) {
     const name = rawName.trim();
     if (!name || seen.has(name)) continue;
     seen.add(name);
     const entry = platforms[`${name}:telegram`] ?? (name === 'default' ? platforms.telegram : undefined);
-    if (entry && entry.state === 'connected') {
-      connected += 1;
+    if (entry) {
+      configuredProfiles.push(name);
+      if (entry.state === 'connected') {
+        connectedProfiles.push(name);
+      }
     }
   }
-  return connected;
+  return { configuredProfiles, connectedProfiles };
+}
+
+/**
+ * Counts Telegram adapters in `state === 'connected'` strictly within Hermes's `served_profiles`.
+ */
+export function countHermesConnectedTelegramProfiles(
+  servedProfiles: string[],
+  platforms: Record<string, { state: string }>,
+): number {
+  return inspectHermesTelegramProfiles(servedProfiles, platforms).connectedProfiles.length;
 }
 
 /**
@@ -1020,10 +1130,7 @@ export async function collectOpsObservations(
       : null;
   const requiredPluginProfiles = config.requiredPluginProfiles?.length ? config.requiredPluginProfiles : ['libetech'];
 
-  // 1. Gateway (process + connected profiles n/expected from operator config ONLY)
-  const gwUnit = await readUnit(config.gatewayUnit);
-  const gwNotFound = isUnitNotFound(gwUnit);
-  const gwActive = gwUnit && !gwNotFound ? gwUnit.activeState === 'active' : null;
+  // 1. Gateway (single legacy source OR multi-gateway OPS_GATEWAYS; expectedProfiles from operator config ONLY)
   const expectedProfiles =
     typeof config.expectedProfiles === 'number' &&
     Number.isInteger(config.expectedProfiles) &&
@@ -1040,105 +1147,378 @@ export async function collectOpsObservations(
   let hermesStartTime: number | string | null = null;
   let hermesStartedAtIso: string | null = null;
   let hermesGatewayState: string | null = null;
-  let hermesUnmeasuredReason: string | null = null;
+  let gwStatus: RawObservationStatus = 'unmeasured';
+  let gwSummary = 'Chưa đo được trạng thái gateway.';
+  let gwPayload: Record<string, unknown>;
 
-  if (config.hermesGatewayStateFile) {
-    measurementSource = 'hermes_gateway_state';
-    const safeFile = await readSafeJsonFile(config.hermesGatewayStateFile);
-    if (!safeFile) {
-      hermesUnmeasuredReason = 'Không đọc được tệp gateway_state.json của Hermes (thiếu, symlink, quyền world-writable hoặc JSON hỏng) — chưa đo.';
+  const useMultiGateways = Boolean(config.gatewaysConfigError) || config.gateways !== undefined;
+
+  if (useMultiGateways) {
+    measurementSource = 'hermes_gateway_multi_state';
+    const validated = config.gatewaysConfigError
+      ? { ok: false as const, error: config.gatewaysConfigError }
+      : validateGatewaySources(config.gateways ?? []);
+
+    if (!validated.ok) {
+      gwStatus = 'unmeasured';
+      gwSummary = validated.error.slice(0, 300);
+      gwPayload = {
+        processActive: null,
+        loadState: 'unknown',
+        unitState: 'unknown',
+        connectedProfiles: null,
+        expectedProfiles,
+        reportedExpectedProfiles: null,
+        measurementSource,
+        evidenceObservedAt: null,
+        gatewayPid: null,
+        gatewayStartTime: null,
+        gatewayStartedAt: null,
+        gatewayState: null,
+        gatewayIdentityObservedAt: null,
+        primaryGatewayUnit: config.gatewayUnit,
+        duplicateProfilesDetected: false,
+        duplicateProfileCount: 0,
+        gatewayScopes: [],
+      };
     } else {
-      const parsed = hermesGatewayStateSchema.safeParse(safeFile.data);
-      if (!parsed.success) {
-        hermesUnmeasuredReason = 'Tệp gateway_state.json của Hermes thiếu trường bắt buộc hoặc có trường lạ — chưa đo.';
-      } else {
-        hermesPid = parsed.data.pid;
-        hermesStartTime = parsed.data.start_time;
-        hermesGatewayState = parsed.data.gateway_state;
-        gwEvidenceAt = cleanIso(parsed.data.updated_at);
-        hermesStartedAtIso = resolveGatewayStartedAtIso(hermesStartTime, gwUnit);
-        const gwMainPid = gwUnit && !gwNotFound ? (gwUnit.mainPid ?? null) : null;
-        const gwEvAge = checkCollectorEvidenceAge(gwEvidenceAt, now.getTime());
+      type MultiGatewayMeasurement = {
+        unit: string;
+        label: string;
+        notFound: boolean;
+        processActive: boolean | null;
+        loadState: string;
+        unitState: string;
+        liveVerified: boolean;
+        pid: number | null;
+        startTime: number | string | null;
+        startedAtIso: string | null;
+        gatewayState: string | null;
+        evidenceObservedAt: string | null;
+        fileIdentity: string | null;
+        configuredProfiles: string[];
+        connectedCount: number | null;
+        configuredCount: number | null;
+        scopeStatus: 'ok' | 'warn' | 'unmeasured';
+        shortReason: string | null;
+      };
 
-        if (gwActive !== true) {
-          hermesUnmeasuredReason = `Unit ${config.gatewayUnit} chưa ở trạng thái active (${gwUnit?.activeState ?? 'unknown'}) — chưa đo.`;
-        } else if (hermesGatewayState !== 'running') {
-          hermesUnmeasuredReason = `Gateway Hermes đang ở trạng thái ${hermesGatewayState} (khác running) — chưa đo.`;
-        } else if (gwMainPid === null || hermesPid !== gwMainPid) {
-          hermesUnmeasuredReason = `PID trong gateway_state.json (${hermesPid}) không khớp MainPID của ${config.gatewayUnit} (${gwMainPid ?? 'không rõ'}) — chưa đo.`;
-        } else if (!gwEvAge.ok) {
-          hermesUnmeasuredReason = gwEvAge.skewed
-            ? 'Mốc updated_at trong gateway_state.json lệch về tương lai — chưa đo.'
-            : 'Mốc updated_at trong gateway_state.json đã quá ngưỡng làm mới — chưa đo.';
+      const scopes: MultiGatewayMeasurement[] = [];
+      for (const source of validated.sources) {
+        const label = shortGatewayLabel(source.unit);
+        const unitInfo = await readUnit(source.unit);
+        const notFound = isUnitNotFound(unitInfo);
+        const processActive = unitInfo && !notFound ? unitInfo.activeState === 'active' : null;
+        const loadState = unitInfo?.loadState ?? 'unknown';
+        const unitState = notFound ? 'not-found' : (unitInfo?.activeState ?? 'unknown');
+
+        const scope: MultiGatewayMeasurement = {
+          unit: source.unit,
+          label,
+          notFound,
+          processActive,
+          loadState,
+          unitState,
+          liveVerified: false,
+          pid: null,
+          startTime: null,
+          startedAtIso: null,
+          gatewayState: null,
+          evidenceObservedAt: null,
+          fileIdentity: null,
+          configuredProfiles: [],
+          connectedCount: null,
+          configuredCount: null,
+          scopeStatus: 'unmeasured',
+          shortReason: null,
+        };
+
+        if (notFound) {
+          scope.shortReason = 'unit not-found';
+        } else if (processActive !== true) {
+          scope.shortReason = `unit ${unitState}`;
         } else {
-          hermesLiveVerified = true;
-          connectedProfiles = countHermesConnectedTelegramProfiles(parsed.data.served_profiles, parsed.data.platforms);
+          const safeFile = await readSafeJsonFile(source.stateFile);
+          if (!safeFile) {
+            scope.shortReason = 'không đọc được tệp trạng thái';
+          } else {
+            const parsed = hermesGatewayStateSchema.safeParse(safeFile.data);
+            if (!parsed.success) {
+              scope.shortReason = 'tệp trạng thái sai lược đồ';
+            } else {
+              const evIso = cleanIso(parsed.data.updated_at);
+              const mainPid = unitInfo?.mainPid ?? null;
+              const evAge = checkCollectorEvidenceAge(evIso, now.getTime());
+              scope.gatewayState = parsed.data.gateway_state;
+              scope.evidenceObservedAt = evIso;
+              if (parsed.data.gateway_state !== 'running') {
+                scope.shortReason = `state=${parsed.data.gateway_state}`;
+              } else if (mainPid === null || parsed.data.pid !== mainPid) {
+                scope.shortReason = `PID tệp ${parsed.data.pid} lệch MainPID ${mainPid ?? 'không rõ'}`;
+              } else if (!evAge.ok) {
+                scope.shortReason = evAge.skewed ? 'updated_at lệch tương lai' : 'updated_at quá hạn';
+              } else {
+                const inspected = inspectHermesTelegramProfiles(parsed.data.served_profiles, parsed.data.platforms);
+                scope.liveVerified = true;
+                scope.pid = parsed.data.pid;
+                scope.startTime = parsed.data.start_time;
+                scope.startedAtIso = resolveGatewayStartedAtIso(parsed.data.start_time, unitInfo);
+                scope.fileIdentity = safeFile.fileIdentity;
+                scope.configuredProfiles = inspected.configuredProfiles;
+                scope.connectedCount = inspected.connectedProfiles.length;
+                scope.configuredCount = inspected.configuredProfiles.length;
+                scope.scopeStatus = scope.connectedCount < scope.configuredCount ? 'warn' : 'ok';
+              }
+            }
+          }
+        }
+        scopes.push(scope);
+      }
+
+      // Cross-gateway anti-double-count: reject shared file inode or shared PID across live scopes.
+      let crossCollisionReason: string | null = null;
+      const seenFileIds = new Set<string>();
+      const seenPids = new Set<number>();
+      for (const s of scopes) {
+        if (!s.liveVerified) continue;
+        if (s.fileIdentity && seenFileIds.has(s.fileIdentity)) {
+          crossCollisionReason = 'Hai gateway đọc cùng một tệp trạng thái (inode trùng) — chưa đo.';
+          break;
+        }
+        if (s.fileIdentity) seenFileIds.add(s.fileIdentity);
+        if (s.pid !== null && seenPids.has(s.pid)) {
+          crossCollisionReason = `Phát hiện hai gateway dùng cùng PID (${s.pid}) — chưa đo.`;
+          break;
+        }
+        if (s.pid !== null) seenPids.add(s.pid);
+      }
+
+      // Cross-gateway duplicate Telegram profile detection (reads profile names in memory only; never stores IBS HI roster).
+      const profileOwners = new Map<string, string[]>();
+      for (const s of scopes) {
+        if (!s.liveVerified) continue;
+        for (const profName of s.configuredProfiles) {
+          const owners = profileOwners.get(profName) ?? [];
+          owners.push(s.label);
+          profileOwners.set(profName, owners);
+        }
+      }
+      const duplicateProfiles = [...profileOwners.entries()]
+        .filter(([, owners]) => owners.length > 1)
+        .map(([name]) => name)
+        .sort();
+      const hasDuplicateProfiles = duplicateProfiles.length > 0;
+
+      // Primary gateway identity (used strictly for libetech plugin-runtime.json PID+start_time verification).
+      const primaryNorm = normalizeSystemdUnitName(config.gatewayUnit);
+      const primaryScope = scopes.find(s => normalizeSystemdUnitName(s.unit) === primaryNorm);
+      let primaryEvidenceAt: string | null = null;
+      if (primaryScope && primaryScope.liveVerified && !crossCollisionReason) {
+        hermesLiveVerified = true;
+        hermesPid = primaryScope.pid;
+        hermesStartTime = primaryScope.startTime;
+        hermesStartedAtIso = primaryScope.startedAtIso;
+        hermesGatewayState = primaryScope.gatewayState;
+        primaryEvidenceAt = primaryScope.evidenceObservedAt;
+      } else if (primaryScope) {
+        hermesGatewayState = primaryScope.gatewayState;
+      }
+
+      const allActive = scopes.every(s => s.processActive === true);
+      const allNotFound = scopes.every(s => s.notFound);
+      const anyNotFound = scopes.some(s => s.notFound);
+      const allMeasured = scopes.every(s => s.liveVerified && s.connectedCount !== null && s.evidenceObservedAt !== null);
+      const oldestEvidenceAt = allMeasured
+        ? scopes
+            .map(s => s.evidenceObservedAt!)
+            .sort((a, b) => Date.parse(a) - Date.parse(b))[0]
+        : null;
+      const totalConnected = allMeasured
+        ? scopes.reduce((sum, s) => sum + (s.connectedCount ?? 0), 0)
+        : null;
+      const partsSummary = scopes
+        .map(s => (
+          s.liveVerified && s.connectedCount !== null && s.configuredCount !== null
+            ? `${s.label} ${s.connectedCount}/${s.configuredCount}`
+            : `${s.label} chưa đo (${s.shortReason ?? 'lỗi đo'})`
+        ))
+        .join(' · ');
+
+      if (crossCollisionReason) {
+        gwStatus = 'unmeasured';
+        gwSummary = crossCollisionReason;
+        connectedProfiles = null;
+        gwEvidenceAt = null;
+      } else if (!allMeasured) {
+        gwStatus = 'unmeasured';
+        gwSummary = `${partsSummary} · tổng chưa đo`.slice(0, 300);
+        connectedProfiles = null;
+        gwEvidenceAt = null;
+      } else if (hasDuplicateProfiles) {
+        const safeDupNames = duplicateProfiles
+          .filter(name => SAFE_PROFILE_NAME_RE.test(name))
+          .slice(0, 3);
+        const dupLabel = safeDupNames.length
+          ? `${safeDupNames.join(', ')}${duplicateProfiles.length > safeDupNames.length ? ` (+${duplicateProfiles.length - safeDupNames.length})` : ''}`
+          : `${duplicateProfiles.length} hồ sơ`;
+        gwStatus = 'warn';
+        gwSummary = `Trùng tên hồ sơ Telegram giữa các gateway (${dupLabel}): ${partsSummary} — không xanh.`.slice(0, 300);
+        connectedProfiles = null;
+        gwEvidenceAt = oldestEvidenceAt;
+      } else if (expectedProfiles === null) {
+        gwStatus = 'unmeasured';
+        gwSummary = `Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo (${partsSummary}).`.slice(0, 300);
+        connectedProfiles = totalConnected;
+        gwEvidenceAt = oldestEvidenceAt;
+      } else if (
+        totalConnected! < expectedProfiles ||
+        scopes.some(s => s.connectedCount! < s.configuredCount!)
+      ) {
+        gwStatus = 'warn';
+        gwSummary = `${partsSummary} · tổng ${totalConnected}/${expectedProfiles}`.slice(0, 300);
+        connectedProfiles = totalConnected;
+        gwEvidenceAt = oldestEvidenceAt;
+      } else {
+        gwStatus = 'ok';
+        gwSummary = `${partsSummary} · tổng ${totalConnected}/${expectedProfiles}`.slice(0, 300);
+        connectedProfiles = totalConnected;
+        gwEvidenceAt = oldestEvidenceAt;
+      }
+
+      // FA #1: store ONLY unit labels, counts, PIDs and timestamps — never store IBS HI profile rosters or message/config data.
+      gwPayload = {
+        processActive: allActive ? true : null,
+        loadState: allNotFound ? 'not-found' : anyNotFound ? 'partial' : 'loaded',
+        unitState: allActive ? 'active' : allNotFound ? 'not-found' : 'partial',
+        connectedProfiles,
+        expectedProfiles,
+        reportedExpectedProfiles: null,
+        measurementSource,
+        evidenceObservedAt: gwEvidenceAt,
+        gatewayPid: hermesLiveVerified ? hermesPid : null,
+        gatewayStartTime: hermesLiveVerified ? hermesStartTime : null,
+        gatewayStartedAt: hermesLiveVerified ? hermesStartedAtIso : null,
+        gatewayState: hermesGatewayState,
+        gatewayIdentityObservedAt: hermesLiveVerified ? primaryEvidenceAt : null,
+        primaryGatewayUnit: config.gatewayUnit,
+        duplicateProfilesDetected: hasDuplicateProfiles,
+        duplicateProfileCount: duplicateProfiles.length,
+        gatewayScopes: scopes.map(s => ({
+          unit: s.unit,
+          label: s.label,
+          processActive: s.processActive,
+          unitState: s.unitState,
+          gatewayState: s.gatewayState,
+          pid: s.liveVerified && !crossCollisionReason ? s.pid : null,
+          connectedProfiles: s.liveVerified && !crossCollisionReason ? s.connectedCount : null,
+          configuredProfiles: s.liveVerified && !crossCollisionReason ? s.configuredCount : null,
+          evidenceObservedAt: s.liveVerified && !crossCollisionReason ? s.evidenceObservedAt : null,
+          status: s.liveVerified && !crossCollisionReason ? s.scopeStatus : 'unmeasured',
+        })),
+      };
+    }
+  } else {
+    const gwUnit = await readUnit(config.gatewayUnit);
+    const gwNotFound = isUnitNotFound(gwUnit);
+    const gwActive = gwUnit && !gwNotFound ? gwUnit.activeState === 'active' : null;
+    let hermesUnmeasuredReason: string | null = null;
+
+    if (config.hermesGatewayStateFile) {
+      measurementSource = 'hermes_gateway_state';
+      const safeFile = await readSafeJsonFile(config.hermesGatewayStateFile);
+      if (!safeFile) {
+        hermesUnmeasuredReason = 'Không đọc được tệp gateway_state.json của Hermes (thiếu, symlink, quyền world-writable hoặc JSON hỏng) — chưa đo.';
+      } else {
+        const parsed = hermesGatewayStateSchema.safeParse(safeFile.data);
+        if (!parsed.success) {
+          hermesUnmeasuredReason = 'Tệp gateway_state.json của Hermes thiếu trường bắt buộc hoặc có trường lạ — chưa đo.';
+        } else {
+          hermesPid = parsed.data.pid;
+          hermesStartTime = parsed.data.start_time;
+          hermesGatewayState = parsed.data.gateway_state;
+          gwEvidenceAt = cleanIso(parsed.data.updated_at);
+          hermesStartedAtIso = resolveGatewayStartedAtIso(hermesStartTime, gwUnit);
+          const gwMainPid = gwUnit && !gwNotFound ? (gwUnit.mainPid ?? null) : null;
+          const gwEvAge = checkCollectorEvidenceAge(gwEvidenceAt, now.getTime());
+
+          if (gwActive !== true) {
+            hermesUnmeasuredReason = `Unit ${config.gatewayUnit} chưa ở trạng thái active (${gwUnit?.activeState ?? 'unknown'}) — chưa đo.`;
+          } else if (hermesGatewayState !== 'running') {
+            hermesUnmeasuredReason = `Gateway Hermes đang ở trạng thái ${hermesGatewayState} (khác running) — chưa đo.`;
+          } else if (gwMainPid === null || hermesPid !== gwMainPid) {
+            hermesUnmeasuredReason = `PID trong gateway_state.json (${hermesPid}) không khớp MainPID của ${config.gatewayUnit} (${gwMainPid ?? 'không rõ'}) — chưa đo.`;
+          } else if (!gwEvAge.ok) {
+            hermesUnmeasuredReason = gwEvAge.skewed
+              ? 'Mốc updated_at trong gateway_state.json lệch về tương lai — chưa đo.'
+              : 'Mốc updated_at trong gateway_state.json đã quá ngưỡng làm mới — chưa đo.';
+          } else {
+            hermesLiveVerified = true;
+            connectedProfiles = countHermesConnectedTelegramProfiles(parsed.data.served_profiles, parsed.data.platforms);
+          }
+        }
+      }
+    } else if (config.gatewayStatusFile) {
+      const safeFile = await readSafeJsonFile(config.gatewayStatusFile);
+      if (safeFile) {
+        const parsed = gatewayStatusFileSchema.safeParse(safeFile.data);
+        if (parsed.success) {
+          connectedProfiles = parsed.data.connectedProfiles;
+          // B3 + F4: NEVER let the status file override operator-configured expectedProfiles; keep it only for cross-check!
+          reportedExpectedProfiles = parsed.data.expectedProfiles ?? null;
+          // B4: NEVER fall back to file mtime when runtime observedAt is absent!
+          gwEvidenceAt = cleanIso(parsed.data.observedAt);
+          measurementSource = 'gateway_runtime_status';
         }
       }
     }
-  } else if (config.gatewayStatusFile) {
-    const safeFile = await readSafeJsonFile(config.gatewayStatusFile);
-    if (safeFile) {
-      const parsed = gatewayStatusFileSchema.safeParse(safeFile.data);
-      if (parsed.success) {
-        connectedProfiles = parsed.data.connectedProfiles;
-        // B3 + F4: NEVER let the status file override operator-configured expectedProfiles; keep it only for cross-check!
-        reportedExpectedProfiles = parsed.data.expectedProfiles ?? null;
-        // B4: NEVER fall back to file mtime when runtime observedAt is absent!
-        gwEvidenceAt = cleanIso(parsed.data.observedAt);
-        measurementSource = 'gateway_runtime_status';
+
+    if (gwNotFound) {
+      gwStatus = 'unmeasured';
+      gwSummary = 'Unit gateway chưa được cài đặt (LoadState=not-found) — chưa đo.';
+    } else if (gwActive === false || gwUnit?.activeState === 'failed') {
+      gwStatus = 'error';
+      gwSummary = `Gateway không chạy (${gwUnit?.activeState ?? 'inactive'}).`;
+    } else if (gwActive === true && hermesUnmeasuredReason) {
+      gwStatus = 'unmeasured';
+      gwSummary = hermesUnmeasuredReason;
+    } else if (gwActive === true && expectedProfiles === null) {
+      gwStatus = 'unmeasured';
+      gwSummary = 'Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo.';
+    } else if (gwActive === true && connectedProfiles !== null && expectedProfiles !== null && gwEvidenceAt !== null) {
+      if (connectedProfiles < expectedProfiles) {
+        gwStatus = 'warn';
+        gwSummary = `Gateway đang chạy nhưng chỉ kết nối ${connectedProfiles}/${expectedProfiles} hồ sơ.`;
+      } else if (reportedExpectedProfiles !== null && reportedExpectedProfiles !== expectedProfiles) {
+        gwStatus = 'warn';
+        gwSummary = `Tệp trạng thái gateway khai mẫu số ${reportedExpectedProfiles}, lệch cấu hình kỳ vọng ${expectedProfiles}.`;
+      } else {
+        gwStatus = 'ok';
+        gwSummary = `Gateway đang chạy (${connectedProfiles}/${expectedProfiles} hồ sơ).`;
       }
+    } else if (gwActive === true && connectedProfiles !== null && gwEvidenceAt === null) {
+      gwStatus = 'unmeasured';
+      gwSummary = 'Tệp trạng thái gateway thiếu mốc thời gian observedAt do runtime sinh — chưa đo.';
+    } else if (gwActive === true) {
+      gwStatus = 'unmeasured';
+      gwSummary = 'Tiến trình gateway đang chạy nhưng chưa đo được số hồ sơ kết nối thực tế.';
     }
-  }
 
-  let gwStatus: RawObservationStatus = 'unmeasured';
-  let gwSummary = 'Chưa đo được trạng thái gateway.';
-  if (gwNotFound) {
-    gwStatus = 'unmeasured';
-    gwSummary = 'Unit gateway chưa được cài đặt (LoadState=not-found) — chưa đo.';
-  } else if (gwActive === false || gwUnit?.activeState === 'failed') {
-    gwStatus = 'error';
-    gwSummary = `Gateway không chạy (${gwUnit?.activeState ?? 'inactive'}).`;
-  } else if (gwActive === true && hermesUnmeasuredReason) {
-    gwStatus = 'unmeasured';
-    gwSummary = hermesUnmeasuredReason;
-  } else if (gwActive === true && expectedProfiles === null) {
-    gwStatus = 'unmeasured';
-    gwSummary = 'Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo.';
-  } else if (gwActive === true && connectedProfiles !== null && expectedProfiles !== null && gwEvidenceAt !== null) {
-    if (connectedProfiles < expectedProfiles) {
-      gwStatus = 'warn';
-      gwSummary = `Gateway đang chạy nhưng chỉ kết nối ${connectedProfiles}/${expectedProfiles} hồ sơ.`;
-    } else if (reportedExpectedProfiles !== null && reportedExpectedProfiles !== expectedProfiles) {
-      gwStatus = 'warn';
-      gwSummary = `Tệp trạng thái gateway khai mẫu số ${reportedExpectedProfiles}, lệch cấu hình kỳ vọng ${expectedProfiles}.`;
-    } else {
-      gwStatus = 'ok';
-      gwSummary = `Gateway đang chạy (${connectedProfiles}/${expectedProfiles} hồ sơ).`;
+    gwPayload = {
+      processActive: gwActive,
+      loadState: gwUnit?.loadState ?? 'unknown',
+      unitState: gwNotFound ? 'not-found' : (gwUnit?.activeState ?? 'unknown'),
+      connectedProfiles,
+      expectedProfiles,
+      reportedExpectedProfiles,
+      measurementSource,
+      evidenceObservedAt: gwEvidenceAt,
+    };
+    if (config.hermesGatewayStateFile) {
+      gwPayload.gatewayPid = hermesLiveVerified ? hermesPid : null;
+      gwPayload.gatewayStartTime = hermesLiveVerified ? hermesStartTime : null;
+      gwPayload.gatewayStartedAt = hermesLiveVerified ? hermesStartedAtIso : null;
+      gwPayload.gatewayState = hermesGatewayState;
     }
-  } else if (gwActive === true && connectedProfiles !== null && gwEvidenceAt === null) {
-    gwStatus = 'unmeasured';
-    gwSummary = 'Tệp trạng thái gateway thiếu mốc thời gian observedAt do runtime sinh — chưa đo.';
-  } else if (gwActive === true) {
-    gwStatus = 'unmeasured';
-    gwSummary = 'Tiến trình gateway đang chạy nhưng chưa đo được số hồ sơ kết nối thực tế.';
-  }
-
-  const gwPayload: Record<string, unknown> = {
-    processActive: gwActive,
-    loadState: gwUnit?.loadState ?? 'unknown',
-    unitState: gwNotFound ? 'not-found' : (gwUnit?.activeState ?? 'unknown'),
-    connectedProfiles,
-    expectedProfiles,
-    reportedExpectedProfiles,
-    measurementSource,
-    evidenceObservedAt: gwEvidenceAt,
-  };
-  if (config.hermesGatewayStateFile) {
-    gwPayload.gatewayPid = hermesLiveVerified ? hermesPid : null;
-    gwPayload.gatewayStartTime = hermesLiveVerified ? hermesStartTime : null;
-    gwPayload.gatewayStartedAt = hermesLiveVerified ? hermesStartedAtIso : null;
-    gwPayload.gatewayState = hermesGatewayState;
   }
 
   out.push({
