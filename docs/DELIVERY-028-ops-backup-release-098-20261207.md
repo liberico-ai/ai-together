@@ -1,16 +1,16 @@
 # DELIVERY-028 — gói phát hành 0.9.8 (preflight, trạng thái vận hành, nguồn số đo 0.3.7, sao lưu)
 
-Ngày 07–09/12/2026 (cập nhật 09/12: cổng 20 bot trên hai gateway `OPS_GATEWAYS`, đóng gói lại `0.9.8-20261209`) · nhánh nền `libetech-ai-os` · phạm vi: GIAO VIỆC 11 (V1–V4), hai gateway (`11/11` + `9/9` = `20/20`) và đóng gói phát hành `0.9.8`.
+Ngày 07–09/12/2026 (cập nhật 09/12 PR #70 vòng 2: H1–H6, đóng gói lại `0.9.8-20261209b`) · nhánh nền `libetech-ai-os` · phạm vi: GIAO VIỆC 11 (V1–V4), hai gateway (`11/11` + `9/9` = `20/20`, kỳ vọng riêng `:11`/`:9`) và đóng gói phát hành `0.9.8`.
 
 ## Mức
 
 | Mục | Đã có mã | Đã thử trên CSDL thử | Đã triển khai | Đã nghiệm thu |
 |---|---|---|---|---|
 | V1 · Kiểm trước khi cài (`deploy/preflight.py`, 5 phép kiểm a–e, hạ quyền Hermes dưới root) | có | có: pytest (257 ca + 475 subtest trong `tests/`, 0 lỗi), container Linux root ở PR #62–#63, PG16 (`preflight-pg16.test.ts` 2/2) | chưa trên `d1-ai1` | chưa |
-| V2 · Trạng thái vận hành (`ops.observations` migration `033` + rollback, `/ops/status`, `/api/health` động, mặc định từ chối xanh, hỗ trợ nhiều gateway `OPS_GATEWAYS` `11/11` + `9/9` = `20/20`) | có | có: PGlite (`ops-status.test.ts` 33 đạt / 2 bỏ qua PG16, `ops-status-ui.test.tsx` 7/7; PG16 nền đạt ở PR #68, ca G1 cần Cowork chạy PG16 vì Docker cục bộ tắt) | chưa trên `d1-ai1` | chưa |
-| V3 · Nguồn số đo thật (`gateway_state.json` một hoặc nhiều gateway qua `OPS_GATEWAYS`, `bot-plugin` `0.3.7` ghi `plugin-runtime.json` & `outbox-status.json`, quét đĩa độc lập) | có | có: `test_bot_bridge.py` (`257 passed, 12 skipped, 475 subtests`), PGlite (kèm ca G1 hai gateway `11+9=20` + máy chủ giả đầu-cuối trong `ops-status.test.ts`) | chưa trên `d1-ai1` | chưa |
+| V2 · Trạng thái vận hành (`ops.observations` migration `033` + rollback, `/ops/status`, `/api/health` động, mặc định từ chối xanh, hỗ trợ nhiều gateway `OPS_GATEWAYS` kỳ vọng riêng `:11`/`:9`, so bằng đúng) | có | có: PG16 Cowork chạy vòng 1 tại `b7732858` (`42/42` đạt, 09/12 12:25); vòng 2 (`02ca7979`) đạt PGlite cục bộ (`ops-status.test.ts` 33 đạt / 2 bỏ qua PG16, `ops-status-ui.test.tsx` 7/7; vòng 2 PG16 Cowork chạy lại) | chưa trên `d1-ai1` | chưa |
+| V3 · Nguồn số đo thật (`gateway_state.json` một hoặc nhiều gateway qua `OPS_GATEWAYS`, `bot-plugin` `0.3.7` ghi `plugin-runtime.json` & `outbox-status.json`, quét đĩa độc lập) | có | có: `test_bot_bridge.py` (`257 passed, 12 skipped, 475 subtests`), PGlite (kèm đủ ca hồi quy H1 `12+8`, `11+10`, `10+9`, `11+9`, H2 parser, H5 FA #1 trong `ops-status.test.ts`); PG16 vòng 1 Cowork `42/42`, vòng 2 Cowork chạy lại | chưa trên `d1-ai1` | chưa |
 | V4 · Sao lưu hằng ngày & phục hồi thử hằng tuần (`scripts/backup-db.sh`, `scripts/verify-backup.sh`, 4 unit, khoá `flock`, `OQ-72`) | có | có: PostgreSQL 16 cục bộ (`backup-scripts.test.ts` 11/11, `restore-rehearsal.test.ts` 20/20, `post-restore.test.ts` 35/35) và `util-linux` `flock` trong Docker Linux (Python 3.11 & 3.12) | chưa trên `d1-ai1` | chưa |
-| Đóng gói `0.9.8-20261209` + `RUNBOOK-098-20261207.md` (v1.5: hai gateway `11/11` + `9/9` = `20/20`, `OPS_GATEWAYS`) + `DELIVERY-028` | có | gói giải nén xác minh `verify-bundle.py`, `NODE_ENV=production npm ci --include=dev --ignore-scripts && npm run build && npx tsc --noEmit` thoát `0`, `bash -n` mọi khối bash + biên dịch mọi đoạn Python nhúng + chạy thử có shim cho các khối hai gateway `0.1`/`0.2`/`5.2`/`5.3`/`6.6`/`9.2d` | chưa trên `d1-ai1` | chưa |
+| Đóng gói `0.9.8-20261209b` + `RUNBOOK-098-20261207.md` (v1.6: hai gateway `:11`/`:9`, H1/H3/H4/H5) + `DELIVERY-028` | có | gói giải nén xác minh `verify-bundle.py`, `NODE_ENV=production npm ci --include=dev --ignore-scripts && npm run build && npx tsc --noEmit` thoát `0`, `preflight.py --mode upgrade --skip-bundle-file-hashes --skip-db-check` trả `ok: true` (`0` lỗi), `bash -n` 46/46 khối + biên dịch Python + shim H1/H3/H4 | chưa trên `d1-ai1` | chưa |
 
 Phiên đóng gói không vào máy chủ `d1-ai1`, không khởi động lại dịch vụ nào, không gửi tin Telegram và không merge. Bản đang chạy trên `d1-ai1` theo số đo 03/12/2026 là web `0.9.7` (`releases/0.9.7-adff3a5ece04`), plugin `0.3.6`, `schema_migrations` `001`–`032`.
 
@@ -31,32 +31,36 @@ Phiên đóng gói không vào máy chủ `d1-ai1`, không khởi động lại 
 
 *(Tiền đề V1 trên `libetech-ai-os` giữa `543ba01` và `#62`: PR #58 `e40ee54` tài liệu 0.9.7, PR #59 `ef77630` V1 preflight gốc, PR #60 `061231c` winner certainty, PR #61 `829949d` V1b fail-closed scans & YAML scalars.)*
 
-## Cổng test trên nhánh `feat/ops-098-two-gateways` (đóng gói lại `0.9.8-20261209`)
+## Cổng test trên nhánh `feat/ops-098-two-gateways` (PR #70 vòng 2, đóng gói lại `0.9.8-20261209b`)
 
-- Commit mã G1 `0a4be2bb115d2261e3dd7c849ee0c6bb9ecd8fa7` (tách từ merge PR #69 `84e8a1269bff23afcaf36a6725d3c6c56f580f91`): hỗ trợ nhiều gateway qua biến `OPS_GATEWAYS` (tương thích ngược `OPS_GATEWAY_UNIT` + `OPS_HERMES_GATEWAY_STATE_FILE`) trong `src/server/ops-observer.ts`, `src/server/ops-status.ts`, `src/components/ops-status.tsx`, `deploy/ops-observe.env.example`, `deploy/libetech-ai-os-ops-observe.service`, kèm test G1 trong `tests/ops-status.test.ts` và `tests/ops-status-ui.test.tsx`.
-- Commit tài liệu sau đó chỉ cập nhật `docs/RUNBOOK-098-20261207.md` (v1.5) và `docs/DELIVERY-028-ops-backup-release-098-20261207.md` (không nằm trong danh sách đóng gói của `scripts/package-release.py`).
+- Commit vòng 1 `0a4be2bb115d2261e3dd7c849ee0c6bb9ecd8fa7` + `b7732858266c2cf1fe764da564f3c432f2df0c80` (tách từ merge PR #69 `84e8a1269bff23afcaf36a6725d3c6c56f580f91`): hỗ trợ nhiều gateway qua `OPS_GATEWAYS`.
+- Commit mã vòng 2 `02ca7979cc0504035a4c1101962416449e46f5d6`: sửa H1 (kỳ vọng riêng từng gateway `unit=đường_tệp:<số>` bắt buộc từ 2 gateway, so bằng đúng `===` ở cả collector và evaluator, thêm test hồi quy `12+8`, `11+10=21`, `10+9`, `11+9`), H2 (`OPS_GATEWAYS` có đặt nhưng rỗng báo lỗi không fallback, bắt buộc đường dẫn tuyệt đối), H5 (FA #1: khi trùng tên hồ sơ chỉ ghi số lượng trùng, không ghi tên vào `summary` hay DB).
+- Commit tài liệu cuối của PR chỉ cập nhật `docs/RUNBOOK-098-20261207.md` (v1.6) và `docs/DELIVERY-028-ops-backup-release-098-20261207.md` (không nằm trong danh sách đóng gói của `scripts/package-release.py`).
 
 | Cổng | Commit chạy | Lệnh chạy thật | Dòng tổng kết thật |
 |---|---|---|---|
-| Typecheck | `0a4be2bb` (G1) | `npm run typecheck` (`tsc --noEmit`) | thoát `0` |
-| Build sạch | `0a4be2bb` (G1) | `rm -rf .next && npm run build` | thoát `0` (Next.js 16.4.5 Turbopack, có `/ops/status` và `/api/ops/status`) |
-| Vitest G1 (PGlite) | `0a4be2bb` (G1) | `npx vitest run tests/ops-status.test.ts tests/ops-status-ui.test.tsx` | `Test Files  2 passed (2)` · `Tests  40 passed \| 2 skipped (42)` (`ops-status.test.ts` 33 đạt / 2 bỏ qua PG16-only vì Docker cục bộ tắt; `ops-status-ui.test.tsx` 7/7) |
-| Pytest (`tests/`) | `0a4be2bb` (G1) | `python3 -m pytest -q tests/` | `257 passed, 12 skipped, 475 subtests passed in 46.99s` *(0 lỗi; 12 bỏ qua là `tests/test_preflight_root_container.py` chạy dưới container Linux `root` ở PR #62–#63)* |
-| Cú pháp runbook & kiểm khối thật | HEAD (G2+G3) | `bash -n` toàn bộ các khối bash + biên dịch mọi đoạn Python nhúng trong `docs/RUNBOOK-098-20261207.md`; chạy thử có shim cho các khối hai gateway (`0.1`, `0.2`, `5.2`, `5.3`, `6.6`, `9.2d`) | `46/46` khối bash đạt, mọi đoạn Python biên dịch đạt; shim `0.1`/`0.2`/`5.2`/`5.3`/`6.6`/`9.2d` đạt cả ca xanh (`11/11 + 9/9 = 20/20`) lẫn ca chặn lỗi (inactive, PID lệch, trùng tên hồ sơ, IBS PID đổi) |
-| PostgreSQL 16 nền trước G1 | `f9057a18` (PR #68) | `SLICE1_PG_CONTAINER=libetech-slice1-pg` + `SLICE1_TEST_DATABASE_URL` + `SLICE1_WEB_DATABASE_URL` → `npx vitest run` | `Test Files  120 passed (120)` · `Tests  1861 passed (1861)` · `Duration  792.16s` *(PG16 cho commit G1 `0a4be2bb` cần Cowork chạy kiểm hộ do Docker cục bộ tắt)* |
+| Typecheck | `02ca7979` (vòng 2) | `npm run typecheck` (`tsc --noEmit`) | thoát `0` |
+| Build sạch | `02ca7979` (vòng 2) | `rm -rf .next && npm run build` | thoát `0` (Next.js 16.4.5 Turbopack, có `/ops/status` và `/api/ops/status`) |
+| Vitest G1/H1/H2/H5 (PGlite) | `02ca7979` (vòng 2) | `npx vitest run tests/ops-status.test.ts tests/ops-status-ui.test.tsx` | `Test Files  2 passed (2)` · `Tests  40 passed \| 2 skipped (42)` (`ops-status.test.ts` 33 đạt / 2 bỏ qua PG16-only vì Docker cục bộ tắt; `ops-status-ui.test.tsx` 7/7) |
+| Vitest PG16 (Cowork) | `b7732858` (vòng 1) | Cowork chạy `ops-status.test.ts` + `ops-status-ui.test.tsx` trên PostgreSQL 16 (09/12 12:25) | `42/42` đạt (0 bỏ qua; vòng 2 commit `02ca7979` Cowork chạy kiểm lại) |
+| Pytest (`tests/`) | `02ca7979` (vòng 2) | `python3 -m pytest -q tests/` | `257 passed, 12 skipped, 475 subtests passed in 49.26s` *(0 lỗi; 12 bỏ qua là `tests/test_preflight_root_container.py` chạy dưới container Linux `root` ở PR #62–#63)* |
+| Preflight gói sau build (`--skip-bundle-file-hashes`) | `02ca7979` (gói `20261209b`) | `python3 -I deploy/preflight.py --mode upgrade --bundle <bản giải nén đã build> --skip-bundle-file-hashes --release-env … --expected-digest 583ef272… --hermes-root … --backup-dir … --expected-web-user iptech --skip-db-check` | `{"ok": true, "errors": [], "warnings": [], "tree_sha256": "583ef272c9f6c4c90dfc67db0ad03c25796b4295e2b6f026a50b0acd546857e3", "manifest_files_checked": false, "bundle_plugin_version": "0.3.7", "discovered": 1}` *(DB check chạy thật trên `d1-ai1` tại Khối 6.4 với PG16 thật)* |
+| Cú pháp runbook & kiểm khối thật | HEAD vòng 2 | `bash -n` toàn bộ 46 khối bash + biên dịch mọi đoạn Python nhúng trong `docs/RUNBOOK-098-20261207.md`; chạy thử có shim cho H1 (`5.2`/`5.3` với `:11`/`:9`), H3 (`9.2d` khi PID IBS đổi vẫn đạt với cảnh báo, vẫn chặn `8/9` hay quá hạn), H4 (`0.1` đọc `Environment`/`ExecStart`/mặc định xác minh PID, không đọc `/proc` của IBS) và cổng hai gateway (`0.2`/`6.6`/`9.2d`) | `46/46` khối bash đạt, mọi đoạn Python biên dịch đạt; shim H1/H3/H4 đạt toàn bộ ca xanh và ca chặn |
+| PostgreSQL 16 nền trước PR #70 | `f9057a18` (PR #68) | `SLICE1_PG_CONTAINER=libetech-slice1-pg` + `SLICE1_TEST_DATABASE_URL` + `SLICE1_WEB_DATABASE_URL` → `npx vitest run` | `Test Files  120 passed (120)` · `Tests  1861 passed (1861)` · `Duration  792.16s` |
 
-## Bản đóng gói `0.9.8` (đóng gói lại `20261209` cho hai gateway)
+## Bản đóng gói `0.9.8` (đóng gói lại `20261209b` — PR #70 vòng 2)
 
-- **Tệp nén (không commit vào git):** `~/Documents/libetech-releases/libetech-ai-os-0.9.8-20261209.tar.gz` (`1.453.201` byte, **460 tệp nguồn + 2 manifest = 462 tệp trong tar**), đóng gói từ worktree sạch tại `0a4be2bb115d2261e3dd7c849ee0c6bb9ecd8fa7` bằng `scripts/package-release.py` (kèm tệp `.sha256` cùng thư mục; `shasum -a 256 -c` báo `libetech-ai-os-0.9.8-20261209.tar.gz: OK`). *(Thay thế bản `20261208` SHA `e2c554c3…` / cây `a41638f3…` sau khi bổ sung hỗ trợ hai gateway `OPS_GATEWAYS` theo quyết định Chairman 09/12 11:07.)*
-- **SHA-256 tệp `.tar.gz`:** `08318af2b5738621b1c37c0ec302d61eb4e1205429959cf140b8ebfe9e6527c5`
-- **`treeSha256`:** `ec470330568e8ab255b60dfb5852363288f2d8da0d040c544cd7b920e905dd15`
-- **Thư mục đích trên `d1-ai1`:** `/home/iptech/.local/share/libetech-ai-os/releases/0.9.8-ec470330568e`
+- **Tệp nén (không commit vào git):** `~/Documents/libetech-releases/libetech-ai-os-0.9.8-20261209b.tar.gz` (`1.455.805` byte, **460 tệp nguồn + 2 manifest = 462 tệp trong tar**; hậu tố `b` phân biệt bản đóng gói vòng 2 sau H1/H2/H5 với bản vòng 1 `-20261209`), đóng gói từ worktree sạch tại `02ca7979cc0504035a4c1101962416449e46f5d6` bằng `scripts/package-release.py` (kèm tệp `.sha256` cùng thư mục; `shasum -a 256 -c` báo `libetech-ai-os-0.9.8-20261209b.tar.gz: OK`).
+- **SHA-256 tệp `.tar.gz`:** `cccf1ed1ac875b75a6e5481fc722ddcfa3b83a62bbf355f35a83ba9aeb0f864a`
+- **`treeSha256`:** `583ef272c9f6c4c90dfc67db0ad03c25796b4295e2b6f026a50b0acd546857e3`
+- **Thư mục đích trên `d1-ai1`:** `/home/iptech/.local/share/libetech-ai-os/releases/0.9.8-583ef272c9f6`
 - **Kiểm chứng giải nén sạch vào thư mục trống:**
   - `tar -tzf` đếm đúng `462` mục (`460` tệp nguồn trong manifest + `deploy/BUNDLE-MANIFEST.json` + `docs/SOURCE-MANIFEST.json`); cả `460` tệp nguồn khớp từng byte với commit cuối của PR.
-  - `python3 -I deploy/verify-bundle.py <thư mục>` báo đúng `Bundle verified: ec470330568e8ab255b60dfb5852363288f2d8da0d040c544cd7b920e905dd15`.
+  - `python3 -I deploy/verify-bundle.py <thư mục>` báo đúng `Bundle verified: 583ef272c9f6c4c90dfc67db0ad03c25796b4295e2b6f026a50b0acd546857e3`.
   - `NODE_ENV=production npm ci --include=dev --ignore-scripts && npm run build && npx tsc --noEmit` trên bản giải nén thoát `0` (`added 98 packages`, `0 vulnerabilities`, build Next.js 16.4.5 thành công).
+  - `python3 -I deploy/preflight.py --mode upgrade --skip-bundle-file-hashes --skip-db-check ...` trên đúng thư mục đã build (có `node_modules` và `.next`) trả `"ok": true` (`0` lỗi, `0` cảnh báo, `bundle_plugin_version: "0.3.7"`, `discovered: 1`).
 - **Lưu ý `deploy/BUNDLE-MANIFEST.json` trong git:** đúng theo quy trình `scripts/package-release.py` (chỉ đóng gói 460 tệp thuộc các thư mục nguồn/cấu hình được liệt kê, bỏ qua tệp manifest cũ trên đĩa và sinh mới `deploy/BUNDLE-MANIFEST.json` + `docs/SOURCE-MANIFEST.json` bên trong tệp `.tar.gz`), không sửa tệp `0.2.0` trong cây git (nhất quán với `0.9.0`–`0.9.7`).
-- **Runbook nâng cấp:** `docs/RUNBOOK-098-20261207.md` (v1.5 ngày 09/12: giữ nguyên toàn bộ 46 khối đơn nhiệm và các cổng U1–U3, V1, C1–C5 từ PR #68–#69; bổ sung đo chỉ đọc `hermes-ibs-gateway.service` + `HERMES_HOME` ở Khối 0.1; cổng hai gateway `11/11` + `9/9` = `20/20` chống trùng tên hồ sơ & giữ nguyên PID IBS ở Khối 0.2, 6.4–6.6, 9.2c–9.2d; điền và kiểm `OPS_GATEWAYS` + `OPS_EXPECTED_PROFILES=20` ở Khối 5.1–5.3; cập nhật §8 mục 1 hiển thị `hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20`; cập nhật toàn bộ SHA và thư mục `0.9.8-ec470330568e`).
+- **Runbook nâng cấp:** `docs/RUNBOOK-098-20261207.md` (v1.6 ngày 09/12: giữ nguyên toàn bộ 46 khối đơn nhiệm và các cổng U1–U3, V1, C1–C5 từ PR #68–#69; Khối 0.1 đo chỉ đọc `HERMES_HOME` của `hermes-ibs-gateway.service` qua `systemctl --user show -p Environment`/`ExecStart` + mặc định xác minh PID, bỏ hoàn toàn đọc `/proc` của IBS; Khối 0.2/6.4–6.6/9.2c–9.2d kiểm hai gateway `11/11` + `9/9` = `20/20` chỉ ghi số trùng khi trùng hồ sơ, 6.6 giữ kiểm PID IBS không đổi, 9.2d cảnh báo nếu PID IBS đổi nhưng vẫn bắt buộc `9/9` còn hạn và làm rõ đường `6.5`→`9.2c`; Khối 5.1–5.3 điền và kiểm `OPS_GATEWAYS` dạng `:11`/`:9` + `OPS_EXPECTED_PROFILES=20`; §8 mục 1 hiển thị `hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20`; cập nhật toàn bộ SHA và thư mục `0.9.8-583ef272c9f6`).
 
 ## P2 còn tồn (từ bình luận / kiểm độc lập PR #65–#67)
 
