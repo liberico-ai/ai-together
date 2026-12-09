@@ -378,7 +378,7 @@ export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; 
             <div><dt>Tiến trình</dt><dd>{view.gateway.stale || view.gateway.missing ? 'chưa đo' : view.gateway.processActive === true ? 'Đang chạy' : view.gateway.processActive === false ? 'Đã dừng' : 'chưa đo'} ({view.gateway.unitState ?? '—'})</dd></div>
             <div><dt>Hồ sơ kết nối</dt><dd>{view.gateway.stale || view.gateway.missing || view.gateway.connectedProfiles === null ? 'chưa đo' : `${view.gateway.connectedProfiles}/${view.gateway.expectedProfiles ?? '?'}`}</dd></div>
             {!view.gateway.stale && !view.gateway.missing && view.gateway.gateways && view.gateway.gateways.length > 0 && (
-              <div><dt>Tóm tắt gateway</dt><dd>{`${view.gateway.gateways.map(g => `${g.label} ${g.connectedProfiles !== null && g.configuredProfiles !== null ? `${g.connectedProfiles}/${g.configuredProfiles}` : 'chưa đo'}`).join(' · ')} · tổng ${view.gateway.connectedProfiles !== null ? `${view.gateway.connectedProfiles}/${view.gateway.expectedProfiles ?? '?'}` : 'chưa đo'}`}</dd></div>
+              <div><dt>Tóm tắt gateway</dt><dd>{`${view.gateway.gateways.map(g => { const denom = g.expectedProfiles ?? g.configuredProfiles; return `${g.label} ${g.connectedProfiles !== null && denom !== null ? `${g.connectedProfiles}/${denom}` : 'chưa đo'}`; }).join(' · ')} · tổng ${view.gateway.connectedProfiles !== null ? `${view.gateway.connectedProfiles}/${view.gateway.expectedProfiles ?? '?'}` : 'chưa đo'}`}</dd></div>
             )}
             <div><dt>Nguồn đo</dt><dd><code>{view.gateway.measurementSource ?? 'chưa đo'}</code></dd></div>
             <div><dt>Lần quan sát</dt><dd>{vnTime(view.gateway.observedAt)} · {ageText(view.gateway.ageSeconds)}</dd></div>

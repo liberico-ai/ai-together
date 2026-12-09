@@ -2648,7 +2648,7 @@ print(json.dumps({'ok': True}))
     }) => {
       const cfg = buildOpsCollectorConfigFromEnv({
         OPS_GATEWAY_UNIT: 'hermes-gateway.service',
-        OPS_GATEWAYS: opts?.gatewaysEnv ?? `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${ibsStateFile}`,
+        OPS_GATEWAYS: opts?.gatewaysEnv ?? `hermes-gateway.service=${mainStateFile}:11,hermes-ibs-gateway.service=${ibsStateFile}:9`,
         OPS_EXPECTED_PLUGIN_VERSION: '0.3.7',
         OPS_EXPECTED_PROFILES: opts?.expectedProfiles ?? '20',
         OPS_REMINDERS_EXPECTED: 'disabled',
@@ -2681,8 +2681,8 @@ print(json.dumps({'ok': True}))
     expect(healthy.ev.gateway.expectedProfiles).toBe(20);
     expect(healthy.ev.gateway.measurementSource).toBe('hermes_gateway_multi_state');
     expect(healthy.ev.gateway.gateways).toHaveLength(2);
-    expect(healthy.ev.gateway.gateways?.[0]).toMatchObject({ label: 'hermes-gateway', connectedProfiles: 11, configuredProfiles: 11, status: 'ok' });
-    expect(healthy.ev.gateway.gateways?.[1]).toMatchObject({ label: 'hermes-ibs-gateway', connectedProfiles: 9, configuredProfiles: 9, status: 'ok' });
+    expect(healthy.ev.gateway.gateways?.[0]).toMatchObject({ label: 'hermes-gateway', expectedProfiles: 11, connectedProfiles: 11, configuredProfiles: 11, status: 'ok' });
+    expect(healthy.ev.gateway.gateways?.[1]).toMatchObject({ label: 'hermes-ibs-gateway', expectedProfiles: 9, connectedProfiles: 9, configuredProfiles: 9, status: 'ok' });
     expect(healthy.ev.plugins.effectiveStatus).toBe('ok');
     // FA #1: observation payload MUST NOT persist IBS HI profile rosters or hermes_home
     const serializedGwPayload = JSON.stringify(gwObs.payload);
@@ -2696,14 +2696,14 @@ print(json.dumps({'ok': True}))
     const snap = await new OpsStatusService(h.db).snapshot(adminPrincipal, { now: new Date(dbNowMs + 5_000) });
     expect(snap.isGreen).toBe(true);
     expect(snap.gateway.summary).toBe('hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20');
-    expect(snap.gateway.gateways?.map(g => `${g.label} ${g.connectedProfiles}/${g.configuredProfiles}`)).toEqual([
+    expect(snap.gateway.gateways?.map(g => `${g.label} ${g.connectedProfiles}/${g.expectedProfiles}`)).toEqual([
       'hermes-gateway 11/11',
       'hermes-ibs-gateway 9/9',
     ]);
 
     // 1b) Newline-separated OPS_GATEWAYS works identically
     const newlineRes = await runMulti({
-      gatewaysEnv: `hermes-gateway.service=${mainStateFile}\nhermes-ibs-gateway.service=${ibsStateFile}\n`,
+      gatewaysEnv: `hermes-gateway.service=${mainStateFile}:11\nhermes-ibs-gateway.service=${ibsStateFile}:9\n`,
     });
     expect(newlineRes.ev.isGreen).toBe(true);
     expect(newlineRes.ev.gateway.connectedProfiles).toBe(20);
@@ -2753,7 +2753,7 @@ print(json.dumps({'ok': True}))
     const ibsSymlink = path.join(dir, 'ibs_symlink.json');
     await symlink(ibsStateFile, ibsSymlink);
     const symRes = await runMulti({
-      gatewaysEnv: `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${ibsSymlink}`,
+      gatewaysEnv: `hermes-gateway.service=${mainStateFile}:11,hermes-ibs-gateway.service=${ibsSymlink}:9`,
     });
     expect(symRes.ev.isGreen).toBe(false);
     expect(symRes.ev.gateway.effectiveStatus).toBe('unmeasured');
@@ -2772,7 +2772,7 @@ print(json.dumps({'ok': True}))
     expect(staleGw2.ev.gateway.effectiveStatus).toBe('unmeasured');
     await writeHealthyTwoGateways();
 
-    // 4) Duplicate Telegram profile name across the two gateways -> NOT green, clear reason
+    // 4) Duplicate Telegram profile name across the two gateways -> NOT green, FA #1 (H5): count ONLY, NEVER store/emit profile names!
     await writeFile(ibsStateFile, buildCustomGatewayJson({
       pid: ibsPid,
       startTime: ibsStartTime,
@@ -2783,12 +2783,20 @@ print(json.dumps({'ok': True}))
     }), 'utf8');
     await chmod(ibsStateFile, 0o664);
     const dupProfileRes = await runMulti();
+    const dupGwObs = dupProfileRes.obs.find(o => o.kind === 'gateway')!;
     expect(dupProfileRes.ev.isGreen).toBe(false);
     expect(dupProfileRes.ev.gateway.effectiveStatus).toBe('warn');
     expect(dupProfileRes.ev.gateway.duplicateProfilesDetected).toBe(true);
     expect(dupProfileRes.ev.gateway.connectedProfiles).toBeNull();
-    expect(dupProfileRes.ev.gateway.summary).toContain('Trùng tên hồ sơ Telegram');
-    expect(dupProfileRes.ev.gateway.summary).toContain('libetech');
+    expect(dupGwObs.payload.duplicateProfileCount).toBe(1);
+    expect(dupProfileRes.ev.gateway.summary).toContain('Trùng 1 tên hồ sơ Telegram');
+    // H5: NEVER leak the duplicate profile name into summary or DB payload
+    expect(dupProfileRes.ev.gateway.summary).not.toContain('libetech');
+    expect(JSON.stringify(dupGwObs.payload)).not.toContain('libetech');
+    for (const ibsName of ibsTelegramProfiles) {
+      expect(dupProfileRes.ev.gateway.summary).not.toContain(ibsName);
+      expect(JSON.stringify(dupGwObs.payload)).not.toContain(ibsName);
+    }
     // Evaluator defense-in-depth: even a forged DB row with status='ok' + duplicateProfilesDetected=true stays warn (NOT green)
     const forgedDup = evaluateOpsStatus(
       toRows(
@@ -2802,38 +2810,173 @@ print(json.dumps({'ok': True}))
     expect(forgedDup.gateway.connectedProfiles).toBeNull();
     await writeHealthyTwoGateways();
 
-    // 4b) Degraded count (11/11 + 8/9 = 19/20) -> warn, NOT green
+    // 4b) H1 regressions: exact per-gateway + total equality (12+8, 11+10=21, 10+9=19, 11/12 configured -> ALL NOT green; 11+9 -> green)
+    // Case 12+8 (=20 total, wrong split: main +1, ibs -1) -> warn, NOT green (collector & forged evaluator!)
+    await writeFile(mainStateFile, buildCustomGatewayJson({
+      pid: mainPid,
+      startTime: mainStartTime,
+      hermesHome: '/home/iptech/.hermes',
+      servedProfiles: [...mainProfiles, 'extra-main'],
+      telegramProfiles: [...mainProfiles, 'extra-main'],
+      updatedAt: now.toISOString(),
+    }), 'utf8');
+    await chmod(mainStateFile, 0o664);
     await writeFile(ibsStateFile, buildCustomGatewayJson({
       pid: ibsPid,
       startTime: ibsStartTime,
       hermesHome: '/home/iptech/.hermes-ibs',
-      servedProfiles: ['default', ...ibsTelegramProfiles],
-      telegramProfiles: ibsTelegramProfiles,
-      disconnectedProfiles: ['ibshiqaqc'],
+      servedProfiles: ['default', ...ibsTelegramProfiles.slice(0, 8)],
+      telegramProfiles: ibsTelegramProfiles.slice(0, 8),
       updatedAt: now.toISOString(),
     }), 'utf8');
     await chmod(ibsStateFile, 0o664);
-    const degRes = await runMulti();
-    expect(degRes.ev.isGreen).toBe(false);
-    expect(degRes.ev.gateway.effectiveStatus).toBe('warn');
-    expect(degRes.ev.gateway.connectedProfiles).toBe(19);
-    expect(degRes.ev.gateway.summary).toBe('hermes-gateway 11/11 · hermes-ibs-gateway 8/9 · tổng 19/20');
-    await writeHealthyTwoGateways();
+    const split12_8 = await runMulti();
+    expect(split12_8.obs.find(o => o.kind === 'gateway')?.status).toBe('warn');
+    expect(split12_8.ev.isGreen).toBe(false);
+    expect(split12_8.ev.gateway.effectiveStatus).toBe('warn');
+    expect(split12_8.ev.gateway.connectedProfiles).toBe(20);
+    expect(split12_8.ev.gateway.summary).toContain('hermes-gateway 12/11');
+    expect(split12_8.ev.gateway.summary).toContain('hermes-ibs-gateway 8/9');
+    // Forged DB row trying to mark 12+8 as status='ok' MUST STILL be downgraded to warn by evaluateGateway!
+    const forged12_8 = evaluateOpsStatus(
+      toRows(
+        split12_8.obs.map(o => (o.kind === 'gateway' ? { ...o, status: 'ok' as const, summary: 'ok' } : o)),
+        now.toISOString(),
+      ),
+      new Date(dbNowMs + 5_000),
+    );
+    expect(forged12_8.isGreen).toBe(false);
+    expect(forged12_8.gateway.effectiveStatus).toBe('warn');
+    expect(forged12_8.gateway.reasons.join(' ')).toContain('hermes-gateway 12/11');
+    expect(forged12_8.gateway.reasons.join(' ')).toContain('hermes-ibs-gateway 8/9');
+    // Forged DB row omitting per-gateway expectedProfiles on 2 scopes MUST fail closed to unmeasured!
+    const forgedNoScopeExp = evaluateOpsStatus(
+      toRows(
+        split12_8.obs.map(o => {
+          if (o.kind !== 'gateway') return o;
+          const strippedScopes = (o.payload.gatewayScopes as Array<Record<string, unknown>>).map(sc => {
+            const copy = { ...sc };
+            delete copy.expectedProfiles;
+            return copy;
+          });
+          return { ...o, status: 'ok' as const, payload: { ...o.payload, gatewayScopes: strippedScopes } };
+        }),
+        now.toISOString(),
+      ),
+      new Date(dbNowMs + 5_000),
+    );
+    expect(forgedNoScopeExp.isGreen).toBe(false);
+    expect(forgedNoScopeExp.gateway.effectiveStatus).toBe('unmeasured');
 
-    // 4c) Invalid OPS_GATEWAYS syntax / placeholder / duplicate unit / duplicate path fails closed -> «chưa đo»
+    // Case 11+10 (=21 total, over expected!) -> warn, NOT green (collector & forged evaluator!)
+    await writeHealthyTwoGateways();
+    await writeFile(ibsStateFile, buildCustomGatewayJson({
+      pid: ibsPid,
+      startTime: ibsStartTime,
+      hermesHome: '/home/iptech/.hermes-ibs',
+      servedProfiles: ['default', ...ibsTelegramProfiles, 'ibshi-extra'],
+      telegramProfiles: [...ibsTelegramProfiles, 'ibshi-extra'],
+      updatedAt: now.toISOString(),
+    }), 'utf8');
+    await chmod(ibsStateFile, 0o664);
+    const over11_10 = await runMulti();
+    expect(over11_10.obs.find(o => o.kind === 'gateway')?.status).toBe('warn');
+    expect(over11_10.ev.isGreen).toBe(false);
+    expect(over11_10.ev.gateway.effectiveStatus).toBe('warn');
+    expect(over11_10.ev.gateway.connectedProfiles).toBe(21);
+    expect(over11_10.ev.gateway.summary).toContain('hermes-ibs-gateway 10/9');
+    expect(over11_10.ev.gateway.summary).toContain('tổng 21/20');
+    const forged11_10 = evaluateOpsStatus(
+      toRows(
+        over11_10.obs.map(o => (o.kind === 'gateway' ? { ...o, status: 'ok' as const, summary: 'ok' } : o)),
+        now.toISOString(),
+      ),
+      new Date(dbNowMs + 5_000),
+    );
+    expect(forged11_10.isGreen).toBe(false);
+    expect(forged11_10.gateway.effectiveStatus).toBe('warn');
+
+    // Case 10+9 (=19 total, main missing 1) -> warn, NOT green
+    await writeHealthyTwoGateways();
+    await writeFile(mainStateFile, buildCustomGatewayJson({
+      pid: mainPid,
+      startTime: mainStartTime,
+      hermesHome: '/home/iptech/.hermes',
+      servedProfiles: mainProfiles,
+      telegramProfiles: mainProfiles,
+      disconnectedProfiles: ['xeca'],
+      updatedAt: now.toISOString(),
+    }), 'utf8');
+    await chmod(mainStateFile, 0o664);
+    const under10_9 = await runMulti();
+    expect(under10_9.ev.isGreen).toBe(false);
+    expect(under10_9.ev.gateway.effectiveStatus).toBe('warn');
+    expect(under10_9.ev.gateway.connectedProfiles).toBe(19);
+    expect(under10_9.ev.gateway.summary).toContain('hermes-gateway 10/11');
+    expect(under10_9.ev.gateway.summary).toContain('tổng 19/20');
+
+    // Restore 11+9 -> GREEN again
+    await writeHealthyTwoGateways();
+    const backTo11_9 = await runMulti();
+    expect(backTo11_9.ev.isGreen).toBe(true);
+    expect(backTo11_9.ev.gateway.effectiveStatus).toBe('ok');
+    expect(backTo11_9.ev.gateway.summary).toBe('hermes-gateway 11/11 · hermes-ibs-gateway 9/9 · tổng 20/20');
+
+    // 4c) H1 + H2 parser strictness:
+    // - OPS_GATEWAYS set-but-empty ("", "   ") MUST return config error (unmeasured), NEVER fall back to legacy!
+    // - Relative paths MUST fail closed
+    // - >=2 gateways missing :<N> MUST fail closed
+    // - Sum of per-gateway expectations != OPS_EXPECTED_PROFILES MUST fail closed
     for (const badEnv of [
-      'hermes-gateway.service=/tmp/a.json,hermes-ibs-gateway.service=<đường_tệp_gateway_state_ibs>',
+      '',
+      '   ',
+      'hermes-gateway.service=relative/gateway_state.json:20',
+      `hermes-gateway.service=./main.json:11,hermes-ibs-gateway.service=${ibsStateFile}:9`,
+      `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${ibsStateFile}`,
+      `hermes-gateway.service=${mainStateFile}:11,hermes-ibs-gateway.service=${ibsStateFile}`,
+      `hermes-gateway.service=${mainStateFile}:0,hermes-ibs-gateway.service=${ibsStateFile}:20`,
+      `hermes-gateway.service=${mainStateFile}:abc,hermes-ibs-gateway.service=${ibsStateFile}:9`,
+      'hermes-gateway.service=/tmp/a.json:11,hermes-ibs-gateway.service=<đường_tệp_gateway_state_ibs>:9',
       'bad_no_equals',
-      `hermes-gateway.service=${mainStateFile},hermes-gateway=${ibsStateFile}`,
-      `hermes-gateway.service=${mainStateFile},hermes-ibs-gateway.service=${mainStateFile}`,
+      `hermes-gateway.service=${mainStateFile}:11,hermes-gateway=${ibsStateFile}:9`,
+      `hermes-gateway.service=${mainStateFile}:11,hermes-ibs-gateway.service=${mainStateFile}:9`,
     ]) {
-      expect(parseOpsGatewaysEnv(badEnv).error, badEnv).not.toBeNull();
+      expect(parseOpsGatewaysEnv(badEnv).error, JSON.stringify(badEnv)).not.toBeNull();
       const badRes = await runMulti({ gatewaysEnv: badEnv });
-      expect(badRes.ev.isGreen, badEnv).toBe(false);
-      expect(badRes.ev.gateway.effectiveStatus, badEnv).toBe('unmeasured');
+      expect(badRes.ev.isGreen, JSON.stringify(badEnv)).toBe(false);
+      expect(badRes.ev.gateway.effectiveStatus, JSON.stringify(badEnv)).toBe('unmeasured');
     }
 
-    // 5) Backward compatibility: OPS_GATEWAYS unset falls back cleanly to legacy OPS_GATEWAY_UNIT + OPS_HERMES_GATEWAY_STATE_FILE
+    // H2 explicit non-fallback check: OPS_GATEWAYS="" with valid OPS_HERMES_GATEWAY_STATE_FILE STILL stays unmeasured!
+    const emptyNoFallbackCfg = buildOpsCollectorConfigFromEnv({
+      OPS_GATEWAYS: '',
+      OPS_GATEWAY_UNIT: 'hermes-gateway.service',
+      OPS_HERMES_GATEWAY_STATE_FILE: mainStateFile,
+      OPS_EXPECTED_PLUGIN_VERSION: '0.3.7',
+      OPS_EXPECTED_PROFILES: '11',
+      OPS_REMINDERS_EXPECTED: 'disabled',
+      OPS_PLUGIN_RUNTIME_FILE: plReceiptFile,
+      OPS_PLUGIN_SCAN_DIRS: `${bundledPluginsDir}:${userPluginsDir}`,
+      OPS_OUTBOX_STATUS_FILE: fx.obFile,
+      OPS_BACKUP_DIR: fx.bkDir,
+    });
+    expect(emptyNoFallbackCfg.gatewaysConfigError).toContain('rỗng');
+    const emptyNoFallbackObs = await collectOpsObservations(emptyNoFallbackCfg, {
+      now: () => now,
+      hostname: () => 'd1-ai1',
+      readSystemdUnit: makeTwoGwUnits(),
+    });
+    const emptyNoFallbackEv = evaluateOpsStatus(toRows(emptyNoFallbackObs, now.toISOString()), new Date(dbNowMs + 5_000));
+    expect(emptyNoFallbackEv.isGreen).toBe(false);
+    expect(emptyNoFallbackEv.gateway.effectiveStatus).toBe('unmeasured');
+
+    // H1 sum-mismatch: 11+9 (=20) while OPS_EXPECTED_PROFILES=21 -> unmeasured (NOT green)
+    const sumMismatchRes = await runMulti({ expectedProfiles: '21' });
+    expect(sumMismatchRes.ev.isGreen).toBe(false);
+    expect(sumMismatchRes.ev.gateway.effectiveStatus).toBe('unmeasured');
+
+    // 5) Backward compatibility:
+    // 5a) Single-gateway OPS_GATEWAYS without :<N> stays supported (uses OPS_EXPECTED_PROFILES)
     const legacyStateFile = path.join(dir, 'legacy_single_20.json');
     await writeFile(legacyStateFile, JSON.stringify(buildHermesGatewayState({
       pid: mainPid,
@@ -2842,6 +2985,14 @@ print(json.dumps({'ok': True}))
       connectedCount: 20,
     })), 'utf8');
     await chmod(legacyStateFile, 0o664);
+    const singleOpsGatewaysRes = await runMulti({
+      gatewaysEnv: `hermes-gateway.service=${legacyStateFile}`,
+      expectedProfiles: '20',
+    });
+    expect(singleOpsGatewaysRes.ev.isGreen).toBe(true);
+    expect(singleOpsGatewaysRes.ev.gateway.connectedProfiles).toBe(20);
+
+    // 5b) OPS_GATEWAYS unset (absent from env) falls back cleanly to legacy OPS_GATEWAY_UNIT + OPS_HERMES_GATEWAY_STATE_FILE
     const legacyCfg = buildOpsCollectorConfigFromEnv({
       OPS_GATEWAY_UNIT: 'hermes-gateway.service',
       OPS_HERMES_GATEWAY_STATE_FILE: legacyStateFile,
@@ -2865,10 +3016,12 @@ print(json.dumps({'ok': True}))
     expect(legacyEv.gateway.measurementSource).toBe('hermes_gateway_state');
     expect(legacyEv.gateway.connectedProfiles).toBe(20);
 
-    // 6) Deploy templates document OPS_GATEWAYS and preserve sandbox read access under /home/iptech
+    // 6) Deploy templates document OPS_GATEWAYS with :11 / :9 and preserve sandbox read access under /home/iptech
     const envExample = await readFile(path.join(process.cwd(), 'deploy/ops-observe.env.example'), 'utf8');
     const unitFile = await readFile(path.join(process.cwd(), 'deploy/libetech-ai-os-ops-observe.service'), 'utf8');
     expect(envExample).toContain('OPS_GATEWAYS=');
+    expect(envExample).toContain(':11,');
+    expect(envExample).toContain(':9');
     expect(envExample).toContain('OPS_EXPECTED_PROFILES=20');
     expect(unitFile).toContain('OPS_GATEWAYS');
     expect(unitFile).not.toMatch(/^\s*ProtectHome\s*=/m);

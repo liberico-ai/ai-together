@@ -84,6 +84,7 @@ export type BaseCheckView = {
 export type GatewayScopeView = {
   unit: string;
   label: string;
+  expectedProfiles: number | null;
   processActive: boolean | null;
   unitState: string | null;
   connectedProfiles: number | null;
@@ -441,6 +442,7 @@ function evaluateGateway(
   let effectiveStatus: EffectiveStatus = 'unmeasured';
   let multiScopes: GatewayScopeView[] | undefined;
   let multiValid = false;
+  let multiConfigConsistent = false;
 
   if (isMulti) {
     const rawScopes = Array.isArray(p.gatewayScopes) ? p.gatewayScopes : [];
@@ -450,17 +452,22 @@ function evaluateGateway(
     const scopeEvEpochs: number[] = [];
     let allEntriesStructured = rawScopes.length >= 1 && rawScopes.length <= 20;
     let allScopesLiveValid = allEntriesStructured;
+    let allScopesHaveExpected = allEntriesStructured;
     let scopeConnectedSum = 0;
+    let scopeExpectedSum = 0;
 
     for (const rawEntry of rawScopes) {
       if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
         allEntriesStructured = false;
         allScopesLiveValid = false;
+        allScopesHaveExpected = false;
         continue;
       }
       const entry = rawEntry as Record<string, unknown>;
       const sUnit = asString(entry.unit);
       const sLabel = asString(entry.label) ?? (sUnit ? sUnit.replace(/\.service$/, '') : null);
+      const sExpectedRaw = asPosInt(entry.expectedProfiles);
+      const sExpected = sExpectedRaw ?? (rawScopes.length === 1 ? expectedProfiles : null);
       const sActive = asBoolean(entry.processActive);
       const sUnitState = asString(entry.unitState);
       const sGwState = asString(entry.gatewayState);
@@ -475,8 +482,15 @@ function evaluateGateway(
       if (!sUnit || !sLabel) {
         allEntriesStructured = false;
         allScopesLiveValid = false;
+        allScopesHaveExpected = false;
         continue;
       }
+      if (sExpected === null || sExpected > 1000) {
+        allScopesHaveExpected = false;
+      } else {
+        scopeExpectedSum += sExpected;
+      }
+
       const normUnit = normalizeUnitKey(sUnit);
       const dupUnit = seenUnits.has(normUnit);
       seenUnits.add(normUnit);
@@ -503,14 +517,21 @@ function evaluateGateway(
         scopeEvEpochs.push(Date.parse(sEvAt));
       }
 
+      const scopeExactMatch =
+        scopeLiveOk &&
+        sExpected !== null &&
+        sConnected === sExpected &&
+        sConfigured === sExpected;
+
       parsedViews.push({
         unit: sUnit,
         label: sLabel,
+        expectedProfiles: sExpected,
         processActive: sActive,
         unitState: sUnitState,
         connectedProfiles: scopeLiveOk ? sConnected : null,
         configuredProfiles: scopeLiveOk ? sConfigured : null,
-        status: !scopeLiveOk ? 'unmeasured' : sConnected < sConfigured ? 'warn' : 'ok',
+        status: !scopeLiveOk || sExpected === null ? 'unmeasured' : scopeExactMatch ? 'ok' : 'warn',
         evidenceObservedAt: scopeLiveOk ? sEvAt : null,
       });
     }
@@ -534,6 +555,24 @@ function evaluateGateway(
       evMatchesOldest &&
       sumMatches;
 
+    const mismatchedScopes: string[] = [];
+    if (multiValid && allScopesHaveExpected) {
+      for (const s of parsedViews) {
+        const exp = s.expectedProfiles!;
+        if (s.connectedProfiles !== exp) {
+          mismatchedScopes.push(`${s.label} ${s.connectedProfiles}/${exp}`);
+        } else if (s.configuredProfiles !== exp) {
+          mismatchedScopes.push(`${s.label} cấu hình ${s.configuredProfiles}/${exp}`);
+        }
+      }
+    }
+
+    multiConfigConsistent =
+      allScopesHaveExpected &&
+      expectedProfiles !== null &&
+      expectedProfiles > 0 &&
+      scopeExpectedSum === expectedProfiles;
+
     if (row.status === 'error') {
       effectiveStatus = 'error';
       reasons.push(row.summary || 'Gateway gặp lỗi vận hành.');
@@ -543,15 +582,18 @@ function evaluateGateway(
     } else if (!multiValid) {
       effectiveStatus = 'unmeasured';
       reasons.push(row.summary || 'Một hoặc nhiều gateway chưa đo đủ (inactive, lệch PID hoặc bằng chứng không hợp lệ) — chưa đo.');
-    } else if (connectedProfiles === null || expectedProfiles === null || expectedProfiles <= 0) {
+    } else if (connectedProfiles === null || expectedProfiles === null || expectedProfiles <= 0 || !allScopesHaveExpected) {
       effectiveStatus = 'unmeasured';
-      reasons.push('Chưa đo được tổng số hồ sơ kết nối thực tế trên các gateway hoặc thiếu mẫu số kỳ vọng.');
-    } else if (connectedProfiles < expectedProfiles) {
+      reasons.push('Thiếu kỳ vọng riêng từng gateway hoặc tổng mẫu số kỳ vọng (OPS_GATEWAYS / OPS_EXPECTED_PROFILES) — chưa đo.');
+    } else if (!multiConfigConsistent) {
+      effectiveStatus = 'unmeasured';
+      reasons.push(`Tổng kỳ vọng từng gateway (${scopeExpectedSum}) không khớp mẫu số kỳ vọng (${expectedProfiles}) — chưa đo.`);
+    } else if (mismatchedScopes.length > 0 || connectedProfiles !== expectedProfiles) {
       effectiveStatus = 'warn';
-      reasons.push(row.summary || `Tổng số hồ sơ gateway kết nối thấp hơn kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
-    } else if (parsedViews.some(s => s.connectedProfiles !== null && s.configuredProfiles !== null && s.connectedProfiles < s.configuredProfiles)) {
-      effectiveStatus = 'warn';
-      reasons.push(row.summary || 'Có gateway chưa kết nối đủ số hồ sơ Telegram đã cấu hình.');
+      const detail = mismatchedScopes.length
+        ? `Gateway lệch kỳ vọng (${mismatchedScopes.join(', ')}; tổng ${connectedProfiles}/${expectedProfiles}).`
+        : `Tổng số hồ sơ gateway kết nối lệch kỳ vọng (${connectedProfiles}/${expectedProfiles}).`;
+      reasons.push(row.summary && row.summary.includes('lệch') ? row.summary : detail);
     } else if (row.status === 'warn') {
       effectiveStatus = 'warn';
       reasons.push(row.summary || 'Gateway có cảnh báo.');
@@ -590,9 +632,9 @@ function evaluateGateway(
     } else if (!ev.ok) {
       effectiveStatus = 'unmeasured';
       reasons.push(ev.skewed ? 'Mốc thời gian bằng chứng gateway lệch tương lai — chưa đo.' : 'Dữ liệu số hồ sơ kết nối từ nguồn gateway đã cũ — chưa đo.');
-    } else if (connectedProfiles < expectedProfiles) {
+    } else if (connectedProfiles !== expectedProfiles) {
       effectiveStatus = 'warn';
-      reasons.push(`Số hồ sơ gateway kết nối thấp hơn kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
+      reasons.push(`Số hồ sơ gateway kết nối lệch kỳ vọng (${connectedProfiles}/${expectedProfiles}).`);
     } else if (reportedExpectedProfiles !== null && reportedExpectedProfiles !== expectedProfiles) {
       effectiveStatus = 'warn';
       reasons.push(`Tệp nguồn gateway khai mẫu số ${reportedExpectedProfiles}, lệch cấu hình kỳ vọng ${expectedProfiles}.`);
@@ -610,7 +652,7 @@ function evaluateGateway(
     }
   }
 
-  const exposedConnected = isMulti && (!multiValid || duplicateProfilesDetected) ? null : connectedProfiles;
+  const exposedConnected = isMulti && (!multiValid || !multiConfigConsistent || duplicateProfilesDetected) ? null : connectedProfiles;
 
   return {
     effectiveStatus,

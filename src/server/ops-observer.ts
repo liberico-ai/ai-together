@@ -41,6 +41,8 @@ export type SystemdUnitInfo = {
 export type GatewaySourceConfig = {
   unit: string;
   stateFile: string;
+  /** Expected connected Telegram profile count for this gateway (mandatory when >= 2 gateways in OPS_GATEWAYS). */
+  expectedProfiles?: number | null;
 };
 
 export type OpsCollectorConfig = {
@@ -105,7 +107,6 @@ const YAML_BOOL_LITERALS = new Set(['true', 'false']);
 const PLUGIN_INIT_VERSION_RE = /^VERSION\s*=\s*(['"])([^'"]+)\1\s*(?:#.*)?$/;
 const MAX_PLUGIN_SCAN_DEPTH = 2;
 const MAX_CONFIGURED_GATEWAYS = 20;
-const SAFE_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function normalizeSystemdUnitName(unit: string): string {
   const trimmed = unit.trim();
@@ -125,6 +126,7 @@ function validateGatewaySources(
   if (sources.length > MAX_CONFIGURED_GATEWAYS) {
     return { ok: false, error: `Cấu hình OPS_GATEWAYS vượt quá ${MAX_CONFIGURED_GATEWAYS} gateway — chưa đo.` };
   }
+  const requirePerGatewayExpected = sources.length >= 2;
   const seenUnits = new Set<string>();
   const seenPaths = new Set<string>();
   const clean: GatewaySourceConfig[] = [];
@@ -134,8 +136,40 @@ function validateGatewaySources(
     if (!unit || !SAFE_UNIT_RE.test(unit)) {
       return { ok: false, error: 'Tên unit trong OPS_GATEWAYS không hợp lệ — chưa đo.' };
     }
-    if (!stateFile || stateFile.length > 512 || hasControlChars(stateFile) || stateFile.includes('<') || stateFile.includes('>')) {
-      return { ok: false, error: `Đường tệp gateway_state.json của ${shortGatewayLabel(unit)} không hợp lệ hoặc còn placeholder — chưa đo.` };
+    if (
+      !stateFile ||
+      stateFile.length > 512 ||
+      hasControlChars(stateFile) ||
+      stateFile.includes('<') ||
+      stateFile.includes('>') ||
+      stateFile.includes(':') ||
+      !path.isAbsolute(stateFile) ||
+      !stateFile.startsWith('/')
+    ) {
+      return {
+        ok: false,
+        error: `Đường tệp gateway_state.json của ${shortGatewayLabel(unit)} phải là đường dẫn tuyệt đối hợp lệ (không placeholder) — chưa đo.`,
+      };
+    }
+    let scopeExpected: number | null = null;
+    if (item?.expectedProfiles !== undefined && item?.expectedProfiles !== null) {
+      if (
+        typeof item.expectedProfiles !== 'number' ||
+        !Number.isInteger(item.expectedProfiles) ||
+        item.expectedProfiles < 1 ||
+        item.expectedProfiles > 1000
+      ) {
+        return {
+          ok: false,
+          error: `Số kỳ vọng của ${shortGatewayLabel(unit)} trong OPS_GATEWAYS phải là số nguyên 1..1000 — chưa đo.`,
+        };
+      }
+      scopeExpected = item.expectedProfiles;
+    } else if (requirePerGatewayExpected) {
+      return {
+        ok: false,
+        error: `Cấu hình OPS_GATEWAYS từ 2 gateway trở lên bắt buộc khai kỳ vọng riêng dạng unit=đường_tệp:<số> (thiếu ở ${shortGatewayLabel(unit)}) — chưa đo.`,
+      };
     }
     const normUnit = normalizeSystemdUnitName(unit);
     if (seenUnits.has(normUnit)) {
@@ -147,20 +181,24 @@ function validateGatewaySources(
       return { ok: false, error: 'Cấu hình OPS_GATEWAYS bị trùng đường tệp gateway_state.json — chưa đo.' };
     }
     seenPaths.add(normPath);
-    clean.push({ unit, stateFile });
+    clean.push({ unit, stateFile, expectedProfiles: scopeExpected });
   }
   return { ok: true, sources: clean };
 }
 
 /**
- * Parses `OPS_GATEWAYS` (comma- or newline-separated `unit=state_file` entries).
- * Returns `{ gateways: undefined, error: null }` when unset/blank so legacy single-gateway config stays active.
+ * Parses `OPS_GATEWAYS` (comma- or newline-separated `unit=absolute_path[:expected]` entries).
+ * Returns `{ gateways: undefined, error: null }` ONLY when the variable is unset (`undefined`).
+ * When set to an empty/whitespace string, returns a fail-closed config error (no fallback).
  */
 export function parseOpsGatewaysEnv(
   raw: string | undefined,
 ): { gateways?: GatewaySourceConfig[]; error: string | null } {
-  if (raw === undefined || raw.trim() === '') {
+  if (raw === undefined) {
     return { gateways: undefined, error: null };
+  }
+  if (raw.trim() === '') {
+    return { gateways: undefined, error: 'Biến OPS_GATEWAYS được đặt nhưng rỗng — chưa đo.' };
   }
   const parts = raw
     .split(/[\r\n,]+/)
@@ -173,11 +211,29 @@ export function parseOpsGatewaysEnv(
   for (const part of parts) {
     const eq = part.indexOf('=');
     if (eq <= 0) {
-      return { gateways: undefined, error: 'Cấu hình OPS_GATEWAYS sai cú pháp (phải là unit=đường_tệp) — chưa đo.' };
+      return { gateways: undefined, error: 'Cấu hình OPS_GATEWAYS sai cú pháp (phải là unit=đường_tệp[:số]) — chưa đo.' };
+    }
+    const unit = part.slice(0, eq).trim();
+    const rhs = part.slice(eq + 1).trim();
+    let stateFile = rhs;
+    let scopeExpected: number | null = null;
+    if (rhs.includes(':')) {
+      const colonIdx = rhs.lastIndexOf(':');
+      const candidatePath = rhs.slice(0, colonIdx).trim();
+      const candidateExp = rhs.slice(colonIdx + 1).trim();
+      if (!candidatePath || candidatePath.includes(':') || !/^\d+$/.test(candidateExp)) {
+        return {
+          gateways: undefined,
+          error: 'Số kỳ vọng sau dấu ":" trong OPS_GATEWAYS không hợp lệ (dùng unit=đường_tệp:<số>) — chưa đo.',
+        };
+      }
+      stateFile = candidatePath;
+      scopeExpected = Number(candidateExp);
     }
     parsed.push({
-      unit: part.slice(0, eq).trim(),
-      stateFile: part.slice(eq + 1).trim(),
+      unit,
+      stateFile,
+      expectedProfiles: scopeExpected,
     });
   }
   const validated = validateGatewaySources(parsed);
@@ -1185,6 +1241,7 @@ export async function collectOpsObservations(
       type MultiGatewayMeasurement = {
         unit: string;
         label: string;
+        expectedProfiles: number | null;
         notFound: boolean;
         processActive: boolean | null;
         loadState: string;
@@ -1206,6 +1263,7 @@ export async function collectOpsObservations(
       const scopes: MultiGatewayMeasurement[] = [];
       for (const source of validated.sources) {
         const label = shortGatewayLabel(source.unit);
+        const scopeExpected = source.expectedProfiles ?? (validated.sources.length === 1 ? expectedProfiles : null);
         const unitInfo = await readUnit(source.unit);
         const notFound = isUnitNotFound(unitInfo);
         const processActive = unitInfo && !notFound ? unitInfo.activeState === 'active' : null;
@@ -1215,6 +1273,7 @@ export async function collectOpsObservations(
         const scope: MultiGatewayMeasurement = {
           unit: source.unit,
           label,
+          expectedProfiles: scopeExpected,
           notFound,
           processActive,
           loadState,
@@ -1267,7 +1326,12 @@ export async function collectOpsObservations(
                 scope.configuredProfiles = inspected.configuredProfiles;
                 scope.connectedCount = inspected.connectedProfiles.length;
                 scope.configuredCount = inspected.configuredProfiles.length;
-                scope.scopeStatus = scope.connectedCount < scope.configuredCount ? 'warn' : 'ok';
+                scope.scopeStatus =
+                  scopeExpected === null
+                    ? 'unmeasured'
+                    : scope.connectedCount === scopeExpected && scope.configuredCount === scopeExpected
+                      ? 'ok'
+                      : 'warn';
               }
             }
           }
@@ -1336,12 +1400,17 @@ export async function collectOpsObservations(
       const totalConnected = allMeasured
         ? scopes.reduce((sum, s) => sum + (s.connectedCount ?? 0), 0)
         : null;
+      const allHaveScopeExpected = scopes.every(s => s.expectedProfiles !== null);
+      const sumScopeExpected = allHaveScopeExpected
+        ? scopes.reduce((sum, s) => sum + s.expectedProfiles!, 0)
+        : null;
       const partsSummary = scopes
-        .map(s => (
-          s.liveVerified && s.connectedCount !== null && s.configuredCount !== null
-            ? `${s.label} ${s.connectedCount}/${s.configuredCount}`
-            : `${s.label} chưa đo (${s.shortReason ?? 'lỗi đo'})`
-        ))
+        .map(s => {
+          const denom = s.expectedProfiles ?? s.configuredCount;
+          return s.liveVerified && s.connectedCount !== null && denom !== null
+            ? `${s.label} ${s.connectedCount}/${denom}`
+            : `${s.label} chưa đo (${s.shortReason ?? 'lỗi đo'})`;
+        })
         .join(' · ');
 
       if (crossCollisionReason) {
@@ -1355,37 +1424,48 @@ export async function collectOpsObservations(
         connectedProfiles = null;
         gwEvidenceAt = null;
       } else if (hasDuplicateProfiles) {
-        const safeDupNames = duplicateProfiles
-          .filter(name => SAFE_PROFILE_NAME_RE.test(name))
-          .slice(0, 3);
-        const dupLabel = safeDupNames.length
-          ? `${safeDupNames.join(', ')}${duplicateProfiles.length > safeDupNames.length ? ` (+${duplicateProfiles.length - safeDupNames.length})` : ''}`
-          : `${duplicateProfiles.length} hồ sơ`;
+        // H5 (FA #1): record ONLY the duplicate count — never store or emit profile names.
         gwStatus = 'warn';
-        gwSummary = `Trùng tên hồ sơ Telegram giữa các gateway (${dupLabel}): ${partsSummary} — không xanh.`.slice(0, 300);
+        gwSummary = `Trùng ${duplicateProfiles.length} tên hồ sơ Telegram giữa các gateway: ${partsSummary} — không xanh.`.slice(0, 300);
         connectedProfiles = null;
         gwEvidenceAt = oldestEvidenceAt;
-      } else if (expectedProfiles === null) {
+      } else if (expectedProfiles === null || !allHaveScopeExpected) {
         gwStatus = 'unmeasured';
-        gwSummary = `Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo (${partsSummary}).`.slice(0, 300);
+        gwSummary = `Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES / OPS_GATEWAYS) — chưa đo (${partsSummary}).`.slice(0, 300);
         connectedProfiles = totalConnected;
         gwEvidenceAt = oldestEvidenceAt;
-      } else if (
-        totalConnected! < expectedProfiles ||
-        scopes.some(s => s.connectedCount! < s.configuredCount!)
-      ) {
-        gwStatus = 'warn';
-        gwSummary = `${partsSummary} · tổng ${totalConnected}/${expectedProfiles}`.slice(0, 300);
-        connectedProfiles = totalConnected;
+      } else if (sumScopeExpected !== expectedProfiles) {
+        gwStatus = 'unmeasured';
+        gwSummary = `Tổng kỳ vọng từng gateway (${sumScopeExpected}) không khớp OPS_EXPECTED_PROFILES (${expectedProfiles}) — chưa đo.`.slice(0, 300);
+        connectedProfiles = null;
         gwEvidenceAt = oldestEvidenceAt;
       } else {
-        gwStatus = 'ok';
-        gwSummary = `${partsSummary} · tổng ${totalConnected}/${expectedProfiles}`.slice(0, 300);
-        connectedProfiles = totalConnected;
-        gwEvidenceAt = oldestEvidenceAt;
+        const mismatchedScopes: string[] = [];
+        for (const s of scopes) {
+          const exp = s.expectedProfiles!;
+          if (s.connectedCount !== exp) {
+            mismatchedScopes.push(`${s.label} ${s.connectedCount}/${exp}`);
+          } else if (s.configuredCount !== exp) {
+            mismatchedScopes.push(`${s.label} cấu hình ${s.configuredCount}/${exp}`);
+          }
+        }
+        if (totalConnected !== expectedProfiles || mismatchedScopes.length > 0) {
+          gwStatus = 'warn';
+          const detail = mismatchedScopes.length
+            ? ` (lệch: ${mismatchedScopes.join(', ')})`
+            : ` (tổng lệch kỳ vọng ${totalConnected}/${expectedProfiles})`;
+          gwSummary = `${partsSummary} · tổng ${totalConnected}/${expectedProfiles}${detail}`.slice(0, 300);
+          connectedProfiles = totalConnected;
+          gwEvidenceAt = oldestEvidenceAt;
+        } else {
+          gwStatus = 'ok';
+          gwSummary = `${partsSummary} · tổng ${totalConnected}/${expectedProfiles}`.slice(0, 300);
+          connectedProfiles = totalConnected;
+          gwEvidenceAt = oldestEvidenceAt;
+        }
       }
 
-      // FA #1: store ONLY unit labels, counts, PIDs and timestamps — never store IBS HI profile rosters or message/config data.
+      // FA #1: store ONLY unit labels, counts, expectations, PIDs and timestamps — never store IBS HI profile rosters or message/config data.
       gwPayload = {
         processActive: allActive ? true : null,
         loadState: allNotFound ? 'not-found' : anyNotFound ? 'partial' : 'loaded',
@@ -1406,6 +1486,7 @@ export async function collectOpsObservations(
         gatewayScopes: scopes.map(s => ({
           unit: s.unit,
           label: s.label,
+          expectedProfiles: s.expectedProfiles,
           processActive: s.processActive,
           unitState: s.unitState,
           gatewayState: s.gatewayState,
@@ -1485,9 +1566,9 @@ export async function collectOpsObservations(
       gwStatus = 'unmeasured';
       gwSummary = 'Thiếu cấu hình số hồ sơ gateway kỳ vọng (OPS_EXPECTED_PROFILES) — chưa đo.';
     } else if (gwActive === true && connectedProfiles !== null && expectedProfiles !== null && gwEvidenceAt !== null) {
-      if (connectedProfiles < expectedProfiles) {
+      if (connectedProfiles !== expectedProfiles) {
         gwStatus = 'warn';
-        gwSummary = `Gateway đang chạy nhưng chỉ kết nối ${connectedProfiles}/${expectedProfiles} hồ sơ.`;
+        gwSummary = `Gateway đang chạy nhưng số hồ sơ kết nối lệch kỳ vọng (${connectedProfiles}/${expectedProfiles}).`;
       } else if (reportedExpectedProfiles !== null && reportedExpectedProfiles !== expectedProfiles) {
         gwStatus = 'warn';
         gwSummary = `Tệp trạng thái gateway khai mẫu số ${reportedExpectedProfiles}, lệch cấu hình kỳ vọng ${expectedProfiles}.`;
