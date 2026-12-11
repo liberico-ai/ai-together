@@ -1,6 +1,6 @@
 # Runbook — V4 «Sao lưu & Phục hồi thử định kỳ» (0.9.8)
 
-Version 1.0 · 07/12/2026 · phạm vi: GIAO VIỆC 11 · lát V4 («sao lưu»)
+Version 1.1 · 11/12/2026 · phạm vi: GIAO VIỆC 11 · lát V4 («sao lưu»; bổ sung mã lỗi `*-ERR-FLOCK-BIN` và `*-ERR-LOCK-FILE` ở §8)
 
 **Trạng thái:** đã có mã job sao lưu (`scripts/backup-db.sh`), job phục hồi thử (`scripts/verify-backup.sh`), bộ 4 unit `systemd --user` giao ở trạng thái **TẮT** (`deploy/libetech-ai-os-backup.{service,timer}` và `deploy/libetech-ai-os-backup-verify.{service,timer}`), và mẫu cấu hình `deploy/backup.env.example`; chưa triển khai lên `d1-ai1`.
 
@@ -156,7 +156,9 @@ systemctl --user disable --now libetech-ai-os-backup.timer libetech-ai-os-backup
 | `BACKUP-ERR-LOW-SPACE` | Chỗ trống nhỏ hơn `max(2 × bản gần nhất, LIBETECH_BACKUP_MIN_FREE_BYTES)` | Kiểm tra `df -h`, giải phóng đĩa; job không xoá bản cũ nào |
 | `BACKUP-ERR-HERMES-PATH` / `BACKUP-ERR-DIR-SYMLINK` | `LIBETECH_BACKUP_DIR` là symlink hoặc nằm trong đường quét Hermes | Đổi sang thư mục thật ngoài `/home/iptech/.hermes` |
 | `BACKUP-ERR-PGDUMP` | `pg_dump` thất bại (kết nối sai, PostgreSQL dừng, thiếu quyền) | Kiểm `libetech-os-postgres.service` và cấu hình trong `backup.env` (không in mật khẩu ra chat) |
-| `BACKUP-ERR-LOCKED` / `VERIFY-ERR-LOCKED` | Một tiến trình sao lưu hoặc phục hồi thử khác đang giữ khoá tệp `flock` (`.backup.lock` / `.verify.lock`, quyền `0600`) | Đợi tiến trình đang chạy kết thúc; **khoá tự nhả khi tiến trình dừng** (kể cả `SIGKILL` hay mất điện), không cần xoá tệp khoá bằng tay; không ghi đè biên nhận hiện có |
+| `BACKUP-ERR-LOCKED` / `VERIFY-ERR-LOCKED` | Một tiến trình sao lưu hoặc phục hồi thử khác đang giữ khoá tệp `flock` (`.backup.lock` / `.verify.lock`, quyền `0600`) | Đợi tiến trình đang chạy kết thúc; **khoá tự nhả khi tiến trình và các tiến trình con đã thoát** (kể cả `SIGKILL` hay mất điện), không cần xoá tệp khoá bằng tay; không ghi đè biên nhận hiện có |
+| `BACKUP-ERR-FLOCK-BIN` / `VERIFY-ERR-FLOCK-BIN` | Không tìm thấy nhị phân `flock` hoặc tệp không có quyền thực thi (`LIBETECH_FLOCK_BIN` / `PATH`; xem `scripts/backup-db.sh:29`, `scripts/verify-backup.sh:36`) | Kiểm tra `command -v flock` (gói `util-linux`) và quyền thực thi; nếu dùng đường dẫn riêng, đặt `LIBETECH_FLOCK_BIN` hợp lệ trong `backup.env`, rồi chạy lại thủ công |
+| `BACKUP-ERR-LOCK-FILE` / `VERIFY-ERR-LOCK-FILE` | Đường dẫn tệp khoá `$LIBETECH_BACKUP_DIR/.backup.lock` hoặc `.verify.lock` là symlink, thư mục hoặc không phải tệp thường (xem `scripts/backup-db.sh:170`, `scripts/verify-backup.sh:286`) | Xác nhận không có lượt sao lưu/diễn tập nào đang chạy (`systemctl --user is-active`), kiểm tra `ls -ld` / `stat` (gồm quyền và chủ sở hữu) trên `.backup.lock` và `.verify.lock`, điều tra và gỡ bỏ symlink/thư mục bất thường trước khi chạy lại (script tự tạo lại tệp khoá thường quyền `0600`) |
 | `VERIFY-ERR-SHA-MISMATCH` | Bản `.dump` bị hỏng/đổi nội dung hoặc thiếu `.sha256` | Không dùng bản này để phục hồi; kiểm đĩa và chạy lại sao lưu |
 | `VERIFY-ERR-DROP-TEMP-DB` | Không xoá được CSDL tạm (trên đường thành công biên nhận được ghi `passed=false`; trên đường lỗi mã được in thêm vào `journalctl` để giữ dấu vết) | Kiểm và dọn CSDL tạm sót bằng lệnh bên dưới; không bật xanh cho tới khi dọn xong và chạy lại `verify-backup.sh` |
 | `PRE-RESTORE-01` / `POST-RESTORE-01` | Chạy `verify-backup.sh` bằng tài khoản không phải superuser hoặc phiên `replica` | Dùng tài khoản superuser (`iptech` qua socket cục bộ) |
