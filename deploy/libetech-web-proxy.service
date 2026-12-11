@@ -1,0 +1,21 @@
+[Unit]
+Description=LibeTech AI OS web-only reverse proxy (blocks /api/bridge)
+Requires=libetech-ai-os.service
+After=libetech-ai-os.service
+
+[Service]
+Type=simple
+# Owner-only 0600 env file outside repo (see deploy/web-proxy.env.example).
+# Must set PROXY_ALLOWED_SOURCES and PROXY_ALLOWED_HOSTS; proxy refuses to start if missing.
+EnvironmentFile=/home/iptech/.local/share/libetech-ai-os/config/web-proxy.env
+ExecStart=/usr/bin/python3 -u /home/iptech/.local/share/libetech-ai-os/proxy/web-proxy.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077
+
+[Install]
+WantedBy=default.target
