@@ -1626,3 +1626,201 @@ def test_round3_deploy_log_invalid_target_fails_closed(gate_id, log_kind):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.parametrize("gate_id", ["4.0", "4.6b", "9.4"])
+def test_round3_c1b_stale_server_receipt_env_conflicts_with_new_server_file(gate_id):
+    """Criterion 1b: Stale SERVER_RECEIPT env holding Run A must be rejected when Run B wrote a new server receipt file."""
+    s1, s2, s3, ver, sha, dig = _gate_scripts_and_release(gate_id)
+    srv_ok, port_ok = _start_gate_mock_server("ok", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    srv_403, port_403 = _start_gate_mock_server("health_403", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, b_dir, rel097, srv_bin, _, deploy_log = _setup_gate_workspace(
+                root, server_host="d1-ai1", public_host="d1-ai1"
+            )
+            rdir = root / "receipts"
+            rdir.mkdir()
+            common = {
+                "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "DEPLOY_TS": "20261212T030000Z",
+                "GATE_ID": gate_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port_ok}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port_ok}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": ver,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": dig,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(rdir),
+                "DEPLOY_LOG": str(deploy_log),
+            }
+
+            # Run A seals OK; capture Run A's inline SERVER_RECEIPT
+            r1_a = subprocess.run(["bash", "-c", s1], env=common, capture_output=True, text=True, timeout=15)
+            assert r1_a.returncode == 0, r1_a.stderr
+            run_id_a = _parse_kv(r1_a.stdout, "run_id")
+            srv_rcpt_a = _parse_kv(r1_a.stdout, "GATE_SERVER_RECEIPT")
+            env_a = {**common, "RUN_ID": run_id_a}
+            r2_a = subprocess.run(["bash", "-c", s2], env=env_a, capture_output=True, text=True, timeout=15)
+            assert r2_a.returncode == 0, r2_a.stderr
+            # Passing matching SERVER_RECEIPT inline alongside identical file still seals cleanly
+            r3_a = subprocess.run(
+                ["bash", "-c", s3],
+                env={**env_a, "SERVER_RECEIPT": f"GATE_SERVER_RECEIPT={srv_rcpt_a}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r3_a.returncode == 0, r3_a.stderr
+            assert f"OK-{gate_id}" in r3_a.stdout.splitlines()
+
+            # Run B reuses RUN_ID of A -> writes fresh server receipt B to disk; Cloudflare returns 403 -> public receipt A remains on disk
+            env_b = {
+                **common,
+                "RUN_ID": run_id_a,
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port_403}/pub",
+            }
+            r1_b = subprocess.run(["bash", "-c", s1], env=env_b, capture_output=True, text=True, timeout=15)
+            assert r1_b.returncode == 0, r1_b.stderr
+            r2_b = subprocess.run(["bash", "-c", s2], env=env_b, capture_output=True, text=True, timeout=15)
+            assert r2_b.returncode != 0
+
+            # Step 3 B with stale SERVER_RECEIPT=A still set in env must fail closed and leave DEPLOY_LOG byte-identical
+            before = _sha256_file(deploy_log)
+            r3_b = subprocess.run(
+                ["bash", "-c", s3],
+                env={**common, "RUN_ID": run_id_a, "SERVER_RECEIPT": f"GATE_SERVER_RECEIPT={srv_rcpt_a}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            after = _sha256_file(deploy_log)
+            combined = r3_b.stdout + "\n" + r3_b.stderr
+            assert r3_b.returncode != 0, f"Case 1b ({gate_id}) unexpectedly sealed with stale SERVER_RECEIPT: {combined}"
+            assert "CHƯA ĐẠT" in combined
+            assert f"OK-{gate_id}" not in r3_b.stdout.splitlines()
+            assert before == after
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+        srv_403.shutdown()
+        srv_403.server_close()
+
+
+@pytest.mark.parametrize("gate_id", ["4.0", "4.6b", "9.4"])
+def test_round3_c1b_two_host_fresh_public_receipt_env_overrides_stale_public_file(gate_id):
+    """Two-host control for 1b: stale public receipt file A on server must NOT block sealing when fresh PUBLIC_RECEIPT B matches Server B's probeId."""
+    s1, s2, s3, ver, sha, dig = _gate_scripts_and_release(gate_id)
+    srv, port = _start_gate_mock_server("ok", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, b_dir, rel097, srv_bin, pub_bin, deploy_log = _setup_gate_workspace(
+                root, server_host="d1-ai1", public_host="verifier-ext"
+            )
+            srv_rdir = root / "receipts-srv"
+            pub_rdir = root / "receipts-pub"
+            srv_rdir.mkdir()
+            pub_rdir.mkdir()
+            common_srv = {
+                "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "DEPLOY_TS": "20261212T030000Z",
+                "GATE_ID": gate_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": ver,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": dig,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(srv_rdir),
+                "DEPLOY_LOG": str(deploy_log),
+            }
+
+            # Run A: leaves stale public receipt A on disk in server's RECEIPT_DIR
+            r1_a = subprocess.run(["bash", "-c", s1], env=common_srv, capture_output=True, text=True, timeout=15)
+            assert r1_a.returncode == 0, r1_a.stderr
+            run_id_a = _parse_kv(r1_a.stdout, "run_id")
+            probe_id_a = _parse_kv(r1_a.stdout, "probe_id")
+            r2_a = subprocess.run(
+                ["bash", "-c", s2],
+                env={
+                    **common_srv,
+                    "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "RUN_ID": run_id_a,
+                    "PROBE_ID": probe_id_a,
+                    "RECEIPT_DIR": str(srv_rdir),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r2_a.returncode == 0, r2_a.stderr
+            pub_rcpt_a = _parse_kv(r2_a.stdout, "GATE_PUBLIC_RECEIPT")
+            assert (srv_rdir / f"gate-{gate_id}-{run_id_a}-public.json").is_file()
+
+            # Run B: reuses RUN_ID of A; server writes fresh server receipt B; external host produces fresh PUBLIC_RECEIPT B
+            r1_b = subprocess.run(
+                ["bash", "-c", s1],
+                env={**common_srv, "RUN_ID": run_id_a},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r1_b.returncode == 0, r1_b.stderr
+            probe_id_b = _parse_kv(r1_b.stdout, "probe_id")
+            assert probe_id_b != probe_id_a
+
+            r2_b = subprocess.run(
+                ["bash", "-c", s2],
+                env={
+                    **common_srv,
+                    "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "RUN_ID": run_id_a,
+                    "PROBE_ID": probe_id_b,
+                    "RECEIPT_DIR": str(pub_rdir),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r2_b.returncode == 0, r2_b.stderr
+            pub_rcpt_b = _parse_kv(r2_b.stdout, "GATE_PUBLIC_RECEIPT")
+
+            # Passing stale PUBLIC_RECEIPT A via env still fails closed on probeId mismatch
+            before_neg = _sha256_file(deploy_log)
+            r3_stale_pub = subprocess.run(
+                ["bash", "-c", s3],
+                env={**common_srv, "RUN_ID": run_id_a, "PUBLIC_RECEIPT": f"GATE_PUBLIC_RECEIPT={pub_rcpt_a}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r3_stale_pub.returncode != 0
+            assert "CHƯA ĐẠT" in (r3_stale_pub.stdout + r3_stale_pub.stderr)
+            assert f"OK-{gate_id}" not in r3_stale_pub.stdout.splitlines()
+            assert _sha256_file(deploy_log) == before_neg
+
+            # Passing fresh PUBLIC_RECEIPT B via env MUST seal OK even though stale public file A remains on disk on server
+            r3_ok = subprocess.run(
+                ["bash", "-c", s3],
+                env={**common_srv, "RUN_ID": run_id_a, "PUBLIC_RECEIPT": f"GATE_PUBLIC_RECEIPT={pub_rcpt_b}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r3_ok.returncode == 0, f"Two-host control failed: stderr={r3_ok.stderr}\nstdout={r3_ok.stdout}"
+            assert f"OK-{gate_id}" in r3_ok.stdout.splitlines()
+            assert "mode=two-host" in r3_ok.stdout
+            assert f"probe={probe_id_b[:12]}" in r3_ok.stdout
+    finally:
+        srv.shutdown()
+        srv.server_close()
