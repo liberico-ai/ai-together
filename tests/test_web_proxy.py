@@ -380,25 +380,79 @@ def test_sigterm_patched_proxy_exits_0_with_open_conn_and_inflight_request():
         backend.server_close()
 
 
-# --- Gate 1 & Gate 6: Runbook 098 §4.6b extracted directly from markdown ---
+# --- Gate 1, Gate 6 & Round-2 P1-1/P1-2: Runbook 098 §4.0, §4.6b & §9.4 extracted directly from markdown ---
 
-def _extract_section_4_6b_bash() -> str:
+SAMPLE_097_SHA = "543ba01e4f908b6e82d2f5ce6f828556b83a6266"
+SAMPLE_097_DIGEST = "adff3a5ece0419104e7aa05b8d60b2c9aaef1f35970856ee18be75bca9fbeeea"
+
+
+def _extract_heading_bash(heading_prefix: str) -> str:
     text = RUNBOOK_098.read_text(encoding="utf-8")
-    m = re.search(r"### 4\.6b\b.*?```bash\n(.*?)\n```", text, re.DOTALL)
-    assert m, "Could not locate bash block in ### 4.6b of RUNBOOK-098-20261207.md"
+    pattern = re.escape(heading_prefix) + r"\b.*?```bash\n(.*?)\n```"
+    m = re.search(pattern, text, re.DOTALL)
+    assert m, f"Could not locate bash block under {heading_prefix!r} in RUNBOOK-098-20261207.md"
     return m.group(1)
 
 
-def _start_4_6b_mock_server(mode: str):
+def _start_gate_mock_server(
+    mode: str,
+    *,
+    version: str = "0.9.8",
+    sha: str = SAMPLE_SHA,
+    digest: str = SAMPLE_DIGEST,
+    cloudflare_headers: bool = False,
+):
     """Serve backend + public routes according to the test scenario mode."""
 
     class Handler(BaseHTTPRequestHandler):
-        def _respond(self, code: int, body: bytes, reason: str | None = None, content_type: str = "text/plain"):
+        def _send_cf_headers(self, include_cf: bool):
+            if include_cf:
+                self.send_header("Server", "cloudflare")
+                self.send_header("CF-Ray", "8f1234567890abcd-SIN")
+
+        def _respond(
+            self,
+            code: int,
+            body: bytes,
+            reason: str | None = None,
+            content_type: str = "text/plain",
+            extra_headers: dict[str, str] | None = None,
+            include_cf: bool | None = None,
+            stall_incomplete: bool = False,
+        ):
             self.send_response(code, reason)
+            if include_cf is None:
+                include_cf = cloudflare_headers
+            self._send_cf_headers(include_cf)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body) + (64 if stall_incomplete else 0)))
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
+            if stall_incomplete:
+                time.sleep(2.5)
+
+        def _send_proxy_blocked(self, *, include_cf: bool | None = None, extra_headers: dict[str, str] | None = None):
+            # Emit exact BaseHTTPRequestHandler.send_error(403, "Blocked") HTML body
+            from http.server import DEFAULT_ERROR_MESSAGE
+            body = (
+                DEFAULT_ERROR_MESSAGE
+                % {
+                    "code": 403,
+                    "message": "Blocked",
+                    "explain": BaseHTTPRequestHandler.responses[403][1],
+                }
+            ).encode("utf-8")
+            self._respond(
+                403,
+                body,
+                reason="Blocked",
+                content_type="text/html;charset=utf-8",
+                extra_headers=extra_headers,
+                include_cf=include_cf,
+            )
 
         def _handle(self):
             if mode == "timeout" and self.path.startswith("/pub/"):
@@ -410,31 +464,42 @@ def _start_4_6b_mock_server(mode: str):
                     "ok": True,
                     "data": {
                         "status": "ready",
-                        "version": "0.9.8",
-                        "sourceSha": SAMPLE_SHA,
-                        "buildDigest": SAMPLE_DIGEST,
+                        "version": version,
+                        "sourceSha": sha,
+                        "buildDigest": digest,
                     },
                 }).encode("utf-8")
-                self._respond(200, payload, content_type="application/json")
+                self._respond(
+                    200,
+                    payload,
+                    content_type="application/json",
+                    include_cf=False,
+                    stall_incomplete=(mode == "backend_200_curl28"),
+                )
                 return
 
             if self.path == "/pub/api/health":
                 if mode == "health_403":
                     self._respond(403, b"Access denied by edge WAF", reason="Forbidden")
                     return
-                ver = "0.9.7" if mode == "wrong_version" else "0.9.8"
-                sha = ("543ba01e4f908b6e82d2f5ce6f828556b83a6266" if mode == "wrong_sha" else SAMPLE_SHA)
-                digest = ("0" * 64 if mode == "wrong_digest" else SAMPLE_DIGEST)
+                ver = ("0.9.7" if version == "0.9.8" else "0.9.8") if mode == "wrong_version" else version
+                use_sha = ("0" * 40 if mode == "wrong_sha" else sha)
+                use_digest = ("0" * 64 if mode == "wrong_digest" else digest)
                 payload = json.dumps({
                     "ok": True,
                     "data": {
                         "status": "ready",
                         "version": ver,
-                        "sourceSha": sha,
-                        "buildDigest": digest,
+                        "sourceSha": use_sha,
+                        "buildDigest": use_digest,
                     },
                 }).encode("utf-8")
-                self._respond(200, payload, content_type="application/json")
+                self._respond(
+                    200,
+                    payload,
+                    content_type="application/json",
+                    stall_incomplete=(mode == "public_200_curl28"),
+                )
                 return
 
             if self.path == "/pub/login":
@@ -448,7 +513,38 @@ def _start_4_6b_mock_server(mode: str):
                 if mode == "bridge_403_no_blocked":
                     self._respond(403, b"Forbidden", reason="Forbidden")
                     return
-                self._respond(403, b"<p>Message: Blocked.</p>", reason="Blocked", content_type="text/html")
+                if mode == "bridge_403_request_blocked_body":
+                    self._respond(
+                        403,
+                        b"<html><body><h1>Request Blocked</h1><p>WAF denied request.</p></body></html>",
+                        reason="Forbidden",
+                        content_type="text/html",
+                    )
+                    return
+                if mode == "bridge_403_request_blocked_header":
+                    self._respond(
+                        403,
+                        b"Access Denied",
+                        reason="Forbidden",
+                        content_type="text/plain",
+                        extra_headers={"X-Edge-WAF": "Request Blocked"},
+                    )
+                    return
+                if mode == "bridge_403_send_error_forbidden":
+                    # Proxy's own send_error(403) (source/Host deny) emits Message: Forbidden., NOT Blocked.
+                    self.send_error(403)
+                    return
+                if mode == "bridge_403_minimal_stub":
+                    self._respond(403, b"<p>Message: Blocked.</p>", reason="Blocked", content_type="text/html")
+                    return
+                if mode == "bridge_route_edge_mismatch":
+                    # Health & control had CF headers (cloudflare_headers=True), bridge omits them (direct route!)
+                    self._send_proxy_blocked(include_cf=(not cloudflare_headers))
+                    return
+                if mode == "bridge_route_via_mismatch":
+                    self._send_proxy_blocked(extra_headers={"Via": "1.1 rogue-proxy"})
+                    return
+                self._send_proxy_blocked()
                 return
 
             self._respond(404, b"Not found")
@@ -465,87 +561,272 @@ def _start_4_6b_mock_server(mode: str):
     return srv, port
 
 
-def _run_4_6b_block(
-    mode: str,
+def _write_common_shims(
+    bin_dir: Path,
     *,
+    host_name: str,
     listener_matches: bool = True,
     initial_states: list[str] | None = None,
+    frag_path: Path | None = None,
+    web_env: Path | None = None,
+) -> Path:
+    state_file = bin_dir / "states.json"
+    calls_log = bin_dir / "systemctl.log"
+    states = list(initial_states or ["active"])
+    state_file.write_text(json.dumps(states), encoding="utf-8")
+    fake_pid = 424242
+
+    systemctl_shim = bin_dir / "systemctl"
+    systemctl_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"state_file = Path({str(state_file)!r})\n"
+        f"calls_log = Path({str(calls_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with calls_log.open('a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(args) + '\\n')\n"
+        "states = json.loads(state_file.read_text(encoding='utf-8'))\n"
+        "if 'is-active' in args:\n"
+        "    cur = states[0]\n"
+        "    if len(states) > 1:\n"
+        "        state_file.write_text(json.dumps(states[1:]), encoding='utf-8')\n"
+        "    print(cur)\n"
+        "    sys.exit(0 if cur == 'active' else 3)\n"
+        "if 'start' in args:\n"
+        "    state_file.write_text(json.dumps(['active']), encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "if 'show' in args and 'MainPID' in args:\n"
+        f"    print({fake_pid})\n"
+        "    sys.exit(0)\n"
+        "if 'show' in args and 'FragmentPath' in args:\n"
+        f"    print({str(frag_path or '')!r})\n"
+        "    sys.exit(0)\n"
+        "if 'show' in args and 'DropInPaths' in args:\n"
+        "    print('')\n"
+        "    sys.exit(0)\n"
+        "if 'show' in args and 'EnvironmentFiles' in args:\n"
+        f"    print({f'{web_env} (ignore_errors=no)' if web_env else ''!r})\n"
+        "    sys.exit(0)\n"
+        "if 'show' in args and 'PartOf' in args:\n"
+        "    print('PartOf=\\nBindsTo=\\nRequires=libetech-ai-os.service\\nAfter=libetech-ai-os.service')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    systemctl_shim.chmod(0o755)
+
+    ss_shim = bin_dir / "ss"
+    pid_for_ss = fake_pid if listener_matches else 999999
+    ss_shim.write_text(
+        "#!/bin/sh\n"
+        f'echo "LISTEN 0 5 127.0.0.1:3149 *:* users:((\\"python3\\",pid={pid_for_ss},fd=3))"\n',
+        encoding="utf-8",
+    )
+    ss_shim.chmod(0o755)
+
+    host_shim = bin_dir / "hostname"
+    host_shim.write_text(f"#!/bin/sh\necho '{host_name}'\n", encoding="utf-8")
+    host_shim.chmod(0o755)
+    return calls_log
+
+
+def _run_4_6b_three_steps(
+    mode: str,
+    *,
+    gate_id: str = "4.6b",
+    version: str = "0.9.8",
+    sha: str = SAMPLE_SHA,
+    digest: str = SAMPLE_DIGEST,
+    listener_matches: bool = True,
+    initial_states: list[str] | None = None,
+    server_host: str = "d1-ai1",
+    public_host: str = "d1-ai1",
+    cloudflare_headers: bool = False,
+    extra_public_env: dict[str, str] | None = None,
 ):
-    script = _extract_section_4_6b_bash()
-    srv, port = _start_4_6b_mock_server(mode)
+    s1 = _extract_heading_bash("#### 4.6b-1")
+    s2 = _extract_heading_bash("#### 4.6b-2")
+    s3 = _extract_heading_bash("#### 4.6b-3")
+    srv, port = _start_gate_mock_server(
+        mode,
+        version=version,
+        sha=sha,
+        digest=digest,
+        cloudflare_headers=cloudflare_headers,
+    )
     try:
         with tempfile.TemporaryDirectory() as td:
-            bin_dir = Path(td) / "bin"
-            bin_dir.mkdir()
-            state_file = Path(td) / "states.json"
-            calls_log = Path(td) / "systemctl.log"
-            states = list(initial_states or ["active"])
-            state_file.write_text(json.dumps(states), encoding="utf-8")
-            fake_pid = 424242
-
-            systemctl_shim = bin_dir / "systemctl"
-            systemctl_shim.write_text(
-                f"#!{sys.executable}\n"
-                "import json, sys\n"
-                "from pathlib import Path\n"
-                f"state_file = Path({str(state_file)!r})\n"
-                f"calls_log = Path({str(calls_log)!r})\n"
-                "args = sys.argv[1:]\n"
-                "with calls_log.open('a', encoding='utf-8') as f:\n"
-                "    f.write(' '.join(args) + '\\n')\n"
-                "states = json.loads(state_file.read_text(encoding='utf-8'))\n"
-                "if 'is-active' in args:\n"
-                "    cur = states[0]\n"
-                "    if len(states) > 1:\n"
-                "        state_file.write_text(json.dumps(states[1:]), encoding='utf-8')\n"
-                "    print(cur)\n"
-                "    sys.exit(0 if cur == 'active' else 3)\n"
-                "if 'start' in args:\n"
-                "    state_file.write_text(json.dumps(['active']), encoding='utf-8')\n"
-                "    sys.exit(0)\n"
-                "if 'show' in args and 'MainPID' in args:\n"
-                f"    print({fake_pid})\n"
-                "    sys.exit(0)\n"
-                "sys.exit(1)\n",
-                encoding="utf-8",
+            root = Path(td)
+            srv_bin = root / "bin-srv"
+            pub_bin = root / "bin-pub"
+            srv_bin.mkdir()
+            pub_bin.mkdir()
+            calls_log = _write_common_shims(
+                srv_bin,
+                host_name=server_host,
+                listener_matches=listener_matches,
+                initial_states=initial_states,
             )
-            systemctl_shim.chmod(0o755)
+            _write_common_shims(pub_bin, host_name=public_host)
 
-            ss_shim = bin_dir / "ss"
-            pid_for_ss = fake_pid if listener_matches else 999999
-            ss_shim.write_text(
-                "#!/bin/sh\n"
-                f'echo "LISTEN 0 5 127.0.0.1:3149 *:* users:((\\"python3\\",pid={pid_for_ss},fd=3))"\n',
-                encoding="utf-8",
-            )
-            ss_shim.chmod(0o755)
+            receipt_dir = root / "receipts"
+            receipt_dir.mkdir()
+            deploy_log = root / "deploy.log"
+            deploy_log.write_text("DEPLOY_TS=20261212T010000Z\n", encoding="utf-8")
+            run_id = f"{gate_id}-test-run-001"
+            timeout_s = "1" if mode in ("timeout", "public_200_curl28", "backend_200_curl28") else "5"
 
-            env = {
-                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            base_env = {
+                "GATE_ID": gate_id,
+                "RUN_ID": run_id,
                 "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
                 "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
                 "PROXY_CONTROL_PATH": "/login",
-                "EXPECTED_VERSION": "0.9.8",
-                "EXPECTED_SOURCE_SHA": SAMPLE_SHA,
-                "EXPECTED_BUILD_DIGEST": SAMPLE_DIGEST,
-                "PROBE_TIMEOUT": "1" if mode == "timeout" else "5",
+                "EXPECTED_VERSION": version,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": digest,
+                "PROBE_TIMEOUT": timeout_s,
+                "RECEIPT_DIR": str(receipt_dir),
+                "DEPLOY_LOG": str(deploy_log),
             }
-            res = subprocess.run(
-                ["bash", "-c", script],
-                env=env,
+
+            r1 = subprocess.run(
+                ["bash", "-c", s1],
+                env={**base_env, "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
             calls = calls_log.read_text(encoding="utf-8").splitlines() if calls_log.exists() else []
-            return res, calls
+            if r1.returncode != 0:
+                return r1, calls, deploy_log.read_text(encoding="utf-8")
+
+            pub_env = {**base_env, "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+            if extra_public_env:
+                pub_env.update(extra_public_env)
+            r2 = subprocess.run(
+                ["bash", "-c", s2],
+                env=pub_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if r2.returncode != 0:
+                return r2, calls, deploy_log.read_text(encoding="utf-8")
+
+            r3 = subprocess.run(
+                ["bash", "-c", s3],
+                env={**base_env, "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return r3, calls, deploy_log.read_text(encoding="utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _run_4_0_three_steps(
+    mode: str,
+    *,
+    server_host: str = "d1-ai1",
+    public_host: str = "d1-ai1",
+    cloudflare_headers: bool = False,
+):
+    s1 = _extract_heading_bash("#### 4.0-1")
+    s2 = _extract_heading_bash("#### 4.0-2")
+    s3 = _extract_heading_bash("#### 4.0-3")
+    srv, port = _start_gate_mock_server(
+        mode,
+        version="0.9.7",
+        sha=SAMPLE_097_SHA,
+        digest=SAMPLE_097_DIGEST,
+        cloudflare_headers=cloudflare_headers,
+    )
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            unit_dir = home / ".config/systemd/user"
+            unit_dir.mkdir(parents=True)
+            b_dir = root / "b"
+            (b_dir / "config").mkdir(parents=True)
+            rel097 = str(b_dir / "releases/0.9.7-adff3a5ece04")
+            web_env = b_dir / "config/web.env"
+            web_env.write_text(f"LIBETECH_BUILD_DIGEST={SAMPLE_097_DIGEST}\n", encoding="utf-8")
+            frag = unit_dir / "libetech-ai-os.service"
+            frag.write_text(f"[Service]\nWorkingDirectory={rel097}\n", encoding="utf-8")
+
+            srv_bin = root / "bin-srv"
+            pub_bin = root / "bin-pub"
+            srv_bin.mkdir()
+            pub_bin.mkdir()
+            _write_common_shims(srv_bin, host_name=server_host, frag_path=frag, web_env=web_env)
+            _write_common_shims(pub_bin, host_name=public_host)
+
+            receipt_dir = root / "receipts"
+            receipt_dir.mkdir()
+            deploy_log = root / "deploy.log"
+            deploy_log.write_text("DEPLOY_TS=20261212T010000Z\n", encoding="utf-8")
+            run_id = "4.0-test-run-001"
+            timeout_s = "1" if mode in ("timeout", "public_200_curl28", "backend_200_curl28") else "5"
+
+            base_env = {
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "GATE_ID": "4.0",
+                "RUN_ID": run_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": "0.9.7",
+                "EXPECTED_SOURCE_SHA": SAMPLE_097_SHA,
+                "EXPECTED_BUILD_DIGEST": SAMPLE_097_DIGEST,
+                "PROBE_TIMEOUT": timeout_s,
+                "RECEIPT_DIR": str(receipt_dir),
+                "DEPLOY_LOG": str(deploy_log),
+            }
+
+            r1 = subprocess.run(
+                ["bash", "-c", s1],
+                env={**base_env, "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if r1.returncode != 0:
+                return r1
+            assert "OK-4.0" not in r1.stdout.splitlines()
+
+            r2 = subprocess.run(
+                ["bash", "-c", s2],
+                env={**base_env, "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if r2.returncode != 0:
+                return r2
+            assert "OK-4.0" not in r2.stdout.splitlines()
+
+            r3 = subprocess.run(
+                ["bash", "-c", s3],
+                env={**base_env, "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return r3
     finally:
         srv.shutdown()
         srv.server_close()
 
 
 def test_runbook_4_6b_pass_and_transitional_start_only():
-    res, calls = _run_4_6b_block("ok", initial_states=["deactivating", "inactive"])
+    res, calls, _ = _run_4_6b_three_steps("ok", initial_states=["deactivating", "inactive"])
     assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
     assert "OK-4.6b" in res.stdout.splitlines()
     assert any("start libetech-web-proxy.service" in c for c in calls)
@@ -565,7 +846,7 @@ def test_runbook_4_6b_pass_and_transitional_start_only():
     ],
 )
 def test_runbook_4_6b_negative_cases_fail_closed(mode):
-    res, _ = _run_4_6b_block(mode)
+    res, _, _ = _run_4_6b_three_steps(mode)
     combined = res.stdout + "\n" + res.stderr
     assert res.returncode != 0, f"Mode {mode} unexpectedly succeeded: {combined}"
     assert "CHƯA ĐẠT" in combined
@@ -574,7 +855,7 @@ def test_runbook_4_6b_negative_cases_fail_closed(mode):
 
 
 def test_runbook_4_6b_listener_pid_mismatch_fails_closed():
-    res, _ = _run_4_6b_block("ok", listener_matches=False)
+    res, _, _ = _run_4_6b_three_steps("ok", listener_matches=False)
     combined = res.stdout + "\n" + res.stderr
     assert res.returncode != 0
     assert "CHƯA ĐẠT" in combined
@@ -589,7 +870,333 @@ def test_runbook_098_has_no_loopback_3149_and_valid_bash_blocks():
     assert "29,314 ms (29,3 mili giây, khoảng 0,03 giây) từ SIGTERM đến `Stopped`" in text
 
     blocks = re.findall(r"```bash\n(.*?)\n```", text, re.DOTALL)
-    assert len(blocks) >= 50
+    assert len(blocks) >= 56
     for idx, block in enumerate(blocks, 1):
         res = subprocess.run(["bash", "-n"], input=block, text=True, capture_output=True)
         assert res.returncode == 0, f"Bash block #{idx} failed bash -n: {res.stderr}"
+
+
+# --- Round-2 Criterion 1: P1-1 HTTP evidence hardening (§4.0 and §4.6b) ---
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "bridge_403_request_blocked_body",    # (a) generic 403 containing "Request Blocked"
+        "bridge_403_request_blocked_header",  # (a) generic 403 containing "Request Blocked" in header
+        "public_200_curl28",                  # (b) HTTP 200 + valid JSON, but curl exits 28
+        "backend_200_curl28",                 # (b) backend HTTP 200 + valid JSON, but curl exits 28
+        "bridge_403_send_error_forbidden",    # (d) proxy send_error(403) without "Blocked"
+        "bridge_403_minimal_stub",            # (d) non-send_error stub "<p>Message: Blocked.</p>"
+    ],
+)
+def test_runbook_4_6b_p1_1_false_positives_fail_closed(mode):
+    res, _, _ = _run_4_6b_three_steps(mode)
+    combined = res.stdout + "\n" + res.stderr
+    assert res.returncode != 0, f"Mode {mode} unexpectedly passed: {combined}"
+    assert "CHƯA ĐẠT" in combined
+    assert "OK-4.6b" not in combined
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "bridge_403_request_blocked_body",
+        "bridge_403_request_blocked_header",
+        "public_200_curl28",
+        "backend_200_curl28",
+        "wrong_sha",
+        "wrong_digest",
+        "bridge_403_no_blocked",
+        "bridge_403_send_error_forbidden",
+    ],
+)
+def test_runbook_4_0_p1_1_negative_cases_fail_closed(mode):
+    res = _run_4_0_three_steps(mode)
+    combined = res.stdout + "\n" + res.stderr
+    assert res.returncode != 0, f"§4.0 mode {mode} unexpectedly passed: {combined}"
+    assert "CHƯA ĐẠT" in combined
+    assert "OK-4.0" not in combined
+
+
+def test_runbook_4_0_three_step_valid_passes():
+    res = _run_4_0_three_steps("ok", cloudflare_headers=True)
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    assert "OK-4.0" in res.stdout.splitlines()
+
+
+# --- Round-2 Criterion 2: Same-route proof for bridge vs health & control ---
+
+@pytest.mark.parametrize(
+    "mode,cf_headers,extra_env",
+    [
+        ("bridge_route_edge_mismatch", True, None),
+        ("bridge_route_edge_mismatch", False, None),
+        ("bridge_route_via_mismatch", True, None),
+        ("ok", False, {"BRIDGE_BASE_URL": "http://127.0.0.1:9999/other"}),
+    ],
+)
+def test_runbook_4_6b_bridge_different_route_fails_closed(mode, cf_headers, extra_env):
+    res, _, _ = _run_4_6b_three_steps(mode, cloudflare_headers=cf_headers, extra_public_env=extra_env)
+    combined = res.stdout + "\n" + res.stderr
+    assert res.returncode != 0, f"Route mismatch unexpectedly passed: {combined}"
+    assert "CHƯA ĐẠT" in combined
+    assert "OK-4.6b" not in combined
+
+
+def test_runbook_4_6b_passes_against_real_web_proxy_py():
+    """Verify the exact send_error(403, 'Blocked') emitted by deploy/web-proxy.py passes §4.6b 3-step gate through a Cloudflare-like edge."""
+    backend, backend_port, _ = _start_mock_backend()
+    proxy_port = _free_port()
+    proc = _spawn_proxy(
+        proxy_port,
+        backend_port,
+        allowed_sources="127.0.0.1",
+        allowed_hosts="app.example.invalid",
+    )
+
+    # Simulate Cloudflare tunnel edge in front of real deploy/web-proxy.py:
+    # forwards Host=app.example.invalid, rewrites Server to cloudflare, adds CF-Ray,
+    # and normalizes HTTP status reason phrase (as Cloudflare HTTP/2 edge does).
+    class EdgeHandler(BaseHTTPRequestHandler):
+        def _fwd(self):
+            length = int(self.headers.get("Content-Length", 0))
+            req_body = self.rfile.read(length) if length > 0 else b""
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            headers = {"Host": "app.example.invalid"}
+            if self.command == "POST" or req_body:
+                headers["Content-Length"] = str(len(req_body))
+            conn.request(self.command, self.path, body=req_body if req_body else None, headers=headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            ct = resp.getheader("Content-Type", "application/octet-stream")
+            status = resp.status
+            conn.close()
+            # Intentionally use standard reason phrase (e.g. "Forbidden", NOT "Blocked") like Cloudflare edge
+            self.send_response(status)
+            self.send_header("Server", "cloudflare")
+            self.send_header("CF-Ray", "8f0000000000abcd-SIN")
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+        do_GET = _fwd
+        do_POST = _fwd
+
+        def log_message(self, fmt, *args):
+            return
+
+    edge_port = _free_port()
+    edge_srv = _ThreadedServer(("127.0.0.1", edge_port), EdgeHandler)
+    threading.Thread(target=edge_srv.serve_forever, daemon=True).start()
+    try:
+        _wait_port(proxy_port)
+        s1 = _extract_heading_bash("#### 4.6b-1")
+        s2 = _extract_heading_bash("#### 4.6b-2")
+        s3 = _extract_heading_bash("#### 4.6b-3")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "bin"
+            bdir.mkdir()
+            _write_common_shims(bdir, host_name="d1-ai1")
+            rdir = root / "receipts"
+            rdir.mkdir()
+            env = {
+                "PATH": f"{bdir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "GATE_ID": "4.6b",
+                "RUN_ID": "4.6b-real-proxy-test",
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{backend_port}/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{edge_port}",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": "0.9.8",
+                "EXPECTED_SOURCE_SHA": SAMPLE_SHA,
+                "EXPECTED_BUILD_DIGEST": SAMPLE_DIGEST,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(rdir),
+            }
+            for step_script, should_have_ok in ((s1, False), (s2, False), (s3, True)):
+                r = subprocess.run(["bash", "-c", step_script], env=env, capture_output=True, text=True, timeout=15)
+                assert r.returncode == 0, f"stderr={r.stderr}\nstdout={r.stdout}"
+                if should_have_ok:
+                    assert "OK-4.6b" in r.stdout.splitlines()
+                else:
+                    assert "OK-4.6b" not in r.stdout.splitlines()
+    finally:
+        edge_srv.shutdown()
+        edge_srv.server_close()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+        backend.shutdown()
+        backend.server_close()
+
+
+# --- Round-2 Criterion 3 & 4: Two-host receipt & seal flow (valid + negative) ---
+
+def test_runbook_two_host_seal_valid_4_0_4_6b_and_9_4_rollback():
+    # Two distinct hosts (d1-ai1 server + verifier-ext public), even when d1-ai1 is blocked by Cloudflare:
+    # Step 1 never calls Cloudflare, Step 2 runs on verifier-ext, Step 3 seals both receipts.
+    r40 = _run_4_0_three_steps("ok", server_host="d1-ai1", public_host="verifier-ext", cloudflare_headers=True)
+    assert r40.returncode == 0, f"§4.0 two-host failed: {r40.stderr}\n{r40.stdout}"
+    assert "mode=two-host" in r40.stdout
+    assert "OK-4.0" in r40.stdout.splitlines()
+
+    r46b, _, log46b = _run_4_6b_three_steps(
+        "ok",
+        gate_id="4.6b",
+        server_host="d1-ai1",
+        public_host="verifier-ext",
+        cloudflare_headers=True,
+    )
+    assert r46b.returncode == 0, f"§4.6b two-host failed: {r46b.stderr}\n{r46b.stdout}"
+    assert "mode=two-host" in r46b.stdout
+    assert "OK-4.6b" in r46b.stdout.splitlines()
+    assert "# OK-4.6b-SEALED " in log46b
+
+    r94, _, log94 = _run_4_6b_three_steps(
+        "ok",
+        gate_id="9.4",
+        version="0.9.7",
+        sha=SAMPLE_097_SHA,
+        digest=SAMPLE_097_DIGEST,
+        server_host="d1-ai1",
+        public_host="verifier-ext",
+        cloudflare_headers=True,
+    )
+    assert r94.returncode == 0, f"§9.4 rollback two-host failed: {r94.stderr}\n{r94.stdout}"
+    assert "mode=two-host" in r94.stdout
+    assert "OK-9.4" in r94.stdout.splitlines()
+    assert "# OK-9.4-SEALED " in log94
+
+
+def _resign_receipt(rec: dict) -> str:
+    import hashlib
+    body = {k: v for k, v in rec.items() if k != "receiptSha256"}
+    body["receiptSha256"] = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_server_receipt",
+        "missing_public_receipt",
+        "stale_public_receipt",
+        "max_age_over_cap",
+        "wrong_run_id",
+        "wrong_version",
+        "wrong_sha",
+        "wrong_digest",
+        "tampered_public_receipt_bad_sha",
+        "public_receipt_bridge_route_mismatch",
+    ],
+)
+def test_runbook_two_host_seal_negative_cases(case):
+    s1 = _extract_heading_bash("#### 4.6b-1")
+    s2 = _extract_heading_bash("#### 4.6b-2")
+    s3 = _extract_heading_bash("#### 4.6b-3")
+    srv, port = _start_gate_mock_server("ok", cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv_bin = root / "bin-srv"
+            pub_bin = root / "bin-pub"
+            srv_bin.mkdir()
+            pub_bin.mkdir()
+            _write_common_shims(srv_bin, host_name="d1-ai1")
+            _write_common_shims(pub_bin, host_name="verifier-ext")
+            rdir = root / "receipts"
+            rdir.mkdir()
+            run_id = "4.6b-neg-seal-001"
+            base_env = {
+                "GATE_ID": "4.6b",
+                "RUN_ID": run_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": "0.9.8",
+                "EXPECTED_SOURCE_SHA": SAMPLE_SHA,
+                "EXPECTED_BUILD_DIGEST": SAMPLE_DIGEST,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(rdir),
+            }
+
+            r1 = subprocess.run(
+                ["bash", "-c", s1],
+                env={**base_env, "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r1.returncode == 0
+            r2 = subprocess.run(
+                ["bash", "-c", s2],
+                env={**base_env, "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r2.returncode == 0
+
+            srv_file = rdir / f"gate-4.6b-{run_id}-server.json"
+            pub_file = rdir / f"gate-4.6b-{run_id}-public.json"
+            seal_env = {**base_env, "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+            if case == "missing_server_receipt":
+                srv_file.unlink()
+            elif case == "missing_public_receipt":
+                pub_file.unlink()
+            elif case == "stale_public_receipt":
+                import datetime
+                rec = json.loads(pub_file.read_text(encoding="utf-8"))
+                old_ep = rec["issuedEpoch"] - 1200
+                rec["issuedEpoch"] = old_ep
+                rec["issuedAt"] = datetime.datetime.fromtimestamp(old_ep, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                pub_file.write_text(_resign_receipt(rec) + "\n", encoding="utf-8")
+            elif case == "max_age_over_cap":
+                seal_env["MAX_RECEIPT_AGE_SECONDS"] = "3600"
+            elif case == "wrong_run_id":
+                rec = json.loads(pub_file.read_text(encoding="utf-8"))
+                rec["runId"] = "4.6b-different-run"
+                pub_file.write_text(_resign_receipt(rec) + "\n", encoding="utf-8")
+            elif case == "wrong_version":
+                seal_env["EXPECTED_VERSION"] = "0.9.7"
+            elif case == "wrong_sha":
+                seal_env["EXPECTED_SOURCE_SHA"] = SAMPLE_097_SHA
+            elif case == "wrong_digest":
+                seal_env["EXPECTED_BUILD_DIGEST"] = SAMPLE_097_DIGEST
+            elif case == "tampered_public_receipt_bad_sha":
+                rec = json.loads(pub_file.read_text(encoding="utf-8"))
+                rec["host"] = "forged-host"
+                pub_file.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            elif case == "public_receipt_bridge_route_mismatch":
+                rec = json.loads(pub_file.read_text(encoding="utf-8"))
+                rec["probes"]["bridge_post"]["routeKey"] = "http://other:3149|3149|deadbeef|direct"
+                pub_file.write_text(_resign_receipt(rec) + "\n", encoding="utf-8")
+
+            r3 = subprocess.run(["bash", "-c", s3], env=seal_env, capture_output=True, text=True, timeout=15)
+            combined = r3.stdout + "\n" + r3.stderr
+            assert r3.returncode != 0, f"Seal case {case} unexpectedly succeeded: {combined}"
+            assert "CHƯA ĐẠT" in combined
+            assert "OK-4.6b" not in combined
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# --- Round-2 Criterion 5: Unified gate synchronization across §4.0, §4.6b, §9.4 ---
+
+def test_runbook_gate_sync_no_manual_ok_bypass():
+    text = RUNBOOK_098.read_text(encoding="utf-8")
+    assert "printf '# OK-4.0-PUBLIC" not in text
+    assert "printf '# OK-4.6b-PUBLIC" not in text
+    assert "printf '# OK-9.4-PUBLIC" not in text
+    for heading in ("#### 4.0-1", "#### 4.0-2", "#### 4.0-3", "#### 4.6b-1", "#### 4.6b-2", "#### 4.6b-3"):
+        block = _extract_heading_bash(heading)
+        assert "libetech-gate-receipt-v1" in block
+        if heading.endswith(("-1", "-2")):
+            assert 'echo "OK-' not in block
+            assert 'print(f"OK-' not in block
+        else:
+            assert 'print(f"OK-{gate_id}")' in block
