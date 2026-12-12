@@ -1200,3 +1200,429 @@ def test_runbook_gate_sync_no_manual_ok_bypass():
             assert 'print(f"OK-' not in block
         else:
             assert 'print(f"OK-{gate_id}")' in block
+
+
+# --- Round-3 P1-1 & P1-2: Per-measurement probeId binding & strict seal-line field validation ---
+
+def _gate_scripts_and_release(gate_id: str) -> tuple[str, str, str, str, str, str]:
+    if gate_id == "4.0":
+        return (
+            _extract_heading_bash("#### 4.0-1"),
+            _extract_heading_bash("#### 4.0-2"),
+            _extract_heading_bash("#### 4.0-3"),
+            "0.9.7",
+            SAMPLE_097_SHA,
+            SAMPLE_097_DIGEST,
+        )
+    if gate_id == "4.6b":
+        return (
+            _extract_heading_bash("#### 4.6b-1"),
+            _extract_heading_bash("#### 4.6b-2"),
+            _extract_heading_bash("#### 4.6b-3"),
+            "0.9.8",
+            SAMPLE_SHA,
+            SAMPLE_DIGEST,
+        )
+    if gate_id == "9.4":
+        return (
+            _extract_heading_bash("#### 4.6b-1"),
+            _extract_heading_bash("#### 4.6b-2"),
+            _extract_heading_bash("#### 4.6b-3"),
+            "0.9.7",
+            SAMPLE_097_SHA,
+            SAMPLE_097_DIGEST,
+        )
+    raise ValueError(f"Unsupported gate_id: {gate_id}")
+
+
+def _setup_gate_workspace(
+    root: Path,
+    *,
+    server_host: str = "d1-ai1",
+    public_host: str = "d1-ai1",
+    deploy_ts: str = "20261212T030000Z",
+):
+    home = root / "home"
+    unit_dir = home / ".config/systemd/user"
+    unit_dir.mkdir(parents=True)
+    b_dir = root / "b"
+    (b_dir / "config").mkdir(parents=True)
+    rel097 = str(b_dir / "releases/0.9.7-adff3a5ece04")
+    web_env = b_dir / "config/web.env"
+    web_env.write_text(f"LIBETECH_BUILD_DIGEST={SAMPLE_097_DIGEST}\n", encoding="utf-8")
+    frag = unit_dir / "libetech-ai-os.service"
+    frag.write_text(f"[Service]\nWorkingDirectory={rel097}\n", encoding="utf-8")
+
+    srv_bin = root / "bin-srv"
+    pub_bin = root / "bin-pub"
+    srv_bin.mkdir()
+    pub_bin.mkdir()
+    _write_common_shims(srv_bin, host_name=server_host, frag_path=frag, web_env=web_env)
+    _write_common_shims(pub_bin, host_name=public_host)
+
+    deploy_log = root / "deploy.log"
+    deploy_log.write_text(f"DEPLOY_TS={deploy_ts}\n", encoding="utf-8")
+    return home, b_dir, rel097, srv_bin, pub_bin, deploy_log
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _parse_kv(stdout: str, key: str) -> str:
+    m = re.search(rf"^{re.escape(key)}=(.+)$", stdout, re.MULTILINE)
+    assert m, f"Expected {key}=... in stdout:\n{stdout}"
+    return m.group(1)
+
+
+@pytest.mark.parametrize("gate_id", ["4.0", "4.6b", "9.4"])
+def test_round3_c1_c2_receipt_reuse_rejected_and_unique_ids_same_deploy_ts(gate_id):
+    """Criterion 1 & 2: Two runs with same DEPLOY_TS get distinct IDs; reusing RUN_ID on Run B rejects Run A's public receipt."""
+    s1, s2, s3, ver, sha, dig = _gate_scripts_and_release(gate_id)
+    srv_ok, port_ok = _start_gate_mock_server("ok", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    srv_403, port_403 = _start_gate_mock_server("health_403", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, b_dir, rel097, srv_bin, pub_bin, deploy_log = _setup_gate_workspace(
+                root, server_host="d1-ai1", public_host="d1-ai1"
+            )
+            rdir = root / "receipts"
+            rdir.mkdir()
+            common = {
+                "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "DEPLOY_TS": "20261212T030000Z",
+                "GATE_ID": gate_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port_ok}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port_ok}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": ver,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": dig,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(rdir),
+                "DEPLOY_LOG": str(deploy_log),
+            }
+
+            # Criterion 2a: Two default runs with identical DEPLOY_TS generate distinct run_id and probe_id
+            r1_a = subprocess.run(["bash", "-c", s1], env=common, capture_output=True, text=True, timeout=15)
+            assert r1_a.returncode == 0, r1_a.stderr
+            run_id_a = _parse_kv(r1_a.stdout, "run_id")
+            probe_id_a = _parse_kv(r1_a.stdout, "probe_id")
+
+            r1_other = subprocess.run(["bash", "-c", s1], env=common, capture_output=True, text=True, timeout=15)
+            assert r1_other.returncode == 0, r1_other.stderr
+            run_id_other = _parse_kv(r1_other.stdout, "run_id")
+            probe_id_other = _parse_kv(r1_other.stdout, "probe_id")
+            assert run_id_other != run_id_a
+            assert probe_id_other != probe_id_a
+
+            # Complete Run A (steps 2 & 3) -> seals OK
+            env_a = {**common, "RUN_ID": run_id_a}
+            r2_a = subprocess.run(["bash", "-c", s2], env=env_a, capture_output=True, text=True, timeout=15)
+            assert r2_a.returncode == 0, r2_a.stderr
+            r3_a = subprocess.run(["bash", "-c", s3], env=env_a, capture_output=True, text=True, timeout=15)
+            assert r3_a.returncode == 0, r3_a.stderr
+            assert f"OK-{gate_id}" in r3_a.stdout.splitlines()
+
+            # Criterion 1 + 2b: Run B intentionally reuses RUN_ID (and even passes PROBE_ID from A in env);
+            # Step 1 must mint a fresh probe_id, Step 2 fails with Cloudflare 403 leaving Run A's public receipt on disk,
+            # and Step 3 MUST reject Run A's public receipt without printing OK or changing DEPLOY_LOG.
+            env_b = {
+                **common,
+                "RUN_ID": run_id_a,
+                "PROBE_ID": probe_id_a,
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port_403}/pub",
+            }
+            r1_b = subprocess.run(["bash", "-c", s1], env=env_b, capture_output=True, text=True, timeout=15)
+            assert r1_b.returncode == 0, r1_b.stderr
+            probe_id_b = _parse_kv(r1_b.stdout, "probe_id")
+            assert probe_id_b != probe_id_a
+
+            r2_b = subprocess.run(["bash", "-c", s2], env={**env_b, "PROBE_ID": ""}, capture_output=True, text=True, timeout=15)
+            assert r2_b.returncode != 0
+            assert "CHƯA ĐẠT" in (r2_b.stdout + r2_b.stderr)
+
+            log_sha_before = _sha256_file(deploy_log)
+            r3_b = subprocess.run(["bash", "-c", s3], env={**common, "RUN_ID": run_id_a}, capture_output=True, text=True, timeout=15)
+            log_sha_after = _sha256_file(deploy_log)
+            combined = r3_b.stdout + "\n" + r3_b.stderr
+            assert r3_b.returncode != 0, f"Run B unexpectedly sealed with Run A public receipt: {combined}"
+            assert "CHƯA ĐẠT" in combined
+            assert f"OK-{gate_id}" not in r3_b.stdout.splitlines()
+            assert log_sha_before == log_sha_after
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+        srv_403.shutdown()
+        srv_403.server_close()
+
+
+@pytest.mark.parametrize("gate_id", ["4.0", "4.6b", "9.4"])
+@pytest.mark.parametrize("topology", ["single-host", "two-host"])
+def test_round3_c3_c5_valid_single_and_two_host_and_safe_deploy_log_source(gate_id, topology):
+    """Criterion 3 & 5: Valid single-host and isolated two-host flows seal OK; DEPLOY_LOG grows by 1 safe comment line."""
+    s1, s2, s3, ver, sha, dig = _gate_scripts_and_release(gate_id)
+    srv, port = _start_gate_mock_server("ok", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_host = "d1-ai1" if topology == "single-host" else "verifier-ext"
+            home, b_dir, rel097, srv_bin, pub_bin, deploy_log = _setup_gate_workspace(
+                root, server_host="d1-ai1", public_host=pub_host
+            )
+            srv_rdir = root / "receipts-srv"
+            pub_rdir = srv_rdir if topology == "single-host" else (root / "receipts-pub")
+            srv_rdir.mkdir(exist_ok=True)
+            pub_rdir.mkdir(exist_ok=True)
+
+            base_srv = {
+                "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "DEPLOY_TS": "20261212T030000Z",
+                "GATE_ID": gate_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": ver,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": dig,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(srv_rdir),
+                "DEPLOY_LOG": str(deploy_log),
+            }
+
+            # Step 1 (no pre-set RUN_ID -> generated uniquely)
+            r1 = subprocess.run(["bash", "-c", s1], env=base_srv, capture_output=True, text=True, timeout=15)
+            assert r1.returncode == 0, r1.stderr
+            run_id = _parse_kv(r1.stdout, "run_id")
+            probe_id = _parse_kv(r1.stdout, "probe_id")
+
+            # Step 2: on single-host, omit PROBE_ID (auto-bound from server receipt file);
+            # on two-host, use isolated RECEIPT_DIR without server receipt file and pass PROBE_ID.
+            pub_env = {
+                **base_srv,
+                "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "RUN_ID": run_id,
+                "RECEIPT_DIR": str(pub_rdir),
+            }
+            if topology == "two-host":
+                pub_env["PROBE_ID"] = probe_id
+            r2 = subprocess.run(["bash", "-c", s2], env=pub_env, capture_output=True, text=True, timeout=15)
+            assert r2.returncode == 0, r2.stderr
+            pub_receipt_line = _parse_kv(r2.stdout, "GATE_PUBLIC_RECEIPT")
+
+            lines_before = deploy_log.read_text(encoding="utf-8").splitlines()
+            clean_env_before = subprocess.run(
+                ["env", "-i", "PATH=/usr/bin:/bin", "bash", "-c", 'source "$1"; env | sort', "_", str(deploy_log)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+
+            seal_env = {**base_srv, "RUN_ID": run_id}
+            if topology == "two-host":
+                seal_env["PUBLIC_RECEIPT"] = f"GATE_PUBLIC_RECEIPT={pub_receipt_line}"
+            r3 = subprocess.run(["bash", "-c", s3], env=seal_env, capture_output=True, text=True, timeout=15)
+            assert r3.returncode == 0, f"stderr={r3.stderr}\nstdout={r3.stdout}"
+            assert f"OK-{gate_id}" in r3.stdout.splitlines()
+            assert f"mode={topology}" in r3.stdout
+
+            # Criterion 5: exactly 1 new line starting with "# ", sourcing in clean bash runs nothing & creates no vars
+            lines_after = deploy_log.read_text(encoding="utf-8").splitlines()
+            assert len(lines_after) == len(lines_before) + 1
+            added = lines_after[-1]
+            assert added.startswith(f"# OK-{gate_id}-SEALED ")
+            assert not any(ord(c) < 0x20 or ord(c) == 0x7F for c in added)
+
+            clean_env_after = subprocess.run(
+                ["env", "-i", "PATH=/usr/bin:/bin", "bash", "-c", 'source "$1"; env | sort', "_", str(deploy_log)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            assert clean_env_after == clean_env_before
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("gate_id", ["4.0", "4.6b"])
+@pytest.mark.parametrize(
+    "field_kind,bad_val",
+    [
+        ("srv_host", "d1-ai1\nPWNED=1"),
+        ("srv_host", "d1-ai1\n"),
+        ("srv_host", "d1-ai1\rPWNED=1"),
+        ("srv_host", "d1-ai1\x1b[31m"),
+        ("srv_host", "d1-ai1\x00x"),
+        ("srv_host", "d1-ai1\tx"),
+        ("srv_host", "d1-ai1;touch"),
+        ("pub_host", "verifier\nPWNED=1"),
+        ("pub_host", "verifier\rPWNED=1"),
+        ("pub_host", "verifier\x07x"),
+        ("pub_host", "verifier\x00x"),
+        ("run_id", "4.6b-x\nPWNED=1"),
+        ("run_id", "4.6b-x\rPWNED=1"),
+        ("run_id", "4.6b-x\x1by"),
+        ("run_id", "../escape"),
+        ("probe_id", "a" * 10 + "\nPWNED=1" + "b" * 6),
+        ("probe_id", "a" * 10 + "\r" + "b" * 13),
+        ("probe_id", "a" * 10 + "\x00" + "b" * 13),
+        ("version", "0.9.8\nPWNED=1"),
+        ("version", "0.9.8\rPWNED=1"),
+        ("version", "0.9.8\x1b"),
+        ("sha", "02ca79\nPWNED=1" + "0" * 26),
+        ("sha", "02ca79\rPWNED=1" + "0" * 26),
+        ("sha", "02ca79\x07" + "0" * 33),
+        ("digest", "583ef2\nPWNED=1" + "0" * 50),
+        ("digest", "583ef2\rPWNED=1" + "0" * 50),
+        ("digest", "583ef2\x1b" + "0" * 57),
+    ],
+)
+def test_round3_c4_malformed_seal_fields_rejected_with_valid_checksum(gate_id, field_kind, bad_val):
+    """Criterion 4: Every field interpolated into the seal line rejects LF/CR/ctrl/unsafe chars even with valid checksums."""
+    s1, s2, s3, ver, sha, dig = _gate_scripts_and_release(gate_id)
+    srv, port = _start_gate_mock_server("ok", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, b_dir, rel097, srv_bin, _, deploy_log = _setup_gate_workspace(root)
+            rdir = root / "receipts"
+            rdir.mkdir()
+            run_id = f"{gate_id}-c4-base"
+            env = {
+                "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "GATE_ID": gate_id,
+                "RUN_ID": run_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": ver,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": dig,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(rdir),
+                "DEPLOY_LOG": str(deploy_log),
+            }
+            r1 = subprocess.run(["bash", "-c", s1], env=env, capture_output=True, text=True, timeout=15)
+            r2 = subprocess.run(["bash", "-c", s2], env=env, capture_output=True, text=True, timeout=15)
+            assert r1.returncode == 0 and r2.returncode == 0
+
+            srv_path = rdir / f"gate-{gate_id}-{run_id}-server.json"
+            pub_path = rdir / f"gate-{gate_id}-{run_id}-public.json"
+            s_rec = json.loads(srv_path.read_text(encoding="utf-8"))
+            p_rec = json.loads(pub_path.read_text(encoding="utf-8"))
+
+            seal_env = dict(env)
+            if field_kind == "srv_host":
+                s_rec["host"] = bad_val
+            elif field_kind == "pub_host":
+                p_rec["host"] = bad_val
+            elif field_kind == "run_id":
+                s_rec["runId"] = bad_val
+                p_rec["runId"] = bad_val
+                seal_env["RUN_ID"] = bad_val
+            elif field_kind == "probe_id":
+                s_rec["probeId"] = bad_val
+                p_rec["probeId"] = bad_val
+            elif field_kind == "version":
+                s_rec["backend"]["version"] = bad_val
+                p_rec["probes"]["health"]["version"] = bad_val
+                seal_env["EXPECTED_VERSION"] = bad_val
+            elif field_kind == "sha":
+                s_rec["backend"]["sourceSha"] = bad_val
+                p_rec["probes"]["health"]["sourceSha"] = bad_val
+                seal_env["EXPECTED_SOURCE_SHA"] = bad_val
+            elif field_kind == "digest":
+                s_rec["backend"]["buildDigest"] = bad_val
+                p_rec["probes"]["health"]["buildDigest"] = bad_val
+                seal_env["EXPECTED_BUILD_DIGEST"] = bad_val
+
+            mut_srv = rdir / "mut-srv.json"
+            mut_pub = rdir / "mut-pub.json"
+            mut_srv.write_text(_resign_receipt(s_rec) + "\n", encoding="utf-8")
+            mut_pub.write_text(_resign_receipt(p_rec) + "\n", encoding="utf-8")
+            seal_env["SERVER_RECEIPT_FILE"] = str(mut_srv)
+            seal_env["PUBLIC_RECEIPT_FILE"] = str(mut_pub)
+
+            before_sha = _sha256_file(deploy_log)
+            r3 = subprocess.run(["bash", "-c", s3], env=seal_env, capture_output=True, text=True, timeout=15)
+            after_sha = _sha256_file(deploy_log)
+            combined = r3.stdout + "\n" + r3.stderr
+            assert r3.returncode != 0, f"{gate_id}/{field_kind}={bad_val!r} unexpectedly passed: {combined}"
+            assert "CHƯA ĐẠT" in combined
+            assert f"OK-{gate_id}" not in r3.stdout.splitlines()
+            assert before_sha == after_sha
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("gate_id", ["4.0", "4.6b"])
+@pytest.mark.parametrize("log_kind", ["missing", "symlink", "directory"])
+def test_round3_deploy_log_invalid_target_fails_closed(gate_id, log_kind):
+    """Cowork note: When DEPLOY_LOG is set to a missing path, symlink, or directory, Step 3 must fail closed."""
+    s1, s2, s3, ver, sha, dig = _gate_scripts_and_release(gate_id)
+    srv, port = _start_gate_mock_server("ok", version=ver, sha=sha, digest=dig, cloudflare_headers=True)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, b_dir, rel097, srv_bin, _, real_log = _setup_gate_workspace(root)
+            rdir = root / "receipts"
+            rdir.mkdir()
+            run_id = f"{gate_id}-badlog"
+            env = {
+                "PATH": f"{srv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+                "B": str(b_dir),
+                "REL097": rel097,
+                "GATE_ID": gate_id,
+                "RUN_ID": run_id,
+                "BACKEND_HEALTH_URL": f"http://127.0.0.1:{port}/backend/api/health",
+                "PUBLIC_BASE_URL": f"http://127.0.0.1:{port}/pub",
+                "PROXY_CONTROL_PATH": "/login",
+                "EXPECTED_VERSION": ver,
+                "EXPECTED_SOURCE_SHA": sha,
+                "EXPECTED_BUILD_DIGEST": dig,
+                "PROBE_TIMEOUT": "5",
+                "RECEIPT_DIR": str(rdir),
+            }
+            r1 = subprocess.run(["bash", "-c", s1], env=env, capture_output=True, text=True, timeout=15)
+            r2 = subprocess.run(["bash", "-c", s2], env=env, capture_output=True, text=True, timeout=15)
+            assert r1.returncode == 0 and r2.returncode == 0
+
+            if log_kind == "missing":
+                bad_log = root / "does-not-exist.log"
+            elif log_kind == "symlink":
+                bad_log = root / "link.log"
+                bad_log.symlink_to(real_log)
+            else:
+                bad_log = root / "adir"
+                bad_log.mkdir()
+
+            before_real = _sha256_file(real_log)
+            r3 = subprocess.run(
+                ["bash", "-c", s3],
+                env={**env, "DEPLOY_LOG": str(bad_log)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            combined = r3.stdout + "\n" + r3.stderr
+            assert r3.returncode != 0, f"{gate_id}/{log_kind} unexpectedly passed: {combined}"
+            assert "CHƯA ĐẠT" in combined
+            assert f"OK-{gate_id}" not in r3.stdout.splitlines()
+            assert _sha256_file(real_log) == before_real
+    finally:
+        srv.shutdown()
+        srv.server_close()
