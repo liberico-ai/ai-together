@@ -57,7 +57,7 @@ def query(db, text):
 def independent_review(db):
     # Independent reference: only the explicitly seeded rows may be present. No runtime policy file.
     rows = {"analytics.tech_source_tasks": 10, "public.projects": 6, "public.audit_events": 1,
-            "identity.users": 2, "identity.memberships": 5, "identity.events": 4,
+            "analytics.tech_platform_catalog": 17, "identity.users": 2, "identity.memberships": 5, "identity.events": 4,
             "public.services": 1, "public.work_items": 1}
     tables = query(db, """SELECT schemaname||'.'||tablename FROM pg_tables
         WHERE schemaname NOT IN ('pg_catalog','information_schema') AND tablename<>'schema_migrations'""").splitlines()
@@ -122,7 +122,13 @@ class Offhost(unittest.TestCase):
             call("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", "source",
                  "-f", ROOT / "migrations" / migration)
         query("source", f"""INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role)
-          SELECT tenant_id,id,'{POINTER}','viewer' FROM identity.users WHERE username='sample'""")
+          SELECT u.tenant_id,u.id,p.id,'viewer' FROM identity.users u JOIN projects p ON p.tenant_id=u.tenant_id
+          WHERE u.username='sample' AND p.name='IBS HI · Team Tech';
+          INSERT INTO analytics.tech_platform_catalog(tenant_id,project_id,source_id,source_url,source_modified_at,name)
+          SELECT tenant_id,id,'sample-catalog','https://docs.google.com/spreadsheets/d/FAKE/edit',now(),'Platform '||n
+          FROM projects CROSS JOIN generate_series(1,17) n
+          WHERE name=CASE WHEN n<=4 THEN 'IBS HI · Team Tech' WHEN n<=9 THEN 'XECA · Team Tech'
+                          ELSE 'LBRC · Team Tech' END""")
         cls.review = independent_review("source")
         cls.backup("source")
         cls.original = cls.archive.read_bytes()
@@ -216,7 +222,10 @@ class Offhost(unittest.TestCase):
         self.assertEqual("42", query("finalcheck","SELECT last_value FROM public.meeting_changes_seq_seq"))
         self.assertEqual("1", query("finalcheck", "SELECT count(*) FROM projects WHERE bu='LibeTech'"))
         self.assertEqual("manager,viewer", query("finalcheck", """SELECT string_agg(m.project_role,',' ORDER BY m.project_role)
-            FROM identity.memberships m JOIN projects p ON p.id=m.project_id WHERE p.bu='IBS HI'"""))
+            FROM identity.memberships m JOIN projects p ON (p.id,p.tenant_id)=(m.project_id,m.tenant_id)
+            WHERE p.name='IBS HI · Team Tech' AND cardinality(m.report_permissions)=0"""))
+        self.assertEqual("4", query("finalcheck", """SELECT count(*) FROM analytics.tech_platform_catalog c
+            JOIN projects p ON (p.id,p.tenant_id)=(c.project_id,c.tenant_id) WHERE p.bu='IBS HI'"""))
         self.assertEqual(self.review, independent_review("finalcheck"))
         print("PG16+age PASS tables=81 sequences=3 held=9->0 pointers=9 source=unchanged projection=equal",flush=True)
 
@@ -275,7 +284,7 @@ class Offhost(unittest.TestCase):
                     self.assertEqual(fd.read(),self.original)
 
     def test_changed_after_restore(self):
-        for fault in ("empty", "same_size", "wrong_dump", "replace_identical"):
+        for fault in ("empty", "missing", "same_size", "wrong_dump", "replace_identical"):
             with self.subTest(fault=fault):
                 self.worker("encryption", fault=fault)
 
@@ -286,8 +295,19 @@ class Offhost(unittest.TestCase):
             ("nested", """INSERT INTO audit_events(tenant_id,project_id,work_id,actor_id,kind,payload) SELECT tenant_id,project_id,work_id,actor_id,kind,'{"layer":[{"text":"see private-fixture-7 here"}]}'::jsonb FROM audit_events""","scope"),
             ("unreviewed", """INSERT INTO audit_events(tenant_id,project_id,work_id,actor_id,kind,payload) SELECT tenant_id,project_id,work_id,actor_id,kind,'{"layer":[{"text":"other unclassified note"}]}'::jsonb FROM audit_events""","review"),
             ("false_internal", f"UPDATE projects SET bu='LibeTech' WHERE id='{LOCAL}'", "scope"),
-            ("extra_permission", f"""UPDATE identity.memberships SET report_permissions=ARRAY['quality_review']
-                WHERE project_id='{POINTER}'""", "scope"),
+            ("extra_permission", """UPDATE identity.memberships SET report_permissions=ARRAY['quality_review']
+                WHERE project_role='viewer'""", "scope"),
+            ("other_role", "UPDATE identity.memberships SET project_role='engineer' WHERE project_role='viewer'", "scope"),
+            ("null_role", "UPDATE identity.memberships SET project_role=NULL WHERE project_role='viewer'", "scope"),
+            ("internal_mapping", """INSERT INTO project_domain_mappings
+                (tenant_id,project_id,domain_code,confirmed_by,source,mapping_version)
+                SELECT tenant_id,id,'IBS_HI',gen_random_uuid(),'fixture',1 FROM projects WHERE bu='LibeTech'""","scope"),
+            ("catalog_url", """UPDATE analytics.tech_platform_catalog
+                SET source_url='https://example.invalid/file' WHERE name='Platform 1'""","scope"),
+            ("catalog_change", """UPDATE analytics.tech_platform_catalog
+                SET name='Different asset' WHERE name='Platform 1'""","review"),
+            ("catalog_text", """UPDATE analytics.tech_platform_catalog
+                SET name='private-fixture-4' WHERE name='Platform 1'""","scope"),
             ("nonmetadata", f"""INSERT INTO public.services(tenant_id,project_id,name,owner,repository,environment)
                 VALUES ('{TENANT}','{POINTER}','private','demo','demo','test')""","scope"),
             ("unknownbu", f"UPDATE projects SET bu='unknown' WHERE id='{LOCAL}'","scope"),
@@ -322,6 +342,8 @@ def simulate_fault(kind):
         path, checked = original(work, source, policy, args)
         if kind == "empty":
             path.write_bytes(b"")
+        elif kind == "missing":
+            path.unlink()
         elif kind == "wrong_dump":
             path.write_bytes(source.read_bytes())
         elif kind == "same_size":

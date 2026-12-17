@@ -23,6 +23,16 @@ BEGIN
                 WHERE public.tech_source_project_is_ibs(m.tenant_id,m.project_id)
                   AND (m.project_role IS NULL OR m.project_role NOT IN ('viewer','manager')
                        OR cardinality(m.report_permissions) <> 0))
+     -- 011's inventory contains platform names and document pointers only.
+     -- Require a known project, a plain source identifier and an approved pointer
+     -- shape. A different value still has to pass the independent content review.
+     OR EXISTS (SELECT FROM analytics.tech_platform_catalog c
+                JOIN public.projects p ON (p.tenant_id,p.id)=(c.tenant_id,c.project_id)
+                WHERE public.tech_source_project_is_ibs(c.tenant_id,c.project_id)
+                  AND (p.name<>'IBS HI · Team Tech' OR p.bu<>'IBS HI'
+                       OR c.name !~ '^[^[:cntrl:]]{1,160}$' OR btrim(c.name)=''
+                       OR c.source_id !~ '^[A-Za-z0-9_.:-]{1,200}$'
+                       OR c.source_url !~ '^https://(docs[.]google[.]com/(spreadsheets|document)/d/[A-Za-z0-9_-]+(/edit)?(#gid=[0-9]+)?|drive[.]google[.]com/(file/d/[A-Za-z0-9_-]+/view|drive/folders/[A-Za-z0-9_-]+))$'))
      OR EXISTS (SELECT FROM analytics.tech_source_notes_held h
                 WHERE NOT public.tech_source_project_is_ibs(h.tenant_id,h.project_id))
      OR EXISTS (SELECT FROM analytics.tech_source_tasks t
@@ -45,7 +55,7 @@ BEGIN
     IF tab.ns='analytics' AND tab.tbl='tech_source_notes_held' THEN CONTINUE; END IF;
     -- IBS is pointer-only. Refuse ambiguous operational histories instead of silently losing them.
     IF tab.scoped AND (tab.ns,tab.tbl) NOT IN (('analytics','tech_source_tasks'),('public','project_domain_mappings'),
-                                              ('identity','memberships')) THEN
+                                              ('identity','memberships'),('analytics','tech_platform_catalog')) THEN
       EXECUTE format('SELECT EXISTS (SELECT FROM %I.%I t WHERE public.tech_source_project_is_ibs(t.tenant_id,t.project_id))',
                      tab.ns,tab.tbl) INTO bad;
       IF bad THEN RAISE EXCEPTION 'unclassified project data'; END IF;
