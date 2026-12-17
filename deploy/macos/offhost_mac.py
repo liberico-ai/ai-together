@@ -1,4 +1,8 @@
 """Private Mac pull. Fixed SSH grammar, bounded writes, local-only retention and operator drill."""
+import ctypes
+import secrets
+import signal
+import time
 import datetime as dt
 import fcntl
 import hashlib
@@ -22,6 +26,16 @@ SHA = re.compile("[a-f0-9]{64}")
 MAX_BYTES = 540 * 1024**2
 ICT = dt.timezone(dt.timedelta(hours=7))
 CLEAN = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(Path.home()), "LC_ALL": "C"}
+
+
+ERROR = "CONFIG"
+GIB = 1024**3
+POLICY = ANCILLARY.parent / "offhost-policy.json"
+
+
+def stage(code):
+    global ERROR
+    ERROR = code
 
 
 def require(ok):
@@ -165,28 +179,125 @@ def listing(data, now):
     return entries
 
 
-def pull(config, now):
-    entries = listing(request(config, "list", 8192), now)
-    for name in sorted(entries, key=instant):
-        size, checksum = entries[name]
-        target = STORE / name
-        if not os.path.lexists(target):
-            require(shutil.disk_usage(STORE).free >= size + 512*1024**2)
-            stage = Path(tempfile.mkdtemp(prefix=".incoming-", dir=STORE))
+
+def local_name(name):
+    stamp, seq = instant(name)
+    base = stamp.astimezone(dt.timezone.utc).strftime("libetech-ai-os-%Y%m%dT%H%M%SZ")
+    result = base + (f"-{seq:02d}" if seq else "") + ".dump.age"
+    require(name == result)
+    return result
+
+
+def exclusive_move(source, target):
+    # POSIX rename alone can replace an empty directory. Never emulate with check-then-rename.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dest = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin":
+        status = libc.renamex_np(src, dest, 4)  # RENAME_EXCL
+    else:
+        status = libc.renameat2(-100, src, -100, dest, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    if status:
+        raise OSError(ctypes.get_errno(), "exclusive move failed")
+    sync(target.parent)
+
+
+def used(path):
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        require(info.st_dev == STORE.stat().st_dev)
+        return info.st_size + sum(used(p) for p in path.iterdir())
+    return max(info.st_size, info.st_blocks * 512)
+
+
+def quota(config, entries):
+    stage("CAPACITY")
+    limit = config.get("maxStoreBytes", 64 * GIB)
+    reserve = config.get("minFreeBytes", 20 * GIB)
+    require(all(type(n) is int and n > 0 for n in (limit, reserve)))
+    daily = {}
+    for entry in STORE.iterdir():
+        name = entry.name.removeprefix(".quarantine-")
+        if NAME.fullmatch(name):
             try:
-                with (stage / name).open("xb") as dest:
-                    request(config, "get " + name, size, dest)
-                check_cipher(stage / name, checksum, size)
-                write(stage / (name + ".sha256"), sidecar(name, checksum))
-                sync(stage)
-                require(not os.path.lexists(target))
-                stage.rename(target)
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-        sync(STORE)
-        pair(name, checksum, size)
-        require(request(config, "ack " + name + " " + checksum) == b"OK\n")
+                day = instant(name)[0].date()
+            except ValueError:
+                continue
+            daily[day] = daily.get(day, 0) + 1
+    extra = 0
+    for name, (size, _) in entries.items():
+        if os.path.lexists(STORE / name) or os.path.lexists(STORE / (".quarantine-" + name)):
+            continue
+        day = instant(name)[0].date()
+        daily[day] = daily.get(day, 0) + 1
+        require(daily[day] <= 2)
+        extra += size + 65536  # directory, sidecar, block rounding
+    require(used(STORE) + extra <= limit and shutil.disk_usage(STORE).free >= reserve + extra)
+
+
+def isolate(name):
+    target = STORE / name
+    if os.path.lexists(target):
+        exclusive_move(target, STORE / (".quarantine-" + name))
+
+
+def receive(config, remote, name, size, checksum):
+    incoming = Path(tempfile.mkdtemp(prefix=".incoming-", dir=STORE))
+    try:
+        stage("GET")
+        with (incoming / name).open("xb") as dest:
+            request(config, "get " + remote, size, dest)
+        stage("CHECKSUM")
+        check_cipher(incoming / name, checksum, size)
+        write(incoming / (name + ".sha256"), sidecar(name, checksum))
+        sync(incoming)
+        stage("PUBLISH")
+        exclusive_move(incoming, STORE / name)
+    finally:
+        if incoming.exists():
+            shutil.rmtree(incoming)
+
+
+def pull(config, now):
+    stage("LIST")
+    # launchd can coalesce missed wake events before networking is ready.
+    for attempt in range(3):
+        try:
+            response = request(config, "list", 8192)
+            break
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 255 or attempt == 2:
+                raise
+            time.sleep(30)
+    entries = listing(response, max(now, dt.datetime.now(ICT)))
+    quota(config, entries)
+    bad = False
+    for remote in sorted(entries, key=instant):
+        name = local_name(remote)
+        size, checksum = entries[remote]
+        if os.path.lexists(STORE / (".quarantine-" + name)):
+            bad = True
+            continue
+        if not os.path.lexists(STORE / name):
+            quota(config, {name: (size, checksum)})
+            receive(config, remote, name, size, checksum)
+        stage("LOCAL_PAIR")
+        try:
+            actual = pair(name)
+        except (ValueError, OSError):
+            bad = True
+            try:
+                isolate(name)
+            except OSError:
+                pass
+            continue
+        # A changed remote listing is never a reason to quarantine a valid local copy.
+        if actual != checksum or (STORE / name / name).stat().st_size != size:
+            bad = True
+            continue
+        stage("ACK")
+        require(request(config, "ack " + remote + " " + checksum) == b"OK\n")
+    stage("LOCAL_PAIR")
+    require(not bad)
     return len(entries)
 
 
@@ -197,79 +308,258 @@ def protected(day, today):
             or (day.day == 1 and months < 12))
 
 
+def sweep():
+    # Only interrupted private staging areas, under run.lock. Never follow a symlink.
+    failed = False
+    for path in STORE.iterdir():
+        if not re.fullmatch(r"\.(?:incoming|deleting)-[a-zA-Z0-9_-]{1,96}", path.name):
+            continue
+        try:
+            private(path)
+            shutil.rmtree(path)
+            sync(STORE)
+        except (OSError, ValueError):
+            failed = True
+    return failed
+
+
+def verified_monthlies(valid):
+    directory = ROOT / "drills"
+    if not os.path.lexists(directory):
+        return set()
+    private(directory)
+    verified = set()
+    for path in directory.glob("*.json"):
+        row = json.loads(read(path, 2048))
+        name = row["name"]
+        require(row["runId"] + ".json" == path.name and type(row["passed"]) is bool)
+        if row["passed"] and name in valid:
+            require(row["sha256"] == valid[name] and row["matchedTables"] > 0)
+            if instant(name)[0].day == 1:
+                verified.add(name)
+    return verified
+
+
 def retention(today):
-    # No SSH, remote file list or remote clock is consulted for deletion.
-    names = [name for name in os.listdir(STORE) if NAME.fullmatch(name)]
-    if not names:
+    stage("RETENTION")
+    valid, failed = {}, False
+    for name in os.listdir(STORE):
+        if not NAME.fullmatch(name):
+            continue
+        try:
+            valid[name] = pair(name)
+        except (ValueError, OSError):
+            failed = True
+            try:
+                isolate(name)
+            except OSError:
+                pass
+    # Never use a missing, corrupt or future replacement to expire a known good restore point.
+    require(not failed and all(instant(n)[0].date() <= today for n in valid))
+    if not valid:
         return
-    newest = max(names, key=instant)
-    pair(newest)
-    expired = []
-    for name in names:
-        day = instant(name)[0].date()
-        require(day <= today)
-        if name != newest and not protected(day, today):
-            pair(name)
-            expired.append(name)
+    keep = {max(valid, key=instant)}
+    verified = verified_monthlies(valid)
+    if verified:
+        keep.add(max(verified, key=instant))
+    expired = [n for n in valid if n not in keep and not protected(instant(n)[0].date(), today)]
+    stage("CLOCK_OR_BACKLOG")
+    require(len(expired) <= 8)
+    stage("RETENTION")
     for name in expired:
-        directory = STORE / name
-        (directory / name).unlink()
-        (directory / (name + ".sha256")).unlink()
-        directory.rmdir()
-    sync(STORE)
+        tomb = STORE / (".deleting-" + secrets.token_hex(12))
+        exclusive_move(STORE / name, tomb)
+        shutil.rmtree(tomb)
+        sync(STORE)
+
+
+def bounded(argv, seconds=30, stdin=subprocess.DEVNULL, cap=4096):
+    # Keep the pipe and the CLI bounded even if a restore prints without limit.
+    import selectors
+    deadline = time.monotonic() + seconds
+    child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=CLEAN, start_new_session=True)
+    try:
+        data = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                if not selector.select(min(remaining, 0.25)):
+                    continue
+                chunk = os.read(child.stdout.fileno(), cap + 1 - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                require(len(data) <= cap)
+        require(child.wait(timeout=max(0, deadline-time.monotonic())) == 0)
+        return bytes(data)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+
+
+def engine():
+    stage("DOCKER_ENDPOINT")
+    require(not any(k.startswith("DOCKER_") for k in os.environ))
+    sock = Path.home() / ".docker/run/docker.sock"
+    info = sock.lstat()
+    require(sock.resolve() == sock and stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid())
+    endpoint = "unix://" + str(sock)
+    context = bounded(["docker", "context", "inspect", "--format", "{{.Name}} {{.Endpoints.docker.Host}}"])
+    require(context == ("desktop-linux " + endpoint + "\n").encode())
+    return ["docker", "--host", endpoint]
+
+
+def remove_container(cli, name):
+    # The daemon, not local CLI termination, determines whether tmpfs is gone.
+    prior = ERROR
+    stage("CLEANUP_UNVERIFIED")
+    for _ in range(2):
+        try:
+            bounded(cli + ["rm", "-f", "-v", name])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        try:
+            rows = bounded(cli + ["ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"])
+            if rows == b"":
+                stage(prior)
+                return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    raise RuntimeError()
+
+
+class DrillCancelled(Exception):
+    """Distinct from EINTR, which selectors may consume and retry."""
+
+
+def cancelled(*_):
+    stage("CANCELLED")
+    raise DrillCancelled()
+
+
+def sandbox(cli, create_args, decoder, cipher, expected, timeout=1200):
+    name = "oq72-drill-" + secrets.token_hex(16)
+    old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    for s in old:
+        signal.signal(s, cancelled)
+    try:
+        stage("DOCKER_CREATE")
+        created = bounded(cli + ["create", "--name", name] + create_args, seconds=60)
+        require(re.fullmatch(rb"[a-f0-9]{64}\n", created))
+        stage("DECRYPT")
+        # A direct pipe keeps decrypted bytes out of the filesystem and Python heap.
+        child = subprocess.Popen(decoder, stdin=cipher, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 env=CLEAN, start_new_session=True)
+        try:
+            stage("RESTORE")
+            output = bounded(cli + ["start", "-a", "-i", name], timeout, stdin=child.stdout, cap=128)
+            child.stdout.close()
+            stage("DECRYPT")
+            require(child.wait(timeout=10) == 0)
+            stage("RESTORE_RECEIPT")
+            require(output == expected)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdout.close()
+    finally:
+        for s in old:
+            signal.signal(s, signal.SIG_IGN)
+        try:
+            remove_container(cli, name)
+        finally:
+            for s, handler in old.items():
+                signal.signal(s, handler)
+
+
+def table_count():
+    count = json.loads(POLICY.read_text())["matchedTables"]
+    require(type(count) is int and 0 < count < 1000)
+    return count
 
 
 def exercise(config, name, identity):
-    checksum = pair(name)
+    stage("AGE_PIN")
     age = ROOT / "age"
     st = age.lstat()
     require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
             and stat.S_IMODE(st.st_mode) == 0o700 and st.st_size < 64*1024**2)
     require(sha(age.read_bytes()) == config["ageSha256"])
-    version = subprocess.run([str(age), "--version"], env=CLEAN, capture_output=True,
-                             timeout=10, check=True).stdout.strip()
-    require(version in (b"v1.4.0", b"1.4.0"))
+    require(bounded([str(age), "--version"], 10).strip() in (b"v1.4.0", b"1.4.0"))
+    cli = engine()
+    stage("IDENTITY")
     require(identity.is_absolute() and identity.resolve() == identity and
             str(identity).startswith("/Volumes/") and not str(identity).startswith(str(ROOT) + "/"))
-    image = config["image"]
-    require(re.fullmatch("sha256:[a-f0-9]{64}", image))
     with checked(identity, 65536):
         pass
-    cipher = read(STORE / name / name, MAX_BYTES)
-    require(sha(cipher) == checksum)
-    # Operator-attended only. Neither the offline identity nor SSH state is mounted in Docker.
-    data = subprocess.run([str(age), "-d", "-i", str(identity)], input=cipher, env=CLEAN,
-                          capture_output=True, timeout=600, check=True).stdout
-    require(data.startswith(b"PGDMP") and len(data) <= 512*1024**2)
+    stage("IMAGE_PIN")
+    image = config["image"]
+    require(re.fullmatch("sha256:[a-f0-9]{64}", image))
     repo = ANCILLARY.parents[1]
-    args = ["docker", "run", "--rm", "--pull=never", "--network=none", "--user=postgres",
-            "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+    args = ["--pull=never", "--network=none", "--user=postgres", "--log-driver=none",
+            "--memory=5g", "--memory-swap=5g", "--pids-limit=128", "--read-only",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777,size=4096m", "-i"]
     for entry in ("migrations", "deploy/pre-restore.sql", "deploy/post-restore.sql", "deploy/restore-plan.py",
-                  "scripts/verify-backup.sh", "deploy/macos/offhost-sandbox.sh"):
+                  "scripts/verify-backup.sh", "deploy/macos/offhost-sandbox.sh", "deploy/offhost-policy.json"):
         args.extend(["-v", str(repo / entry) + ":/app/" + entry + ":ro"])
     args.extend(["--entrypoint", "/bin/bash", image, "/app/deploy/macos/offhost-sandbox.sh", name[:-4]])
-    run = subprocess.run(args, input=data, capture_output=True, timeout=1200, env=CLEAN, check=True)
-    require(run.stdout == b"V4_OK 81 0\n")
+    with checked(STORE / name / name, MAX_BYTES) as cipher:
+        sandbox(cli, args, [str(age), "-d", "-i", str(identity)], cipher, f"V4_OK {table_count()} 0\n".encode())
+
+
+def record_drill(name, checksum, passed):
+    stage("DRILL_RECORD")
+    micros = time.time_ns() // 1000
+    run = f"{micros}-{secrets.token_hex(8)}"
+    finished = dt.datetime.fromtimestamp(micros / 1e6, dt.timezone.utc)
+    row = dict(name=name, sha256=checksum, matchedTables=table_count() if passed else 0, passed=passed,
+               runId=run, verifiedAt=finished.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    directory = ROOT / "drills"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private(directory)
+    with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+        for target in (directory / (run + ".json"), ROOT / "offhost-drill.json"):
+            tmp = Path(scratch) / "receipt"
+            write(tmp, json.dumps(row).encode())
+            if target.parent == directory:
+                exclusive_move(tmp, target)
+            else:
+                os.replace(tmp, target)
+                sync(ROOT)
+    return row
+
+
+def report(config, row):
+    stage("DRILL_ACK")
+    require(re.fullmatch(r"[1-9][0-9]{15}-[a-f0-9]{16}", row["runId"]) and type(row["passed"]) is bool)
+    name = local_name(row["name"])
+    require(row["matchedTables"] == (table_count() if row["passed"] else 0))
+    ack = f'ack-drill {name} {row["matchedTables"]} {str(row["passed"]).lower()} {row["runId"]}'
+    require(request(config, ack) == b"OK\n")
 
 
 def drill(config, name, identity):
-    instant(name)
-    passed = False
+    stage("LOCAL_PAIR")
+    checksum = pair(name)
     try:
         exercise(config, name, identity)
-        passed = True
-    finally:
-        tables = 81 if passed else 0
-        receipt = dict(name=name, matchedTables=tables, passed=passed,
-                       verifiedAt=dt.datetime.now(dt.timezone.utc).isoformat())
-        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
-            tmp = Path(scratch) / "drill.json"
-            write(tmp, json.dumps(receipt).encode())
-            os.replace(tmp, ROOT / "offhost-drill.json")
-            sync(ROOT)
-        ack = f"ack-drill {name} {tables} " + str(passed).lower()
-        require(request(config, ack) == b"OK\n")
+    except Exception:
+        failure = ERROR
+        try:
+            report(config, record_drill(name, checksum, False))
+        except Exception:
+            print("OFFHOST_" + ERROR, file=sys.stderr)
+        stage(failure)
+        raise
+    report(config, record_drill(name, checksum, True))
 
 
 def main():
@@ -278,19 +568,32 @@ def main():
     private(STORE)
     config = json.loads(read(ROOT / "config.json", 8192))
     require(config.get("enabled") is True)
+    stage("LOCK")
     fd = os.open(ROOT / "run.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode) and os.fstat(fd).st_nlink == 1)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         now = dt.datetime.now(ICT)
-        if sys.argv[1:] == ["pull"]:
+        if sys.argv[1:] in (["pull"], ["retention"]):
+            incomplete = sweep()
+            if sys.argv[1:] == ["pull"]:
+                count = pull(config, now)
             retention(now.date())
-            print("PULL_OK", pull(config, now))
-        elif sys.argv[1:] == ["retention"]:
-            retention(now.date())
+            stage("STAGING_CLEANUP")
+            require(not incomplete)
+            if sys.argv[1:] == ["pull"]:
+                print("PULL_OK", count)
         elif sys.argv[1:2] == ["drill"] and len(sys.argv) == 4:
             drill(config, sys.argv[2], Path(sys.argv[3]))
             print("DRILL_OK")
+        elif sys.argv[1:2] == ["retry"] and len(sys.argv) == 3:
+            stage("DRILL_RECORD")
+            require(re.fullmatch(r"[1-9][0-9]{15}-[a-f0-9]{16}", sys.argv[2]))
+            private(ROOT / "drills")
+            row = json.loads(read(ROOT / "drills" / (sys.argv[2] + ".json"), 2048))
+            require(row["runId"] == sys.argv[2])
+            report(config, row)
+            print("RETRY_OK")
         else:
             raise ValueError()
     finally:
@@ -301,5 +604,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        print("OFFHOST_FAILED", file=sys.stderr)
+        print("OFFHOST_" + ERROR, file=sys.stderr)
         sys.exit(1)

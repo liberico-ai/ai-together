@@ -47,7 +47,7 @@ elif cmd.startswith("ack "):
     print("OK")
 elif cmd.startswith("ack-drill "):
     local=json.loads((base/"offhost-drill.json").read_text())
-    assert str(local["passed"]).lower()==cmd.split()[-1]
+    assert str(local["passed"]).lower()==cmd.split()[-2] and local["runId"]==cmd.split()[-1]
     print("OK")
 else: sys.exit(2)
 '''
@@ -76,7 +76,8 @@ class Pull(unittest.TestCase):
         (self.lab / "mode").write_text("normal")
         for file in ("pull_identity", "known_hosts"):
             (self.lab / file).write_text("local-fixture-only")
-        (self.lab / "config.json").write_text(json.dumps(dict(enabled=True,host="invalid.test",user="lab",port=22)))
+        (self.lab / "config.json").write_text(json.dumps(dict(enabled=True,host="invalid.test",user="lab",port=22,minFreeBytes=1)))
+        shutil.copy(c.POLICY,home/"offhost-policy.json")
         stub = self.lab / "ssh-stub"
         stub.write_text("#!" + sys.executable + "\n" + STUB)
         stub.chmod(0o700)
@@ -93,8 +94,15 @@ class Pull(unittest.TestCase):
             self.assertEqual(p.returncode,0,p.stderr)
         else:
             self.assertNotEqual(p.returncode,0)
-            self.assertEqual(p.stderr,b"OFFHOST_FAILED\n")
+            self.assertRegex(p.stderr,rb"^OFFHOST_[A-Z0-9_]+\n$")
         return p
+
+    def test_wake_before_network(self):
+        lost=subprocess.CalledProcessError(255,["test"])
+        with mock.patch.object(c,"STORE",self.store),mock.patch.object(c.time,"sleep") as delay,\
+                mock.patch.object(c,"request",side_effect=[lost,lost,b""]):
+            self.assertEqual(c.pull(dict(minFreeBytes=1),dt.datetime.now(c.ICT)),0)
+            self.assertEqual(delay.call_args_list,[mock.call(30),mock.call(30)])
 
     def test_once_and_retry(self):
         (self.lab/"mode").write_text("lost")
@@ -120,14 +128,14 @@ class Pull(unittest.TestCase):
         self.calls.write_text("")
         self.target.write_bytes(b"corruption")
         self.command(ok=False)
-        self.assertEqual(self.target.read_bytes(),b"corruption")
-        self.assertEqual(self.calls.read_text(),"")  # local integrity gate precedes SSH
+        self.assertEqual((self.store/(".quarantine-"+self.name)/self.name).read_bytes(),b"corruption")
+        self.assertEqual(self.calls.read_text(),"list\n")
 
     def test_no_links_or_overwrite(self):
         target=self.lab/"payload"
         self.target.parent.symlink_to(self.lab)
         self.command(ok=False)
-        self.assertEqual(self.calls.read_text(),"")  # local integrity gate precedes SSH
+        self.assertEqual(self.calls.read_text(),"list\n")
         self.assertEqual(target.read_bytes(),self.data)
 
     def test_reject_list(self):
@@ -179,15 +187,16 @@ class Pull(unittest.TestCase):
     def test_failed_drill(self):
         self.command()
         self.command("drill",self.name,"/not-an-identity",ok=False)
-        self.assertTrue(self.calls.read_text().endswith("ack-drill "+self.name+" 0 false\n"))
+        self.assertIn("ack-drill "+self.name+" 0 false ",self.calls.read_text())
         self.assertFalse(json.loads((self.lab/"offhost-drill.json").read_text())["passed"])
 
     def test_drill_receipt_written_first(self):
-        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"exercise"),mock.patch.object(c,"request") as reply:
+        self.command()
+        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store),mock.patch.object(c,"exercise"),mock.patch.object(c,"request") as reply:
             def record(config,cmd):
                 saved=json.loads((self.lab/"offhost-drill.json").read_text())
                 self.assertEqual((saved["matchedTables"],saved["passed"]),(81,True))
-                self.assertEqual(cmd,"ack-drill "+self.name+" 81 true")
+                self.assertEqual(cmd,"ack-drill "+self.name+" 81 true "+saved["runId"])
                 return b"OK\n"
             reply.side_effect=record
             c.drill({},self.name,Path("placeholder"))
@@ -196,8 +205,139 @@ class Pull(unittest.TestCase):
         raw=next(MODULE.parent.glob("*.plist")).read_bytes()
         item=plistlib.loads(raw)
         self.assertEqual(item["StartCalendarInterval"],[{"Hour":10,"Minute":n} for n in (0,20,40)])
+        self.assertIn("StandardOutPath",item)
+        self.assertIn("StandardErrorPath",item)
         self.assertTrue(item["RunAtLoad"])
         self.assertNotIn("drill",str(item))
+
+
+
+    def add_copy(self,name):
+        dest=self.store/name
+        dest.mkdir()
+        (dest/name).write_bytes(self.data)
+        (dest/(name+".sha256")).write_bytes(c.sidecar(name,self.sha))
+        return dest
+
+    def test_monthly_proof_outlives_failed_retry_and_unverified_newer_copy(self):
+        self.command()
+        a=self.add_copy("libetech-ai-os-20010101T000000Z.dump.age")
+        b=self.add_copy("libetech-ai-os-20010201T000000Z.dump.age")
+        with mock.patch.object(c,"ROOT",self.lab):
+            c.record_drill(a.name,self.sha,True)
+            c.record_drill(a.name,self.sha,False)
+            self.command("retention")
+            self.assertTrue(a.exists())
+            self.assertFalse(b.exists())  # expired, never verified
+            self.add_copy(b.name)
+            c.record_drill(b.name,self.sha,True)
+            self.command("retention")
+            self.assertTrue(b.exists())
+            self.assertFalse(a.exists())
+            self.assertEqual(len(list((self.lab/"drills").glob("*.json"))),3)
+
+    def test_resume_after_partial_delete_and_partial_download(self):
+        for stage in (".incoming-cut",".deleting-cut"):
+            path=self.store/stage
+            path.mkdir()
+            (path/"leftover").write_bytes(self.data)
+        self.command()
+        self.assertEqual(list(self.store.iterdir()),[self.target.parent])
+
+    def test_retention_rename_precedes_first_unlink(self):
+        old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
+        self.add_copy(self.name)
+        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store),\
+                mock.patch.object(c.shutil,"rmtree",side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                c.retention(dt.datetime.now(c.ICT).date())
+        self.assertFalse(old.exists())
+        tomb,=self.store.glob(".deleting-*")
+        self.assertEqual(len(list(tomb.iterdir())),2)
+        self.command()
+        self.assertFalse(tomb.exists())
+
+    def test_bad_item_does_not_block_new_arrival(self):
+        old=self.add_copy("libetech-ai-os-20020101T000000Z.dump.age")
+        (old/".DS_Store").touch()
+        self.command(ok=False)
+        self.assertTrue(self.target.exists())
+        self.assertIn("ack "+self.name,self.calls.read_text())
+        self.assertTrue((self.store/(".quarantine-"+old.name)).exists())
+        self.command()
+
+    def test_two_per_ict_date_including_previous_invocations(self):
+        for n in range(1,5):
+            (self.lab/"listing").write_text(self.listing.replace(".dump",f"-{n:02}.dump"))
+            p=self.command(ok=n<=2)
+            if n>2:
+                self.assertEqual(p.stderr,b"OFFHOST_CAPACITY\n")
+        self.assertEqual(self.calls.read_text().count("get "),2)
+        self.assertEqual(len(list(self.store.iterdir())),2)
+
+    def test_capacity_is_not_a_delete_trigger(self):
+        old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
+        config=self.lab/"config.json"
+        settings=json.loads(config.read_text())
+        for field,value in (("maxStoreBytes",1),("minFreeBytes",2**60)):
+            config.write_text(json.dumps({**settings,field:value}))
+            self.assertEqual(self.command(ok=False).stderr,b"OFFHOST_CAPACITY\n")
+            self.assertTrue(old.exists())
+            self.assertNotIn("get ",self.calls.read_text())
+
+    def test_atomic_no_replace(self):
+        a,b=self.lab/"a",self.lab/"b"
+        a.mkdir()
+        b.mkdir()
+        ino=b.stat().st_ino
+        with self.assertRaises(OSError):
+            c.exclusive_move(a,b)
+        self.assertTrue(a.exists())
+        self.assertEqual(ino,b.stat().st_ino)
+
+    def test_no_remote_decryption(self):
+        age=self.lab/"age"
+        age.write_bytes(b"fake")
+        age.chmod(0o700)
+        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"sandbox") as start,\
+                mock.patch.object(c,"bounded",return_value=b"v1.4.0") as runner:
+            for env in ({"DOCKER_HOST":"tcp://invalid.test"},{"DOCKER_CONTEXT":"other"}):
+                with mock.patch.dict(os.environ,env),self.assertRaises(ValueError):
+                    c.exercise({"ageSha256":c.sha(b"fake")},self.name,Path("/unused"))
+            self.assertEqual(runner.call_count,2)
+            start.assert_not_called()
+
+    def test_foreign_desktop_context(self):
+        import socket
+        sock=self.lab/"socket"
+        with socket.socket(socket.AF_UNIX) as live:
+            live.bind(str(sock))
+            with mock.patch.dict(os.environ,{},clear=True),mock.patch.object(c.Path,"home",return_value=self.lab),\
+                    mock.patch.object(c,"bounded",return_value=b"desktop-linux ssh://remote\n"):
+                (self.lab/".docker/run").mkdir(parents=True)
+                sock.rename(self.lab/".docker/run/docker.sock")
+                with self.assertRaises(ValueError):
+                    c.engine()
+
+    def test_reject_large_stdout_and_unconfirmed_cleanup(self):
+        with self.assertRaises(ValueError):
+            c.bounded([sys.executable,"-c","print('x'*20000)"],cap=128)
+        with mock.patch.object(c,"bounded",return_value=b"still-alive\n"):
+            with self.assertRaises(RuntimeError):
+                c.remove_container(["docker"],"fake")
+            self.assertEqual(c.ERROR,"CLEANUP_UNVERIFIED")
+
+    def test_retry_preserves_drill_id(self):
+        self.command()
+        with mock.patch.object(c,"ROOT",self.lab):
+            row=c.record_drill(self.name,self.sha,True)
+            for _ in range(2):
+                p=subprocess.run([sys.executable,"-IB",self.lab/MODULE.name,"retry",row["runId"]],
+                                 env=self.env,capture_output=True,timeout=10)
+                self.assertEqual(p.returncode,0,p.stderr)
+        lines=self.calls.read_text().splitlines()
+        self.assertEqual(lines[-1],lines[-2])
+        self.assertTrue(lines[-1].endswith(row["runId"]))
 
 
 if __name__=="__main__":

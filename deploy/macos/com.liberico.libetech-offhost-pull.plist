@@ -9,6 +9,8 @@
     <string>-c</string>
     <string>exec /bin/bash "$HOME/.libetech-pull/release/deploy/macos/offhost-pull.sh"</string>
   </array>
+  <key>StandardOutPath</key><string>/REPLACE_BEFORE_BOOTSTRAP/pull.log</string>
+  <key>StandardErrorPath</key><string>/REPLACE_BEFORE_BOOTSTRAP/pull.err</string>
   <key>RunAtLoad</key><true/>
   <key>StartCalendarInterval</key>
   <array>
