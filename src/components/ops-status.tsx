@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Clock3, Database, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { BaseCheckView, EffectiveStatus, OpsStatusSnapshot, OverallOpsStatus, PluginProfileView } from '../server/ops-status';
+import { expireOffhost } from '../server/offhost-status';
 import { api } from './api';
 
 export const OPS_REFRESH_TIMEOUT_MS = 15_000;
@@ -91,14 +92,21 @@ export function deriveClientOpsStatus(
       ? 'chưa đo (mất hiệu lực)'
       : 'chưa đo (quá hạn)';
 
-  if (!isInvalidated && !snapshotExpired && elapsedSec <= 0) {
+  if (!isInvalidated && !snapshotExpired && elapsedSec <= 0 && !snapshot.backup.offhost?.expiresAt) {
     return snapshot;
   }
 
   const gateway = expireCheck(snapshot.gateway, elapsedSec, forceReason, forceLabel);
   const outbox = expireCheck(snapshot.outbox, elapsedSec, forceReason, forceLabel);
   const reminders = expireCheck(snapshot.reminders, elapsedSec, forceReason, forceLabel);
-  const backup = expireCheck(snapshot.backup, elapsedSec, forceReason, forceLabel);
+  let backup = expireCheck(snapshot.backup, elapsedSec, forceReason, forceLabel);
+  if (!backup.stale && backup.offhost) {
+    const offhost = expireOffhost(backup.offhost, nowMs);
+    if (offhost.status === 'error' && backup.effectiveStatus !== 'error') {
+      backup = {...backup, offhost, effectiveStatus:'error', label:'Lỗi',
+        reasons:[...backup.reasons, 'Bản sao ngoài máy · ' + offhost.label]};
+    } else backup = {...backup,offhost};
+  }
   const profiles: PluginProfileView[] = snapshot.plugins.profiles.map(p =>
     expireCheck(p, elapsedSec, forceReason, forceLabel),
   );
@@ -420,6 +428,13 @@ export function OpsStatusView({ initial, nowMs }: { initial: OpsStatusSnapshot; 
             <StatusTag status={view.backup.effectiveStatus} label={view.backup.label} />
           </div>
           <dl>
+            <div><dt>Bản sao ngoài máy</dt><dd>
+              {view.backup.stale || view.backup.missing ? 'Chưa đo' : <>
+                <StatusTag status={view.backup.offhost?.status ?? 'disabled'} label={view.backup.offhost?.label ?? 'Chưa bật'} />
+                {view.backup.offhost?.dumpAt && <> · Bản gốc {vnTime(view.backup.offhost.dumpAt)}</>}
+                {view.backup.offhost?.drillAt && <> · Diễn tập {vnTime(view.backup.offhost.drillAt)}</>}
+              </>}
+            </dd></div>
             <div><dt>Thời điểm sao lưu</dt><dd>{view.backup.stale || view.backup.missing ? 'chưa đo' : vnTime(view.backup.lastBackupAt)}</dd></div>
             <div><dt>Tên tệp</dt><dd><code>{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveName ?? 'chưa đo')}</code></dd></div>
             <div><dt>SHA-256</dt><dd><code className="doc-wrap">{view.backup.stale || view.backup.missing ? 'chưa đo' : (view.backup.archiveSha256 ?? 'chưa có SHA')}</code></dd></div>

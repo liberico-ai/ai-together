@@ -1,3 +1,4 @@
+import {evaluateOffhost,type OffhostView} from './offhost-status';
 import type { Database } from './db';
 import { AppError } from './errors';
 import type { HealthIntegrations } from './health-status';
@@ -148,6 +149,7 @@ export type RemindersCheckView = BaseCheckView & {
 };
 
 export type BackupCheckView = BaseCheckView & {
+  offhost?: OffhostView;
   lastBackupAt: string | null;
   archiveName: string | null;
   archiveSha256: string | null;
@@ -1375,7 +1377,14 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     reasons.push('Trạng thái sao lưu không xác định — chưa đo.');
   }
 
+  const offhost = evaluateOffhost(p.offhost, nowMs);
+  if (offhost.status === 'error' || (offhost.status === 'unmeasured' && effectiveStatus === 'ok')) {
+    effectiveStatus = offhost.status;
+    reasons.push('Bản sao ngoài máy · ' + offhost.label);
+  }
+
   return {
+    offhost,
     effectiveStatus,
     label: statusLabel(effectiveStatus),
     observedAt: clk.createdAt,

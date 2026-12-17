@@ -1,0 +1,15 @@
+[Unit]
+Description=Prepare an encrypted full V4 pair for a private pull
+After=libetech-ai-os-backup.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/libetech-ai-os/app
+# The worker reads only OFFHOST fields. Do not export PG settings to this process.
+ExecStart=/bin/bash %h/.local/share/libetech-ai-os/app/scripts/offhost-encrypt.sh
+TimeoutStartSec=900
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX

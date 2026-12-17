@@ -1,3 +1,4 @@
+import {observeOffhost} from './offhost-observer';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -2035,7 +2036,7 @@ export async function collectOpsObservations(
     targetKey: 'libetech-ai-os-postgres',
     status: bk.status,
     summary: bk.summary,
-    payload: bk.payload,
+    payload: {...bk.payload, offhost: await observeOffhost(config.backupDir)},
   });
 
   for (const item of out) assertNoSecretsInObservation(item);
