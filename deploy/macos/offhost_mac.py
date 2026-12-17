@@ -162,7 +162,7 @@ def request(config, command, cap=1024, output=None, *, clock=False):
     warning = None
     try:
         # RLIMIT_FSIZE also bounds this private diagnostic stream. Never echo SSH output.
-        if command == "list":
+        if command == "list" or command.startswith("ack "):
             warning = tempfile.TemporaryFile(dir=ROOT)
         subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream,
                        stderr=warning if warning is not None else subprocess.DEVNULL,
@@ -177,7 +177,10 @@ def request(config, command, cap=1024, output=None, *, clock=False):
         if warning is not None:
             warning.seek(0)
             diagnostic = warning.read(cap+1).splitlines()
-            if b"OFFHOST_LIST_INCOMPLETE" in diagnostic:
+            if command.startswith("ack "):
+                if data == b"OK\n" and b"OFFHOST_ACK_RECOVERED" in diagnostic:
+                    sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
+            elif b"OFFHOST_LIST_INCOMPLETE" in diagnostic:
                 raise IncompleteListing(data)
             if clock:
                 # Never parse stdout or arbitrary SSH diagnostics as time.

@@ -39,6 +39,7 @@ if cmd=="list":
         skew={"clock-before":-75*86400,"clock-ahead":86400}.get(mode,0)
         print("OFFHOST_UTC",int(time.time())+skew,file=sys.stderr)
     if mode=="clock-repeat": print("OFFHOST_UTC",int(time.time()),file=sys.stderr)
+    if mode=="noise": print("OFFHOST_ACK_RECOVERED",file=sys.stderr)
     if mode=="partial": print("OFFHOST_LIST_INCOMPLETE",file=sys.stderr)
     sys.stdout.buffer.write((base/"listing").read_bytes())
 elif cmd.startswith("get "):
@@ -53,6 +54,11 @@ elif cmd.startswith("ack "):
     assert (target/name).read_bytes()==(base/"payload").read_bytes()
     assert (target/(name+".sha256")).read_text()==sha+"  "+name+"\n"
     assert hashlib.sha256((target/name).read_bytes()).hexdigest()==sha
+    if mode in ("recover","noise","bad-reply","bad-status"):
+        print("private-fixture\nOFFHOST_LIST_INCOMPLETE\nOFFHOST_ACK_RECOVERED_extra",file=sys.stderr)
+        if mode!="noise": print("OFFHOST_ACK_RECOVERED\nOFFHOST_ACK_RECOVERED",file=sys.stderr)
+        if mode=="bad-status": print("OK"); sys.exit(1)
+        if mode=="bad-reply": print("BAD"); sys.exit(0)
     if mode=="lost": sys.exit(1)
     print("OK")
 elif cmd.startswith("ack-drill "):
@@ -156,6 +162,21 @@ class Pull(unittest.TestCase):
 
     def test_ack_failure_continues(self):
         self.two_entries("lost","ACK")
+
+    def test_recovered_ack_only_forwards_fixed_warning(self):
+        for mode,expected in [("recover",b"OFFHOST_ACK_RECOVERED\n"),("noise",b"")]:
+            (self.lab/"mode").write_text(mode)
+            p=self.command()
+            self.assertEqual(p.stdout,b"PULL_OK 1\n")
+            self.assertEqual(p.stderr,expected)
+            self.assertEqual(self.target.read_bytes(),self.data)
+
+    def test_recovery_marker_cannot_validate_failed_ack(self):
+        for mode in ("bad-reply","bad-status"):
+            (self.lab/"mode").write_text(mode)
+            p=self.command(ok=False)
+            self.assertEqual(p.stderr,b"OFFHOST_ACK\n")
+            self.assertNotIn(b"PULL_OK",p.stdout)
 
     def test_incomplete_server_list_still_pulls_valid_rows(self):
         (self.lab/"mode").write_text("partial")

@@ -5,7 +5,7 @@ import {test,expect} from 'vitest';
 test('Mac pull, local retention, pinned SSH stub and receipt order',()=>{
   const p=spawnSync('python3',['-IB','tests/offhost-client.py'],{encoding:'utf8',timeout:120000});
   expect(p.status,p.stderr.slice(-1200)).toBe(0);
-  expect(p.stderr).toMatch(/Ran 37 tests/);
+  expect(p.stderr).toMatch(/Ran 39 tests/);
 },130000);
 
 const image=process.env.OQ72_TEST_IMAGE;
