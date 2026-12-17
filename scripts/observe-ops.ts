@@ -1,8 +1,10 @@
+import { writeSync } from 'node:fs';
 import { pooledDatabase } from '../src/server/db';
 import {
   buildOpsCollectorConfigFromEnv,
   collectOpsObservations,
-  writeOpsObservations,
+  runOpsPass,
+  OpsPassTimeout,
 } from '../src/server/ops-observer';
 
 // Operational status observer pass (GIAO VIỆC 11 · V2).
@@ -18,46 +20,32 @@ async function main(): Promise<void> {
   if (!dryRun && process.env.LIBETECH_DEMO === '1') {
     throw new Error('OPS observer refuses to run with LIBETECH_DEMO=1.');
   }
-  // performance.now() counts from Node startup, including module loading.
-  // Keep the last 5s of TimeoutStartSec=45 free of optional collection.
-  const observations = await collectOpsObservations(config, { collectionDeadlineMs: 45_000 - 5_000 });
+  if (!dryRun && (!url || !tenantId)) {
+    throw new Error('OPS_OBSERVER_DATABASE_URL and LIBETECH_TENANT_ID are required');
+  }
+  const {observations, recorded} = await runOpsPass(
+    collectionDeadlineMs => collectOpsObservations(config, {collectionDeadlineMs}),
+    dryRun ? undefined : {open: () => pooledDatabase(url!, true), tenantId: tenantId!},
+  );
   const statuses = Object.fromEntries(observations.map(o => [`${o.kind}:${o.targetKey}`, o.status]));
-
-  if (dryRun) {
-    console.log(JSON.stringify({
-      event: 'ops_observe_dry_run',
-      runId: observations[0]?.runId ?? null,
-      host: observations[0]?.collectorHost ?? null,
-      count: observations.length,
-      statuses,
-    }));
-    return;
-  }
-
-  if (!url || !tenantId) {
-    throw new Error('OPS_OBSERVER_DATABASE_URL and LIBETECH_TENANT_ID are required; use the single-table libetech_ops_observer_svc login, never web or migration.');
-  }
-
-  const db = pooledDatabase(url, true);
-  try {
-    const written = await writeOpsObservations(db, tenantId, observations);
-    console.log(JSON.stringify({
-      event: 'ops_observe_done',
-      runId: observations[0]?.runId ?? null,
-      host: observations[0]?.collectorHost ?? null,
-      recorded: written,
-      statuses,
-    }));
-  } finally {
-    await db.close();
-  }
+  console.log(JSON.stringify({
+    event: dryRun ? 'ops_observe_dry_run' : 'ops_observe_done',
+    runId: observations[0]?.runId ?? null,
+    host: observations[0]?.collectorHost ?? null,
+    ...(dryRun ? {count: observations.length} : {recorded}),
+    statuses,
+  }));
 }
 
 main().catch(error => {
-  console.error(JSON.stringify({
+  // Kill this one-shot process on deadline. A rejected promise by itself
+  // leaves pg sockets, outstanding file reads and child handles alive.
+  const detail = error instanceof OpsPassTimeout ? {phase: error.phase} : {};
+  writeSync(2, JSON.stringify({
     level: 'error',
     event: 'ops_observe_failed',
     errorType: error instanceof Error ? error.name : 'unknown',
-  }));
-  process.exitCode = 1;
+    ...detail,
+  }) + '\n');
+  process.exit(1);
 });

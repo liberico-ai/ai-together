@@ -1,12 +1,13 @@
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
+import {readFileSync,mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
 import {realpathSync,lstatSync,unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {expect,test,vi} from 'vitest';
-import {collectOpsObservations} from '../src/server/ops-observer';
+import type {Database} from '../src/server/db';
+import {collectOpsObservations,runOpsPass} from '../src/server/ops-observer';
 import {lstat} from 'node:fs/promises';
 
 vi.mock('node:fs/promises',async importOriginal=>{
@@ -146,3 +147,48 @@ test('bash with isolated age and forced-command fixtures',()=>{
   expect(done.status,done.stderr.slice(-400)).toBe(0);
   expect(done.stdout.trim()).toBe('OFFHOST_SERVER_OK');
 },100000);
+
+test.each([
+  // collection, checkout, insert, close, expected result
+  [44_000, 0, 1_100, 0, 'collect'],
+  [45_100, 0, 0, 0, 'collect'],
+  [39_900, 4_000, 0, 0, 'record'],
+  [39_900, 0, 4_000, 0, 'record'],
+  [39_900, 0, 1_100, 3_000, 'record'],
+  [39_900, 100, 1_100, 100, 'ok'],
+] as const)('whole observer pass %i + %i + %i + %i ms -> %s', async (read, connect, insert, close, outcome) => {
+  vi.useFakeTimers();
+  try {
+    const sleep = (ms:number) => new Promise<void>(resolve=>setTimeout(resolve,ms));
+    const query = vi.fn(async (sql:string) => {
+      if (sql.includes('INSERT INTO')) await sleep(insert);
+      return {rows:[]};
+    });
+    const db: Database = {
+      query,
+      async transaction(fn) { await sleep(connect); return fn({query}); },
+      close: async()=>{ await sleep(close); },
+    };
+    const open = vi.fn(()=>db);
+    const pass = runOpsPass(async end=>{
+      expect(end).toBe(40_000);
+      await sleep(read);
+      return [{ kind:'backup', observedAt:iso(), runId:'00000000-0000-4000-8000-000000000002', collectorHost:'lab',
+        collectorVersion:'0.9.8', targetKey:'test', status:'ok', summary:'ok', payload:{} }];
+    },{open,tenantId:'00000000-0000-4000-8000-000000000001'});
+    const result = pass.then(r=>({value:r.recorded,at:performance.now()}),e=>({value:e.phase??e.message,at:performance.now()}));
+    await vi.advanceTimersByTimeAsync(46_000);
+    const {value,at} = await result;
+    expect(value).toBe(outcome==='ok'?1:outcome);
+    expect(at).toBe(outcome==='collect'?40_000:outcome==='record'?43_000:read+connect+insert+close);
+    expect(open).toHaveBeenCalledTimes(outcome==='collect'?0:1);
+    if (connect===4_000) expect(query).not.toHaveBeenCalled();
+    if (outcome==='ok') expect(query.mock.calls.some(([sql])=>sql.includes('INSERT INTO'))).toBe(true);
+  } finally { vi.useRealTimers(); }
+});
+
+test('service watchdog covers a blocked Node event loop, inside the 45s unit limit',()=>{
+  const unit=readFileSync(resolve('deploy/libetech-ai-os-ops-observe.service'),'utf8');
+  expect(unit).toMatch(/^ExecStart=\/usr\/bin\/timeout --signal=KILL 44s .*scripts\/observe-ops\.ts$/m);
+  expect(unit).toMatch(/^TimeoutStartSec=45$/m);
+});

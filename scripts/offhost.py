@@ -320,21 +320,84 @@ def receipt(file):
     return row
 
 
+def transfer_receipt(path):
+    row = receipt(path)
+    require(row is not None and set(row) == {"name", "sha256", "receivedAt", "device"})
+    received = dt.datetime.strptime(row["receivedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    require(received.strftime("%Y-%m-%dT%H:%M:%SZ") == row["receivedAt"])
+    captured = stamp(row["name"])[0]
+    require(captured-60 <= received.timestamp() <= min(time.time()+60, captured+TTL+1))
+    return row
+
+
+BAD_ACK = (ValueError, KeyError, TypeError, OverflowError, RecursionError)
+
+
+def newest_verified_ack(fallback):
+    # Caller already holds locked() and has verified the incoming archive.
+    # A recovery may only promote an independently valid, still available pair.
+    best = fallback
+    for path in OUT.glob("*.dump.age.ack.json"):
+        name = path.name.removesuffix(".ack.json")
+        if not NAME.fullmatch(name):
+            continue
+        try:
+            if stamp(name) <= stamp(best["name"]) or time.time() - stamp(name)[0] > TTL:
+                continue
+            row = transfer_receipt(path)
+            require(row["name"] == name)
+            with ExitStack() as stack:
+                require(encrypted(stack, name)[1] == row["sha256"])
+            best = row
+        except TimeoutError:
+            raise
+        except (OSError,) + BAD_ACK:
+            continue
+    return best
+
+
+def update_pointer(record, created):
+    current = OUT / "offhost-receipt.json"
+    exists = os.path.lexists(current)
+    if exists:
+        try:
+            prior = transfer_receipt(current)
+            require(transfer_receipt(OUT / (prior["name"] + ".ack.json")) == prior)
+            if stamp(prior["name"]) > stamp(record["name"]):
+                with ExitStack() as stack:
+                    require(encrypted(stack, prior["name"])[1] == prior["sha256"])
+        except TimeoutError:
+            raise
+        except (FileNotFoundError,) + BAD_ACK:
+            # Preserve exact bytes, including empty or oversized private files.
+            # Never move a symlink, directory, hard link or foreign-owned file.
+            with opened(current, sys.maxsize, empty=True):
+                fd, evidence = tempfile.mkstemp(prefix="invalid-ack-", suffix=".bin", dir=OUT)
+                os.close(fd)
+                os.replace(current, evidence)
+                syncdir()
+        else:
+            if stamp(prior["name"]) < stamp(record["name"]):
+                save(current, record)
+            return
+
+    # Missing also covers interruption between quarantine and atomic publish.
+    newest = newest_verified_ack(record)
+    save(current, newest)
+    if exists or not created or newest != record:
+        sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
+
+
 def acknowledge(name, expected):
     with ExitStack() as stack:
         require(SHA.fullmatch(expected) and encrypted(stack, name)[1] == expected)
     archive = OUT / (name + ".ack.json")
-    record = receipt(archive)
-    if record is None:
-        record = dict(name=name, sha256=expected, receivedAt=iso(), device=DEVICE)
-        save(archive, record)
+    created = not os.path.lexists(archive)
+    if created:
+        save(archive, dict(name=name, sha256=expected, receivedAt=iso(), device=DEVICE))
+    record = transfer_receipt(archive)
     require(record["name"] == name and record["sha256"] == expected)
-    current = OUT / "offhost-receipt.json"
-    prior = receipt(current)
-    if prior is None or stamp(prior["name"]) < stamp(name):
-        save(current, record)
-    elif prior["name"] == name:
-        require(record == prior)
+    update_pointer(record, created)
 
 
 def drill(name, checksum, tables, passed, run):
@@ -401,6 +464,9 @@ def serve(command):
                 stage("LIST_INCOMPLETE")
                 require(lines)
                 sys.stderr.write("OFFHOST_LIST_INCOMPLETE\n")
+            # An authenticated time sample for the Mac deletion guard. Keep
+            # list stdout and the four forced commands byte-compatible.
+            sys.stderr.write(f"OFFHOST_UTC {int(time.time())}\n")
             response = "".join(lines)
         elif len(tokens) == 3 and tokens[0] == "ack":
             stage("ACK")

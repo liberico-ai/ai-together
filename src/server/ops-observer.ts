@@ -2057,6 +2057,7 @@ export async function writeOpsObservations(
   db: Database,
   tenantId: string,
   observations: ObservationInput[],
+  deadlineMs?: number,
 ): Promise<number> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tenantId)) {
     throw new Error('LIBETECH_TENANT_ID must be a valid UUID.');
@@ -2065,9 +2066,15 @@ export async function writeOpsObservations(
   if (!observations.length) return 0;
 
   await db.transaction(async tx => {
+    // Pool checkout, login checks and BEGIN consume the same time budget.
+    if (deadlineMs !== undefined) {
+      const remaining = Math.min(10_000, timeLeft(deadlineMs, 'record'));
+      await tx.query("SELECT set_config('statement_timeout', $1, true)", [String(remaining)]);
+    }
     await tx.query('SET LOCAL ROLE libetech_ops_observer');
     await tx.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     for (const obs of observations) {
+      if (deadlineMs !== undefined) timeLeft(deadlineMs, 'record');
       await tx.query(
         `INSERT INTO ops.observations(
            tenant_id, observed_at, collector_host, collector_version, run_id, kind, target_key, status, summary, payload
@@ -2087,6 +2094,59 @@ export async function writeOpsObservations(
         ],
       );
     }
+    // Throw before COMMIT if the event loop resumed after the cutoff.
+    if (deadlineMs !== undefined) timeLeft(deadlineMs, 'record');
   });
   return observations.length;
+}
+
+/** Absolute cutoffs use the Node startup clock, including module loading.
+ * Only the one-shot CLI uses this wrapper. It terminates on a timeout so
+ * dangling I/O cannot keep a transaction or the observer process alive. */
+export class OpsPassTimeout extends Error {
+  constructor(readonly phase: 'collect' | 'record') {
+    super('OPS_PASS_TIMEOUT');
+    this.name = 'OpsPassTimeout';
+  }
+}
+
+function timeLeft(end: number, phase: 'collect' | 'record'): number {
+  const left = Math.floor(end - performance.now());
+  if (left < 1) throw new OpsPassTimeout(phase);
+  return left;
+}
+
+async function boundedPhase<T>(phase: 'collect' | 'record', end: number,
+  work: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const left = timeLeft(end, phase);
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new OpsPassTimeout(phase)), left);
+    });
+    const result = await Promise.race([work(), timeout]);
+    timeLeft(end, phase); // also catches synchronous work that delayed the timer
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function runOpsPass(
+  collect: (end: number) => Promise<ObservationInput[]>,
+  target?: { open: () => Database; tenantId: string },
+) {
+  const collectEnd = 40_000;
+  const recordEnd = 43_000;
+  const observations = await boundedPhase('collect', collectEnd, () => collect(collectEnd));
+  if (!target) return { observations, recorded: undefined };
+  const recorded = await boundedPhase('record', recordEnd, async () => {
+    const db = target.open();
+    try {
+      return await writeOpsObservations(db, target.tenantId, observations, recordEnd);
+    } finally {
+      await db.close();
+    }
+  });
+  return { observations, recorded };
 }

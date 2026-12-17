@@ -118,7 +118,9 @@ test "$(stat -c %a "$target.sha256")" = 600
 test "$(stat -c %a "$out")" = 700
 hash=$(sha "$target")
 encrypt
-test "$(serve list)" = "$cipher $(stat -c %s "$target") $hash"
+test "$(serve list 2>/tmp/time.err)" = "$cipher $(stat -c %s "$target") $hash"
+grep -Eq '^OFFHOST_UTC [0-9]{10}$' /tmp/time.err
+test "$(wc -l </tmp/time.err)" = 1
 # Simulate a crash after the ciphertext rename, before the metadata rename.
 unfinished="$out/$(basename "$cipher" .dump.age)-01.dump.age"
 cp "$target" "$unfinished"
@@ -180,6 +182,62 @@ test "$(stat -c %a "$receipt")" = 600
 ino=$(stat -c %i "$receipt")
 test "$(serve "ack $cipher $hash")" = OK
 test "$(stat -c %i "$receipt")" = "$ino"
+# The service must repair the index without refreshing ACK timestamps or
+# losing the damaged bytes. Fixtures use real pinned file metadata.
+python3 -IB - <<'PY'
+import contextlib, hashlib, io, json, os, runpy, stat
+from pathlib import Path
+from tempfile import TemporaryDirectory
+api=runpy.run_path("/app/scripts/offhost.py")
+g=api["serve"].__globals__
+with TemporaryDirectory() as folder:
+    root=g["OUT"]=Path(folder)
+    ptr=root/"offhost-receipt.json"
+    day=api["iso"]().replace("-","").replace(":","")
+    def add(seq):
+        name=f"libetech-ai-os-{day}-{seq:02d}.dump.age"
+        data=b"age-encryption.org/v1\n"+bytes([seq])
+        digest=hashlib.sha256(data).hexdigest()
+        path=root/name
+        path.write_bytes(data)
+        (root/(name+".sha256")).write_text(f"{digest}  {name}\n")
+        api["save"](root/(name+".meta.json"),dict(name=name,bytes=len(data),sha256=digest,identity=api["identity"](path.stat())))
+        return name,digest
+    def ack(pair,repaired=False):
+        out,err=io.StringIO(),io.StringIO()
+        with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+            api["serve"]("ack %s %s"%pair)
+        assert out.getvalue()=="OK\n"
+        assert ("OFFHOST_ACK_RECOVERED" in err.getvalue())==repaired
+    def file(pair):
+        return root/(pair[0]+".ack.json")
+    a,b,c=map(add,[1,2,3])
+    ack(a)
+    first=file(a).read_bytes()
+    ptr.write_bytes(b"{damaged")
+    ack(b,True)
+    last=file(b).read_bytes()
+    assert ptr.read_bytes()==last
+    # A plausible newer ACK with a mismatched ciphertext cannot win.
+    api["save"](file(c),dict(json.loads(last),name=c[0]))
+    for broken in [b"null",b"",b'{"name":1}',b'x'*2050,b'{',file(c).read_bytes()]:
+        ptr.write_bytes(broken)
+        ack(a,True)
+        assert ptr.read_bytes()==last
+    bad=list(root.glob("invalid-ack-*.bin"))
+    assert len(bad)==7 and any(f.read_bytes()==b"{damaged" for f in bad)
+    assert all(stat.S_IMODE(f.stat().st_mode)==0o600 for f in bad)
+    ptr.unlink()
+    ack(a,True)
+    ack(b)
+    assert ptr.read_bytes()==last and file(a).read_bytes()==first and file(b).read_bytes()==last
+    ptr.unlink()
+    ptr.symlink_to(file(a))
+    try: ack(a)
+    except (ValueError,OSError): pass
+    else: raise AssertionError("unsafe pointer accepted")
+    assert ptr.is_symlink() and file(a).read_bytes()==first
+PY
 deny serve "ack-drill $cipher $hash 80 true"
 deny serve "ack-drill $cipher $hash +81 true"
 run_id() { printf '%s-%s' "$(date +%s%6N)" 0123456789abcdef; }

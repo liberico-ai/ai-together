@@ -472,7 +472,13 @@ describe('V2-2 & V2-3: migration 033, immutability, rollback, and single-table o
       try {
         const nowIso = '2026-12-03T01:00:00.000Z';
         const batch = healthyBundle(nowIso);
-        const inserted = await writeOpsObservations(obsDb, ids.tenant, batch);
+        // Budget includes pool checkout and login validation. No writes on expiry.
+        await expect(writeOpsObservations(obsDb, ids.tenant, batch, performance.now()-1))
+          .rejects.toThrow('OPS_PASS_TIMEOUT');
+        expect((await h.operator.query<{n:number}>('SELECT count(*)::int AS n FROM ops.observations')).rows[0].n).toBe(0);
+        const before = (await obsDb.query<{statement_timeout:string}>('SHOW statement_timeout')).rows[0];
+        const inserted = await writeOpsObservations(obsDb, ids.tenant, batch, performance.now()+3000);
+        expect((await obsDb.query('SHOW statement_timeout')).rows[0]).toEqual(before);
         expect(inserted).toBe(batch.length);
         // Second call with same runId is idempotent (ON CONFLICT DO NOTHING)
         await writeOpsObservations(obsDb, ids.tenant, batch);
