@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.liberico.libetech-offhost-pull</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>exec /bin/bash "$HOME/.libetech-pull/release/deploy/macos/offhost-pull.sh"</string>
+  </array>
+  <key>StandardOutPath</key><string>/REPLACE_BEFORE_BOOTSTRAP/pull.log</string>
+  <key>StandardErrorPath</key><string>/REPLACE_BEFORE_BOOTSTRAP/pull.err</string>
+  <key>RunAtLoad</key><true/>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Hour</key><integer>10</integer><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Hour</key><integer>10</integer><key>Minute</key><integer>20</integer></dict>
+    <dict><key>Hour</key><integer>10</integer><key>Minute</key><integer>40</integer></dict>
+  </array>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
