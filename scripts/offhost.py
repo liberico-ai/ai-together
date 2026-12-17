@@ -224,8 +224,16 @@ def pin_v4(stack):
                     raise
                 time.sleep(300)
         stage("V4_PAIR")
-        latest = max((p.name for p in BACKUPS.iterdir() if NAME.fullmatch(p.name + ".age")),
-                     key=lambda n: stamp(n + ".age"))
+        eligible = []
+        for path in BACKUPS.iterdir():
+            if not NAME.fullmatch(path.name + ".age"):
+                continue
+            try:
+                eligible.append((stamp(path.name + ".age"), path.name))
+            except ValueError:
+                sys.stderr.write("OFFHOST_V4_TIMESTAMP_SKIPPED\n")
+        require(eligible)
+        latest = max(eligible)[1]
         require(time.time() - stamp(latest + ".age")[0] <= TTL)
         dump = stack.enter_context(opened(BACKUPS / latest, 512 * CHUNK))
         side = stack.enter_context(opened(BACKUPS / (latest + ".sha256"), 256))
@@ -264,6 +272,33 @@ def seal(latest, dump, side, tool, exe, recipient, output):
     return stream_hash(output, LIMIT)
 
 
+def verify_existing(stack, name):
+    # Only the publisher can re-pin a moved copy. A different digest, a
+    # bad sidecar or an unsafe file must never authorize re-encryption.
+    try:
+        encrypted(stack, name)
+        return
+    except ValueError:
+        pass
+    path = OUT / name
+    meta_path = OUT / (name + ".meta.json")
+    meta = json.loads(read(meta_path, 1024))
+    with opened(path, LIMIT) as stream:
+        info = os.fstat(stream.fileno())
+        sha = stream_hash(stream, LIMIT)
+        require(isinstance(meta, dict) and set(meta) == {"name", "sha256", "bytes", "identity"} and
+                meta["name"] == name and meta["sha256"] == sha and meta["bytes"] == info.st_size)
+        require(read(OUT / (name + ".sha256"), 256) == f"{sha}  {name}\n".encode())
+        archive = OUT / (name + ".ack.json")
+        if part_exists(archive):
+            ack = transfer_receipt(archive)
+            require(ack["name"] == name and ack["sha256"] == sha)
+        require(identity(path.lstat()) == identity(info))
+        save(meta_path, dict(meta, identity=identity(info)))
+    encrypted(stack, name)
+    sys.stderr.write("OFFHOST_CIPHER_REVERIFIED\n")
+
+
 def publish(settings):
     directory(BACKUPS)
     with ExitStack() as stack:
@@ -285,8 +320,8 @@ def publish(settings):
         require(version in (b"v1.4.0", b"1.4.0"))
         stage("CIPHER_VERIFY")
         with locked():
-            if os.path.lexists(dest):
-                encrypted(stack, name)
+            if part_exists(dest):
+                verify_existing(stack, name)
                 return
         stage("DISK_SPACE")
         require(shutil.disk_usage(OUT).free >= os.fstat(dump.fileno()).st_size * 2 + 512 * CHUNK)
@@ -296,7 +331,7 @@ def publish(settings):
                 sha = seal(latest, dump, side, tool, exe, recipient, output)
                 stage("PUBLISH")
                 with locked():
-                    require(not os.path.lexists(dest))
+                    require(not part_exists(dest))
                     write_atomic(OUT / (name + ".sha256"), f"{sha}  {name}\n".encode())
                     os.replace(tmp, dest)
                     info = os.fstat(output.fileno())
@@ -327,7 +362,7 @@ def encrypt(settings):
 
 
 def receipt(file):
-    if not os.path.lexists(file):
+    if not part_exists(file):
         return None
     row = json.loads(read(file, 2048))
     stamp(row["name"])
@@ -371,45 +406,68 @@ def newest_verified_ack(fallback):
     return best
 
 
-def update_pointer(record, created):
-    current = OUT / "offhost-receipt.json"
-    try:
-        info = current.lstat()
-    except FileNotFoundError:
-        info = None
-    if info is not None and stat.S_ISLNK(info.st_mode):
-        # Keep the link bytes as inert evidence before replacing just this
-        # directory entry. Never resolve the target or use it as an ACK.
-        link = os.readlink(os.fsencode(current))
-        fd, _ = tempfile.mkstemp(prefix="invalid-ack-link-", suffix=".bin", dir=OUT)
+def preserve_summary(path, info, kind):
+    # Called under locked(). Never read or chmod a link target. Only
+    # summaries are repairable, and immutable receipts are never changed.
+    require(info.st_uid == os.getuid() and info.st_nlink == 1)
+    prefix = f"invalid-{kind}-"
+    if stat.S_ISLNK(info.st_mode):
+        link = os.readlink(os.fsencode(path))
+        fd, _ = tempfile.mkstemp(prefix=prefix + "link-", suffix=".bin", dir=OUT)
         with os.fdopen(fd, "wb") as evidence:
             evidence.write(link)
             evidence.flush()
             os.fsync(evidence.fileno())
-        syncdir()
-    elif info is not None:
+    else:
+        require(stat.S_ISREG(info.st_mode))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
+            actual = os.fstat(fd)
+            require(identity(actual) == identity(info) and actual.st_nlink == 1 and
+                    stat.S_IMODE(actual.st_mode) in (0o600, 0o604, 0o640, 0o644))
+            if stat.S_IMODE(actual.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)  # Tighten permissions only on this pinned inode.
+                os.fsync(fd)
+            tmp, evidence = tempfile.mkstemp(prefix=prefix, suffix=".bin", dir=OUT)
+            os.close(tmp)
+            os.replace(path, evidence)
+        finally:
+            os.close(fd)
+    syncdir()
+
+
+def summary_info(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def update_pointer(record, created):
+    current = OUT / "offhost-receipt.json"
+    info = summary_info(current)
+    if info is not None:
+        try:
+            require(stat.S_ISREG(info.st_mode))
             prior = transfer_receipt(current)
             require(transfer_receipt(OUT / (prior["name"] + ".ack.json")) == prior)
             if stamp(prior["name"]) > stamp(record["name"]):
+                # A missing newer ciphertext is a storage fault. Keep the
+                # receipt visible to the observer, never report an older one.
+                if not part_exists(OUT / prior["name"]):
+                    sys.stderr.write("OFFHOST_CIPHER_MISSING\n")
+                    return
                 with ExitStack() as stack:
                     require(encrypted(stack, prior["name"])[1] == prior["sha256"])
         except TimeoutError:
             raise
         except (FileNotFoundError,) + BAD_ACK:
-            # Preserve exact bytes, including empty or oversized private files.
-            # Never move a symlink, directory, hard link or foreign-owned file.
-            with opened(current, sys.maxsize, empty=True):
-                fd, evidence = tempfile.mkstemp(prefix="invalid-ack-", suffix=".bin", dir=OUT)
-                os.close(fd)
-                os.replace(current, evidence)
-                syncdir()
+            preserve_summary(current, info, "ack")
         else:
             if stamp(prior["name"]) < stamp(record["name"]):
                 save(current, record)
             return
 
-    # Missing also covers interruption between quarantine and atomic publish.
     newest = newest_verified_ack(record)
     save(current, newest)
     if info is not None or not created or newest != record:
@@ -420,7 +478,7 @@ def acknowledge(name, expected):
     with ExitStack() as stack:
         require(SHA.fullmatch(expected) and encrypted(stack, name)[1] == expected)
     archive = OUT / (name + ".ack.json")
-    created = not os.path.lexists(archive)
+    created = not part_exists(archive)
     if created:
         save(archive, dict(name=name, sha256=expected, receivedAt=iso(), device=DEVICE))
     record = transfer_receipt(archive)
@@ -428,13 +486,13 @@ def acknowledge(name, expected):
     update_pointer(record, created)
 
 
-def drill(name, checksum, tables, passed, run):
+def drill_result(name, checksum, tables, passed, run):
     stamp(name)
     match = RUN.fullmatch(run)
     require(match and re.fullmatch(r"0|[1-9][0-9]{0,2}", tables) and passed in ("true", "false"))
     policy = Path(__file__).resolve().parents[1] / "deploy/offhost-policy.json"
     require(passed != "true" or int(tables) == json.loads(policy.read_text())["matchedTables"])
-    proof = receipt(OUT / (name + ".ack.json"))
+    proof = transfer_receipt(OUT / (name + ".ack.json"))
     # A run attests to the bytes on the Mac, even after the 72h transfer window.
     require(SHA.fullmatch(checksum) and proof and proof["name"] == name and proof["sha256"] == checksum)
     micros = int(match[1])
@@ -442,20 +500,64 @@ def drill(name, checksum, tables, passed, run):
     require(dt.datetime.fromisoformat(proof["receivedAt"].replace("Z", "+00:00")) <= when)
     require(micros <= time.time_ns() // 1000 + 60000000)
     verified = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return dict(proof, drillSha256=checksum, runId=run, verifiedAt=verified,
+                matchedTables=int(tables), passed=passed == "true")
+
+
+def verified_run(run):
+    row = receipt(OUT / ("drill-" + run + ".json"))
+    require(row and type(row["passed"]) is bool and type(row["matchedTables"]) is int)
+    result = drill_result(row["name"], row["drillSha256"], str(row["matchedTables"]),
+                          "true" if row["passed"] else "false", run)
+    received = dt.datetime.strptime(row["drillReceivedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    require(received.strftime("%Y-%m-%dT%H:%M:%SZ") == row["drillReceivedAt"] and
+            int(run[:16]) <= (received.timestamp() + 61) * 1e6 and received.timestamp() <= time.time() + 60)
+    require(row == dict(result, drillReceivedAt=row["drillReceivedAt"]))
+    return row
+
+
+def drill(name, checksum, tables, passed, run):
+    result = drill_result(name, checksum, tables, passed, run)
     archive = OUT / ("drill-" + run + ".json")
-    result = dict(proof, drillSha256=checksum, runId=run, verifiedAt=verified, matchedTables=int(tables), passed=passed == "true")
-    record = receipt(archive)
-    if record is None:
-        record = dict(result, drillReceivedAt=iso())
-        save(archive, record)
+    created = not part_exists(archive)
+    # Order by exercise time, including failed runs. An ambiguous time must
+    # be rejected before writing a second archive, regardless of list order.
+    runs = {run}
+    for filename in os.listdir(OUT):
+        candidate = filename[6:-5]
+        if filename.startswith("drill-") and filename.endswith(".json") and RUN.fullmatch(candidate):
+            runs.add(candidate)
+    latest = max(runs)
+    for candidate in runs:
+        if candidate[:16] == run[:16]:
+            require(candidate == run)
+        if candidate[:16] == latest[:16]:
+            require(candidate == latest)
+    if created:
+        save(archive, dict(result, drillReceivedAt=iso()))
+    record = verified_run(run)
     require(record == dict(result, drillReceivedAt=record["drillReceivedAt"]))
+    # An interrupted write can leave a valid but stale summary. Never skip
+    # a damaged latest run to make a failed exercise appear successful.
+    winner = record if latest == run else verified_run(latest)
     target = OUT / "offhost-drill.json"
-    prior = receipt(target)
-    # Ordering uses the time of the exercise, never the time of a transport retry.
-    if prior is None or prior["runId"][:16] < run[:16]:
-        save(target, record)
-    elif prior["runId"][:16] == run[:16]:
-        require(prior == record)
+    info = summary_info(target)
+    if info is not None:
+        try:
+            require(stat.S_ISREG(info.st_mode))
+            prior = receipt(target)
+            require(RUN.fullmatch(prior["runId"]) and prior == verified_run(prior["runId"]))
+        except TimeoutError:
+            raise
+        except (FileNotFoundError,) + BAD_ACK:
+            preserve_summary(target, info, "drill")
+        else:
+            if prior != winner:
+                save(target, winner)
+            return
+    save(target, winner)
+    if info is not None or not created or latest != run:
+        sys.stderr.write("OFFHOST_DRILL_RECOVERED\n")
 
 
 def serve(command):

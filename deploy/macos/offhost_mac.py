@@ -2,6 +2,7 @@
 import ctypes
 import secrets
 import signal
+import selectors
 import time
 import datetime as dt
 import fcntl
@@ -136,6 +137,49 @@ class IncompleteListing(Exception):
         self.rows = rows
 
 
+def ssh_diagnostics(argv, stream, limit, seconds):
+    # Drain stderr even when a banner exceeds stdout's file-size limit.
+    # Only retain exact, LF-terminated protocol lines. Ignore a long line
+    # until its delimiter, including fragments that straddle read boundaries.
+    deadline = time.monotonic() + seconds
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream,
+                             stderr=subprocess.PIPE, env=CLEAN, preexec_fn=limit)
+    flags = set()
+    clock = None
+    line = b""
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stderr, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError()
+                block = os.read(child.stderr.fileno(), 8192)
+                if not block:
+                    break
+                chunks = block.split(b"\n")
+                for i, part in enumerate(chunks):
+                    line += part[:65-len(line)]
+                    if i == len(chunks)-1:
+                        break
+                    if line in (b"OFFHOST_LIST_INCOMPLETE", b"OFFHOST_ACK_RECOVERED",
+                                b"OFFHOST_DRILL_RECOVERED", b"OFFHOST_CIPHER_MISSING"):
+                        flags.add(line)
+                    elif line.startswith(b"OFFHOST_UTC"):
+                        clock = (int(line[12:]) if clock is None and
+                                 re.fullmatch(rb"OFFHOST_UTC [1-9][0-9]{9}", line) else False)
+                    line = b""
+        rc = child.wait(timeout=max(0, deadline-time.monotonic()))
+        if rc:
+            raise subprocess.CalledProcessError(rc, argv)
+        return flags, None if line.startswith(b"OFFHOST_UTC") else clock
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stderr.close()
+
+
 def request(config, command, cap=1024, output=None, *, clock=False):
     host, port, user = config["host"], config["port"], config["user"]
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host) and
@@ -159,38 +203,34 @@ def request(config, command, cap=1024, output=None, *, clock=False):
 
     # No shell evaluation. A hostile response cannot exhaust RAM or fill the destination disk.
     stream = output if output is not None else tempfile.TemporaryFile(dir=ROOT)
-    warning = None
     try:
-        # RLIMIT_FSIZE also bounds this private diagnostic stream. Never echo SSH output.
-        if command == "list" or command.startswith("ack "):
-            warning = tempfile.TemporaryFile(dir=ROOT)
-        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream,
-                       stderr=warning if warning is not None else subprocess.DEVNULL,
-                       env=CLEAN, check=True, preexec_fn=limit, timeout=30 if clock else 600)
-        require(stream.tell() <= cap)
         if output is not None:
+            subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
+                           env=CLEAN, check=True, preexec_fn=limit, timeout=600)
+            require(stream.tell() <= cap)
             stream.flush()
             os.fsync(stream.fileno())
             return
+        flags, sample = ssh_diagnostics(argv, stream, limit, 30 if clock else 600)
         stream.seek(0)
         data = stream.read(cap+1)
-        if warning is not None:
-            warning.seek(0)
-            diagnostic = warning.read(cap+1).splitlines()
-            if command.startswith("ack "):
-                if data == b"OK\n" and b"OFFHOST_ACK_RECOVERED" in diagnostic:
-                    sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
-            elif b"OFFHOST_LIST_INCOMPLETE" in diagnostic:
+        require(len(data) <= cap)
+        if command == "list":
+            if b"OFFHOST_LIST_INCOMPLETE" in flags:
                 raise IncompleteListing(data)
             if clock:
-                # Never parse stdout or arbitrary SSH diagnostics as time.
-                samples = [line for line in diagnostic if line.startswith(b"OFFHOST_UTC")]
-                require(len(samples) == 1 and re.fullmatch(rb"OFFHOST_UTC [1-9][0-9]{9}", samples[0]))
-                return int(samples[0].split()[1])
+                require(type(sample) is int)
+                return sample
+        elif data == b"OK\n":
+            if command.startswith("ack "):
+                if b"OFFHOST_ACK_RECOVERED" in flags:
+                    sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
+                if b"OFFHOST_CIPHER_MISSING" in flags:
+                    sys.stderr.write("OFFHOST_CIPHER_MISSING\n")
+            elif command.startswith("ack-drill ") and b"OFFHOST_DRILL_RECOVERED" in flags:
+                sys.stderr.write("OFFHOST_DRILL_RECOVERED\n")
         return data
     finally:
-        if warning is not None:
-            warning.close()
         if output is None:
             stream.close()
 
@@ -254,7 +294,7 @@ def quota(config, entries):
             daily[day] = daily.get(day, 0) + 1
     extra = 0
     for name, (size, _) in entries.items():
-        if os.path.lexists(STORE / name) or os.path.lexists(STORE / (".quarantine-" + name)):
+        if os.path.lexists(STORE / name):
             continue
         day = instant(name)[0].date()
         daily[day] = daily.get(day, 0) + 1
@@ -288,7 +328,11 @@ def receive(config, name, size, checksum):
 
 def pull_one(config, name, size, checksum, reserve):
     stage("LOCAL_PAIR")
-    require(not os.path.lexists(STORE / (".quarantine-" + name)))
+    # A second copy is a new admission, including the daily limit.
+    # A pre-existing quarantine is never removed or used as a source.
+    evidence = STORE / (".quarantine-" + name)
+    if os.path.lexists(evidence):
+        private(evidence)
     if not os.path.lexists(STORE / name):
         quota(config, {name: (size, checksum)})
         if not reserve(size):
@@ -472,7 +516,6 @@ def retention(today, config):
 
 def bounded(argv, seconds=30, stdin=subprocess.DEVNULL, cap=4096):
     # Keep the pipe and the CLI bounded even if a restore prints without limit.
-    import selectors
     deadline = time.monotonic() + seconds
     child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              env=CLEAN, start_new_session=True)
@@ -680,7 +723,12 @@ def main():
                 count = pull(config, now)
             stage("CLOCK")
             current = dt.datetime.now(ICT)
-            require(abs((current-now).total_seconds() - (time.monotonic()-started)) <= 60)
+            drift = (current-now).total_seconds() - (time.monotonic()-started)
+            # A suspended Mac may stop its monotonic clock. Keep the same
+            # deletion veto and distinguish an ambiguous wake from bad UTC.
+            if drift > 60:
+                stage("WAKE_OR_CLOCK")
+            require(abs(drift) <= 60)
             retention(current.date(), config)
             stage("STAGING_CLEANUP")
             require(not incomplete)

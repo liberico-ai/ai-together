@@ -1,3 +1,4 @@
+import policy from '../deploy/offhost-policy.json';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync,mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
@@ -28,6 +29,16 @@ test.each([-1,0,1])('original UTC + 26h and last exercise + 35d, boundary delta 
   const status=delta>0?'error':'ok';
   expect(evaluateOffhost({...good,dumpAt:iso(hours+delta)},now).status).toBe(status);
   expect(evaluateOffhost({...good,drillAt:iso(days+delta)},now).status).toBe(status);
+});
+
+test('show distinct receipt, ciphertext and exercise faults without echoing input',()=>{
+  for (const [input,label] of [
+    [{invalid:true},'Lỗi biên nhận'],
+    [{shaMatch:false},'Bản mã hoặc SHA không khớp'],
+    [{drillPass:false},'Diễn tập chưa đạt'],
+  ] as const) {
+    expect(evaluateOffhost({...good,...input,detail:'private'},now)).toMatchObject({status:'error',label});
+  }
 });
 
 function snapshot(offhost:unknown) {
@@ -61,7 +72,7 @@ test('legacy and disabled retain V4 health, enabled but absent is unmeasured, fa
   expect(expired.overallStatus).toBe('error');
   const html=renderToStaticMarkup(<OpsStatusView initial={view} nowMs={now}/>);
   expect(html).toContain('Bản sao ngoài máy');
-  expect(html).toContain('Diễn tập 81 bảng');
+  expect(html).toContain('Diễn tập '+policy.matchedTables+' bảng');
   expect(html).not.toContain('pull-01');
 });
 
@@ -86,7 +97,7 @@ test('check pinned metadata without rereading ciphertext, verify receipt, omit n
     write('offhost-receipt.json',JSON.stringify(receipt));write(name+'.ack.json',JSON.stringify(receipt));
     expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('unmeasured');
     const runId=String(now*1000)+'-0123456789abcdef';
-    const drill={...receipt,drillSha256:sha256,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:81,passed:true};
+    const drill={...receipt,drillSha256:sha256,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:policy.matchedTables,passed:true};
     write('offhost-drill.json',JSON.stringify(drill));
     write('drill-'+runId+'.json',JSON.stringify(drill));
     const value=await observeOffhost(backup);
