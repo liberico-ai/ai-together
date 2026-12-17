@@ -15,7 +15,9 @@ export function evaluateOffhost(input:unknown,now:number):OffhostView {
   if (!input || typeof input!=='object') return bad;
   const r=input as Record<string,unknown>;
   if (r.enabled===false) return {...empty,status:'disabled',label:'Chưa bật'};
-  if (r.enabled!==true || r.invalid || r.shaMatch===false || r.drillPass===false) return bad;
+  if (r.enabled!==true || r.invalid) return bad;
+  if (r.shaMatch===false) return {...bad,label:'Bản mã hoặc SHA không khớp'};
+  if (r.drillPass===false) return {...bad,label:'Diễn tập chưa đạt'};
   const waiting={...empty,status:'unmeasured' as const,label:'Chưa đo'};
   if (r.dumpAt===undefined && r.receivedAt===undefined && r.drillAt===undefined) return waiting;
   const valid=(value:unknown):value is string=>typeof value==='string' &&

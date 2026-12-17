@@ -59,6 +59,15 @@ elif cmd.startswith("ack "):
         if mode!="noise": print("OFFHOST_ACK_RECOVERED\nOFFHOST_ACK_RECOVERED",file=sys.stderr)
         if mode=="bad-status": print("OK"); sys.exit(1)
         if mode=="bad-reply": print("BAD"); sys.exit(0)
+    if mode=="long":
+        for _ in range(300): sys.stderr.buffer.write(b"x"*4096)
+        sys.stderr.buffer.write(b"OFFHOST_ACK_RECOVERED\nOFFHOST_ACK_")
+        sys.stderr.buffer.flush()
+        sys.stderr.buffer.write(b"RECOVERED\n")
+    if mode=="partial-marker":
+        sys.stderr.buffer.write(b"OFFHOST_ACK_RECOVERED\rCONTINUED\nOFFHOST_ACK_RECOVERED")
+    if mode=="long-fake":
+        sys.stderr.buffer.write(b"abc"+b"x"*16381+b"OFFHOST_ACK_RECOVERED\n")
     if mode=="lost": sys.exit(1)
     print("OK")
 elif cmd.startswith("ack-drill "):
@@ -170,6 +179,51 @@ class Pull(unittest.TestCase):
             self.assertEqual(p.stdout,b"PULL_OK 1\n")
             self.assertEqual(p.stderr,expected)
             self.assertEqual(self.target.read_bytes(),self.data)
+
+    def test_exact_lf_marker_and_bounded_banner(self):
+        for mode,expected in [("partial-marker",b""),("long-fake",b""),("long",b"OFFHOST_ACK_RECOVERED\n")]:
+            with self.subTest(mode=mode):
+                (self.lab/"mode").write_text(mode)
+                p=self.command()
+                self.assertEqual(p.stdout,b"PULL_OK 1\n")
+                self.assertEqual(p.stderr,expected)
+                self.assertEqual(self.target.read_bytes(),self.data)
+
+    def test_quarantined_cipher_is_not_overwritten_by_retry(self):
+        self.command()
+        self.target.write_bytes(b"bad")
+        self.command(ok=False)
+        isolated=self.store/(".quarantine-"+self.name)/self.name
+        before=isolated.stat()
+        self.assertEqual(self.command().stdout,b"PULL_OK 1\n")
+        self.assertEqual(self.target.read_bytes(),self.data)
+        self.assertEqual(isolated.read_bytes(),b"bad")
+        self.assertEqual(isolated.stat().st_ino,before.st_ino)
+        self.assertEqual(self.calls.read_text().count("get "),2)
+
+    def test_quarantine_retry_cannot_skip_daily_limit(self):
+        self.command()
+        self.target.write_bytes(b"bad")
+        self.command(ok=False)
+        self.add_copy(self.name.replace(".dump.age","-01.dump.age"))
+        self.calls.write_text("")
+        self.assertEqual(self.command(ok=False).stderr,b"OFFHOST_CAPACITY\n")
+        self.assertFalse(self.target.exists())
+        self.assertNotIn("get ",self.calls.read_text())
+
+    def test_suspend_veto_preserves_saved_transfer(self):
+        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store), \
+                mock.patch.object(c.time,"monotonic",side_effect=[100,101]), \
+                mock.patch.object(c,"retention") as cleanup, \
+                mock.patch.object(c,"pull",return_value=1), \
+                mock.patch.object(sys,"argv",["fixture","pull"]):
+            real=dt.datetime
+            start=real.now(c.ICT)
+            with mock.patch.object(c.dt,"datetime") as now:
+                now.now.side_effect=[start,start+dt.timedelta(hours=2)]
+                with self.assertRaises(ValueError): c.main()
+            self.assertEqual(c.ERROR,"WAKE_OR_CLOCK")
+            cleanup.assert_not_called()
 
     def test_recovery_marker_cannot_validate_failed_ack(self):
         for mode in ("bad-reply","bad-status"):

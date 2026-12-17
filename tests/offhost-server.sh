@@ -317,6 +317,29 @@ with TemporaryDirectory() as folder:
     evidence=list(root.glob("invalid-ack-link-*.bin"))
     assert all(stat.S_ISREG(f.lstat().st_mode) and stat.S_IMODE(f.lstat().st_mode)==0o600 for f in evidence)
     assert sorted(f.read_bytes() for f in evidence)==sorted(links)
+    # A missing newer ciphertext must stay visible to the observer.
+    missing=root/fresh[0]
+    hidden=root/"hidden"
+    missing.rename(hidden)
+    err=io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(err):
+        api["serve"]("ack %s %s"%a)
+    assert err.getvalue()=="OFFHOST_CIPHER_MISSING\n" and ptr.read_bytes()==expected
+    hidden.rename(missing)
+    # Rename changed ctime. Only the publisher may bind the original bytes again.
+    with contextlib.ExitStack() as stack:
+        api["verify_existing"](stack,fresh[0])
+    # An alarm during an ACK retry cannot be swallowed as "file missing".
+    from unittest.mock import patch
+    original=Path.lstat
+    def alarm(path,*args,**kwargs):
+        if path==file(a): api["timeout"]()
+        return original(path,*args,**kwargs)
+    with patch.object(Path,"lstat",alarm):
+        try: ack(a)
+        except TimeoutError: pass
+        else: raise AssertionError("alarm swallowed")
+    assert api["identity"](file(a).stat())==before and file(a).read_bytes()==first
     # A summary hard link must still be refused without altering either entry.
     ptr.unlink()
     os.link(file(a),ptr)
@@ -371,4 +394,50 @@ encrypt
 test ! -f "$old"
 test ! -f "$old.sha256"
 test -f "$target" && test -f "$file"
+# An accidental future V4 filename must not censor the valid current pair.
+touch "$src/libetech-ai-os-20990101T000000Z.dump"
+touch "$target"
+deny serve "get $cipher"
+encrypt 2>/tmp/repin
+grep -qx OFFHOST_V4_TIMESTAMP_SKIPPED /tmp/repin
+grep -qx OFFHOST_CIPHER_REVERIFIED /tmp/repin
+test "$(serve "get $cipher" | sha256sum | cut -d' ' -f1)" = "$hash"
+cp "$target" /tmp/cipher-good
+printf x >> "$target"
+deny encrypt
+cp /tmp/cipher-good "$target"
+encrypt 2>/tmp/repin
+test "$(sha "$target")" = "$hash"
+cp "$receipt" /tmp/ack-good
+chmod 0644 "$receipt"
+test "$(serve "ack $cipher $hash" 2>/tmp/repair)" = OK
+grep -qx OFFHOST_ACK_RECOVERED /tmp/repair
+cmp "$receipt" /tmp/ack-good
+test "$(stat -c %a "$receipt")" = 600
+test "$(stat -c %a "$out"/invalid-ack-*.bin)" = 600
+cmp "$out"/invalid-ack-*.bin /tmp/ack-good
+
+printf '{' > "$drill"
+test "$(serve "ack-drill $cipher $hash 0 false $r1" 2>/tmp/repair)" = OK
+grep -qx OFFHOST_DRILL_RECOVERED /tmp/repair
+cmp "$drill" "$out/drill-$r3.json"
+test "$(cat "$out"/invalid-drill-*.bin)" = '{'
+unlink "$drill"
+ln -s /tmp/ack-good "$drill"
+r4=$(run_id)
+test "$(serve "ack-drill $cipher $hash 0 false $r4")" = OK
+test ! -L "$drill"
+cmp /tmp/ack-good "$receipt"
+cmp "$drill" "$out/drill-$r4.json"
+chmod 0644 "$drill"
+test "$(serve "ack-drill $cipher $hash 81 true $r3")" = OK
+cmp "$drill" "$out/drill-$r4.json"
+test "$(stat -c %a "$drill")" = 600
+other="${r4%-*}-fedcba9876543210"
+deny serve "ack-drill $cipher $hash 81 true $other"
+test ! -e "$out/drill-$other.json"
+printf 'null' > "$out/drill-$r4.json"
+deny serve "ack-drill $cipher $hash 81 true $r3"
+grep -q '"passed":false' "$drill"
+test "$(cat "$out/drill-$r4.json")" = null
 printf 'OFFHOST_SERVER_OK\n'
