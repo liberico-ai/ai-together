@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import runpy
+import sys
 import json
 import os
 import socket
@@ -55,7 +56,8 @@ def query(db, text):
 
 def independent_review(db):
     # Independent reference: only the explicitly seeded rows may be present. No runtime policy file.
-    rows = {"analytics.tech_source_tasks": 10, "public.projects": 2, "public.audit_events": 1,
+    rows = {"analytics.tech_source_tasks": 10, "public.projects": 6, "public.audit_events": 1,
+            "identity.users": 2, "identity.memberships": 5, "identity.events": 4,
             "public.services": 1, "public.work_items": 1}
     tables = query(db, """SELECT schemaname||'.'||tablename FROM pg_tables
         WHERE schemaname NOT IN ('pg_catalog','information_schema') AND tablename<>'schema_migrations'""").splitlines()
@@ -112,6 +114,15 @@ class Offhost(unittest.TestCase):
              *[arg for file in files for arg in ("-f", file)])
         query("postgres", "CREATE DATABASE source TEMPLATE fixture")
         query("source", FIXTURE)
+        # Reproduce the seeded internal workspace, catalog and a read-only Tech grant.
+        query("source", f"""INSERT INTO identity.users(tenant_id,username,name,role,password_hash)
+          VALUES ('{TENANT}','chairman','Synthetic A','manager','fixture'),
+                 ('{TENANT}','sample','Synthetic B','viewer',NULL)""")
+        for migration in ("008_platform_workspace.sql", "011_team_source_catalog.sql"):
+            call("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", "source",
+                 "-f", ROOT / "migrations" / migration)
+        query("source", f"""INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role)
+          SELECT tenant_id,id,'{POINTER}','viewer' FROM identity.users WHERE username='sample'""")
         cls.review = independent_review("source")
         cls.backup("source")
         cls.original = cls.archive.read_bytes()
@@ -123,12 +134,13 @@ class Offhost(unittest.TestCase):
              "-d", db, "-f", cls.archive, *extra, stderr=subprocess.DEVNULL)
         cls.side.write_text(f"{digest(cls.archive.read_bytes())}  {cls.archive.name}\n")
 
-    def worker(self, error=None, **change):
+    def worker(self, error=None, fault=None, **change):
         opts = dict(archive=self.archive, output_dir=self.output, recipient_file=self.pub,
                     snapshot_utc=STAMP, tenant=TENANT, review_sha256=self.review, recipient_sha256=self.pin)
         opts.update(change)
         old = set(self.output.iterdir())
-        p = subprocess.run([SCRIPT, *[a for k,v in opts.items() for a in ("--" + k.replace("_","-"), v)]],
+        cmd = [SCRIPT] if not fault else [sys.executable, "-IB", __file__, "--fault", fault]
+        p = subprocess.run([*cmd, *[a for k,v in opts.items() for a in ("--" + k.replace("_","-"), v)]],
                            env=dict(os.environ, LIBETECH_OFFHOST_PREPARE="1"), capture_output=True, timeout=180)
         self.assertFalse(list(Path("/tmp").glob("oq72-*")))
         if error:
@@ -202,6 +214,9 @@ class Offhost(unittest.TestCase):
         self.assertEqual("9", query("finalcheck",f"""SELECT count(*) FROM analytics.tech_source_tasks
             WHERE project_id='{POINTER}' AND source_note='' AND source_ref LIKE 'ref:%'"""))
         self.assertEqual("42", query("finalcheck","SELECT last_value FROM public.meeting_changes_seq_seq"))
+        self.assertEqual("1", query("finalcheck", "SELECT count(*) FROM projects WHERE bu='LibeTech'"))
+        self.assertEqual("manager,viewer", query("finalcheck", """SELECT string_agg(m.project_role,',' ORDER BY m.project_role)
+            FROM identity.memberships m JOIN projects p ON p.id=m.project_id WHERE p.bu='IBS HI'"""))
         self.assertEqual(self.review, independent_review("finalcheck"))
         print("PG16+age PASS tables=81 sequences=3 held=9->0 pointers=9 source=unchanged projection=equal",flush=True)
 
@@ -259,12 +274,22 @@ class Offhost(unittest.TestCase):
                     extra.replace(source)
                     self.assertEqual(fd.read(),self.original)
 
+    def test_changed_after_restore(self):
+        for fault in ("empty", "same_size", "wrong_dump", "replace_identical"):
+            with self.subTest(fault=fault):
+                self.worker("encryption", fault=fault)
+
     def test_tenant_and_content(self):
         self.worker("scope",tenant="10000000-0000-4000-8000-000000000002")
         self.worker("review",review_sha256="1"*64)
         cases = [
             ("nested", """INSERT INTO audit_events(tenant_id,project_id,work_id,actor_id,kind,payload) SELECT tenant_id,project_id,work_id,actor_id,kind,'{"layer":[{"text":"see private-fixture-7 here"}]}'::jsonb FROM audit_events""","scope"),
             ("unreviewed", """INSERT INTO audit_events(tenant_id,project_id,work_id,actor_id,kind,payload) SELECT tenant_id,project_id,work_id,actor_id,kind,'{"layer":[{"text":"other unclassified note"}]}'::jsonb FROM audit_events""","review"),
+            ("false_internal", f"UPDATE projects SET bu='LibeTech' WHERE id='{LOCAL}'", "scope"),
+            ("extra_permission", f"""UPDATE identity.memberships SET report_permissions=ARRAY['quality_review']
+                WHERE project_id='{POINTER}'""", "scope"),
+            ("nonmetadata", f"""INSERT INTO public.services(tenant_id,project_id,name,owner,repository,environment)
+                VALUES ('{TENANT}','{POINTER}','private','demo','demo','test')""","scope"),
             ("unknownbu", f"UPDATE projects SET bu='unknown' WHERE id='{LOCAL}'","scope"),
             ("mixed", """INSERT INTO projects(tenant_id,name,bu) VALUES(gen_random_uuid(),'extra','LBRC')""","scope"),
             ("sequence", "SELECT setval('public.meeting_changes_seq_seq',43,true)","review"),
@@ -288,5 +313,39 @@ class Offhost(unittest.TestCase):
         self.assertEqual(self.side.read_bytes(),self.original_side)
 
 
-if __name__ == "__main__":
+def simulate_fault(kind):
+    # Only the test driver has this seam. The worker has no environment toggle for faults.
+    mod = runpy.run_path(str(SCRIPT.with_suffix(".py")))
+    original = mod["prepare"]
+
+    def change(work, source, policy, args):
+        path, checked = original(work, source, policy, args)
+        if kind == "empty":
+            path.write_bytes(b"")
+        elif kind == "wrong_dump":
+            path.write_bytes(source.read_bytes())
+        elif kind == "same_size":
+            with path.open("r+b") as f:
+                f.write(b"ERROR")
+        elif kind == "replace_identical":
+            replacement = work / "duplicate"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        else:
+            raise ValueError("unknown fixture")
+        return path, checked
+
+    main = mod["main"]
+    main.__globals__["prepare"] = change
+    sys.argv = sys.argv[2:]
+    try:
+        main()
+    except Exception:
+        print(json.dumps({"ok":False, "stage":main.__globals__["STAGE"]}), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--fault"]:
+    simulate_fault(sys.argv[2])
+elif __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -23,6 +23,10 @@ The only intentionally empty table is `analytics.tech_source_notes_held`. It mus
 
 To calculate a reference digest on **already approved** data, use PG16 in UTC, UTF-8 and the same column types. For each table, take the lowercase SHA-256 of each row's `to_jsonb(t)::text` bytes. Sort these hex strings in C order, concatenate without delimiters and hash again. Include duplicate rows and use the hash of empty bytes for empty tables. Encode one line per table as `schema.name|count|digest`. Add sequence lines as `schema.name|last_value|true` or `schema.name|last_value|false`. Sort by object name only in C order. Join the 84 lines with LF, without a final LF, and hash the resulting bytes. The worker checks the approved digest before export and compares the full per-object summaries again after reload. It separately verifies the held table is empty after reload.
 
+The internal workspace is recognized only by the exact BU and name seeded by migration 008, in the selected tenant, without an IBS mapping. For IBS projects the metadata exception permits only approved viewer and manager bindings without additional report or document permissions, as in migration 011 and the catalog read grants. Business records still fail closed. All retained metadata is covered by the review digest.
+
+The validation restore, tar member and age input share a single immutable dump snapshot. The worker checks the on-disk file identity and digest again around sealing and verifies the archived member before passing the tar to age on stdin. Provide memory for the snapshot, tar buffer and the disposable database in tmpfs. Both source and export have a 512 MiB cap. An interrupted or memory-limited worker must not be treated as successful.
+
 ## Output and failure handling
 
 Only `<id>/<id>.age` and `<id>/<id>.age.sha256` become visible as a completed pair. The sidecar covers ciphertext. The encrypted tar contains exactly `manifest.json` and `liberico.dump`. The manifest binds the object, snapshot stamp, policy, release, restoration assets, table count, export size and SHA-256. No source filename or input checksum is placed in it.

@@ -13,8 +13,16 @@ DECLARE
 BEGIN
   IF NOT EXISTS (SELECT FROM public.projects WHERE tenant_id=allowed)
      OR EXISTS (SELECT FROM pg_largeobject_metadata)
-     OR EXISTS (SELECT FROM public.projects
-                WHERE upper(btrim(bu)) NOT IN ('LIBERICO','LIBERICO BU','LBRC','BTNET','XECA','IBS HI','IBS_HI'))
+     OR EXISTS (SELECT FROM public.projects p
+                WHERE NOT (p.bu='LibeTech' AND p.name='LibeTech AI OS · Nội bộ'
+                           AND NOT public.tech_source_project_is_ibs(p.tenant_id,p.id))
+                  AND upper(btrim(bu)) NOT IN ('LIBERICO','LIBERICO BU','LBRC','BTNET','XECA','IBS HI','IBS_HI'))
+     -- 011 creates internal access metadata. Restrict the exception to reviewed
+     -- tenant-scoped role bindings, without extra report/document permissions.
+     OR EXISTS (SELECT FROM identity.memberships m
+                WHERE public.tech_source_project_is_ibs(m.tenant_id,m.project_id)
+                  AND (m.project_role IS NULL OR m.project_role NOT IN ('viewer','manager')
+                       OR cardinality(m.report_permissions) <> 0))
      OR EXISTS (SELECT FROM analytics.tech_source_notes_held h
                 WHERE NOT public.tech_source_project_is_ibs(h.tenant_id,h.project_id))
      OR EXISTS (SELECT FROM analytics.tech_source_tasks t
@@ -36,7 +44,8 @@ BEGIN
 
     IF tab.ns='analytics' AND tab.tbl='tech_source_notes_held' THEN CONTINUE; END IF;
     -- IBS is pointer-only. Refuse ambiguous operational histories instead of silently losing them.
-    IF tab.scoped AND (tab.ns,tab.tbl) NOT IN (('analytics','tech_source_tasks'),('public','project_domain_mappings')) THEN
+    IF tab.scoped AND (tab.ns,tab.tbl) NOT IN (('analytics','tech_source_tasks'),('public','project_domain_mappings'),
+                                              ('identity','memberships')) THEN
       EXECUTE format('SELECT EXISTS (SELECT FROM %I.%I t WHERE public.tech_source_project_is_ibs(t.tenant_id,t.project_id))',
                      tab.ns,tab.tbl) INTO bad;
       IF bad THEN RAISE EXCEPTION 'unclassified project data'; END IF;

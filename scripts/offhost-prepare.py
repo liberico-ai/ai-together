@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import uuid
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -134,11 +135,22 @@ def plan(*args, data=b""):
     return run(sys.executable, "-IB", DEPLOY / "restore-plan.py", *args, data=data).decode().strip()
 
 
-def shape(path, policy):
+class Verified(NamedTuple):
+    payload: bytes
+    digest: str
+    identity: tuple
+    omitted: int
+
+
+def shape(path, policy, payload=None):
     tables = policy["tables"]
-    with path.open("rb") as stream:
-        require(stream.read(5) == b"PGDMP")
-    listing = run("pg_restore", "--list", path)
+    files = (path,) if payload is None else ()
+    if payload is None:
+        with path.open("rb") as stream:
+            require(stream.read(5) == b"PGDMP")
+    else:
+        require(payload.startswith(b"PGDMP"))
+    listing = run("pg_restore", "--list", *files, data=payload or b"")
     require(plan("--tables", "\n".join(tables), data=listing) == "post-023")
     records = [re.fullmatch(r"\d+;\s+\d+\s+\d+\s+(TABLE DATA|SEQUENCE SET) (\w+) (\w+) \S+", line)
                for line in listing.decode().splitlines() if line and not line.startswith(";")]
@@ -149,18 +161,19 @@ def shape(path, policy):
     # Compare exact COPY column lists with a fresh V4 dump from the pinned migrations.
     # A successful restore alone would silently default a missing nullable column.
     with tempfile.TemporaryFile(dir=path.parent) as stream:
-        run("pg_restore", "--data-only", "--file=-", path, output=stream)
+        run("pg_restore", "--data-only", "--file=-", *files, data=payload or b"", output=stream)
         stream.seek(0)
         headers = sorted(line for line in stream if line.startswith(b"COPY ") and line.endswith(b" FROM stdin;\n"))
     require(len(headers) == len(tables))
     return headers
 
 
-def restore(db, path, policy, expected):
-    require(shape(path, policy) == expected)
+def restore(db, path, policy, expected, payload=None):
+    require(shape(path, policy, payload) == expected)
     sql("postgres", "-c", f"CREATE DATABASE {db} TEMPLATE pristine")
     sql(db, "-f", DEPLOY / "pre-restore.sql")
-    run("pg_restore", *plan("--pg-restore-args").split(), "-w", "-d", db, path)
+    files = (path,) if payload is None else ()
+    run("pg_restore", *plan("--pg-restore-args").split(), "-w", "-d", db, *files, data=payload or b"")
     answer = json.loads(sql(db, "-c", "SET libetech.archive_kind = 'post-023'",
                             "-f", DEPLOY / "post-restore.sql"))
     require(answer["post_restore"] == "pass" and answer["archive_kind"] == "post-023"
@@ -208,12 +221,18 @@ def prepare(work, source, policy, args):
         export = work / "liberico.dump"
         dump("scoped", export)
         STAGE = "export-restore"
-        restore("reloaded", export, policy, expected)
+        # The exact immutable bytes restored here are the only bytes eligible for encryption.
+        with pinned(export, 512 << 20) as src:
+            identity = fingerprint(os.fstat(src.fileno()))
+            payload = src.read()
+            require(len(payload) == identity[2])
+        checked = Verified(payload, sha(payload), identity, removed)
+        restore("reloaded", export, policy, expected, checked.payload)
         require(sql("reloaded", "-c", f"SELECT count(*) FROM {HELD}") == "0")
         require(projection("reloaded", policy, args.tenant) == before)
         require(int(sql("original", "-c", f"SELECT count(*) FROM {HELD}")) == removed)
         STAGE = "cleanup"
-    return export, removed
+    return export, checked
 
 
 def sync(path):
@@ -224,24 +243,39 @@ def sync(path):
         os.close(fd)
 
 
-def seal(work, out, export, recipient, policy, args, reference):
+def check_export(export, checked):
+    with pinned(export, 512 << 20) as src:
+        require(fingerprint(os.fstat(src.fileno())) == checked.identity)
+        require(hashlib.file_digest(src, "sha256").hexdigest() == checked.digest)
+
+
+def seal(out, export, checked, recipient, policy, args, reference):
+    check_export(export, checked)
     manifest = {
         "id": reference, "snapshotUtc": args.snapshot_utc, "format": "V4/post-023",
         "policy": policy["version"], "policySha256": tree_hash([SCOPE, DEPLOY / "offhost-check.sql"]),
-        "tables": len(policy["tables"]), "sha256": file_sha(export), "bytes": export.stat().st_size,
+        "tables": len(policy["tables"]), "sha256": checked.digest, "bytes": len(checked.payload),
         "release": json.loads((ROOT / "package.json").read_bytes())["version"],
         "restoreSha256": tree_hash(MIGRATIONS + RESTORE),
     }
-    bundle = work / "local.tar"
-    with tarfile.open(bundle, "x", format=tarfile.USTAR_FORMAT) as tar:
-        for name, data in (("manifest.json", json.dumps(manifest, sort_keys=True).encode()), ("liberico.dump", None)):
-            member = tarfile.TarInfo(name)
-            member.mode = 0o600
-            member.size = len(data) if data is not None else manifest["bytes"]
-            with (io.BytesIO(data) if data is not None else export.open("rb")) as src:
-                tar.addfile(member, src)
+    # No pathname hand-off to tar or age. Check the actual archived member before sealing.
     encrypted = out / f"{reference}.age"
-    run("age", "-r", recipient, "-o", encrypted, bundle)
+    with io.BytesIO() as bundle:
+        with tarfile.open(fileobj=bundle, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for name, data in (("manifest.json", json.dumps(manifest, sort_keys=True).encode()),
+                               ("liberico.dump", checked.payload)):
+                member = tarfile.TarInfo(name)
+                member.mode = 0o600
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        bundle.seek(0)
+        with tarfile.open(fileobj=bundle, mode="r:") as tar:
+            member = tar.getmember("liberico.dump")
+            require(member.size == manifest["bytes"])
+            with tar.extractfile(member) as src:
+                require(hashlib.file_digest(src, "sha256").hexdigest() == checked.digest)
+        run("age", "-r", recipient, "-o", encrypted, data=bundle.getvalue())
+    check_export(export, checked)
     with encrypted.open("rb") as f:
         require(f.readline() == b"age-encryption.org/v1\n")
     os.chmod(encrypted, 0o600)
@@ -295,9 +329,11 @@ def main():
             work = Path(directory)
             STAGE = "inputs"
             source, digest, recipient = snapshot(args, work)
-            export, removed = prepare(work, source, policy, args)
+            export, checked = prepare(work, source, policy, args)
             STAGE = "encryption"
-            receipt = seal(work, staged, export, recipient, policy, args, reference)
+            receipt = seal(staged, export, checked, recipient, policy, args, reference)
+            removed = checked.omitted
+            del checked
             STAGE = "cleanup"
         require(not work.exists())
         STAGE = "publish-local"
