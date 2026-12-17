@@ -1,3 +1,4 @@
+import {evaluateOffhost,offhostAlerts,type OffhostView} from './offhost-status';
 import type { Database } from './db';
 import { AppError } from './errors';
 import type { HealthIntegrations } from './health-status';
@@ -148,6 +149,7 @@ export type RemindersCheckView = BaseCheckView & {
 };
 
 export type BackupCheckView = BaseCheckView & {
+  offhost?: OffhostView;
   lastBackupAt: string | null;
   archiveName: string | null;
   archiveSha256: string | null;
@@ -1375,7 +1377,9 @@ function evaluateBackup(row: ObservationRow | undefined, nowMs: number, t: OpsTh
     reasons.push('Trạng thái sao lưu không xác định — chưa đo.');
   }
 
+  const offhost = evaluateOffhost(p.offhost, nowMs);
   return {
+    offhost,
     effectiveStatus,
     label: statusLabel(effectiveStatus),
     observedAt: clk.createdAt,
@@ -1451,6 +1455,7 @@ export function evaluateOpsStatus(
     outbox.effectiveStatus,
     reminders.effectiveStatus,
     backup.effectiveStatus,
+    backup.offhost?.status ?? 'disabled',
   ];
   let overallStatus: OverallOpsStatus = 'unmeasured';
   if (statuses.includes('error')) overallStatus = 'error';
@@ -1472,6 +1477,7 @@ export function evaluateOpsStatus(
     ...outbox.reasons,
     ...reminders.reasons,
     ...backup.reasons,
+    ...offhostAlerts(backup.offhost),
   ];
 
   const overallLabel =

@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare the private pull at 09:45 ICT (disabled until approved)
+
+[Timer]
+OnCalendar=*-*-* 09:45:00 Asia/Ho_Chi_Minh
+Persistent=true
+AccuracySec=1m
+Unit=libetech-ai-os-offhost.service
+
+[Install]
+WantedBy=timers.target

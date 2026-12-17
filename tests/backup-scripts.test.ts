@@ -1008,7 +1008,7 @@ exit 0
     expect(runbook).toContain('BACKUP-ERR-LOCKED');
     expect(runbook).toContain('VERIFY-ERR-LOCKED');
     expect(runbook).toContain('VERIFY-ERR-DROP-TEMP-DB');
-    expect(runbook).toContain('khoá tự nhả khi tiến trình dừng');
+    expect(runbook).toContain('khoá tự nhả khi tiến trình và các tiến trình con đã thoát');
     expect(runbook).not.toContain('WARN-STALE-LOCK');
     expect(runbook).toContain("SELECT datname FROM pg_database WHERE datname LIKE 'libetech_verify_%'");
   });
