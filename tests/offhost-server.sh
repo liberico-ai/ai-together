@@ -119,6 +119,23 @@ test "$(stat -c %a "$out")" = 700
 hash=$(sha "$target")
 encrypt
 test "$(serve list)" = "$cipher $(stat -c %s "$target") $hash"
+# Simulate a crash after the ciphertext rename, before the metadata rename.
+unfinished="$out/$(basename "$cipher" .dump.age)-01.dump.age"
+cp "$target" "$unfinished"
+cp "$target.sha256" "$unfinished.sha256"
+for state in missing malformed wrong-type; do
+  case "$state" in
+    malformed) printf '{' > "$unfinished.meta.json" ;;
+    wrong-type) printf '{"sha256":false}' > "$unfinished.meta.json" ;;
+  esac
+  serve list >/tmp/list.out 2>/tmp/list.err
+  test "$(cat /tmp/list.out)" = "$cipher $(stat -c %s "$target") $hash"
+  grep -qx OFFHOST_LIST_INCOMPLETE /tmp/list.err
+  deny serve "get $(basename "$unfinished")"
+done
+unlink "$unfinished.meta.json"
+unlink "$unfinished.sha256"
+unlink "$unfinished"
 # Keep stdout blocked on a real pipe. The publisher/other SSH calls still acquire OUT.
 python3 -IB - "$out" "$cipher" <<'PY'
 import os,sys,fcntl,subprocess,signal
@@ -139,8 +156,8 @@ serve "get $cipher" >/tmp/copy
 (cd "$src"; sha256sum -c --status "$name.sha256")
 for cmd in '' 'ls' 'list ' 'list more' 'get ../a' 'get /etc/passwd' "get ../$cipher" "get $cipher " \
   "get  $cipher" "get $cipher.sha256" "get $name" "get $cipher; list" $'list\n' "get libetech-ai-os-20260230T000000Z.dump.age" \
-  "ack $cipher $(printf '%064d' 0)" "ack ../$cipher $hash" "ack $cipher BAD" "ack-drill $cipher 81 true" \
-  "ack libetech-ai-os-20200101T000000Z.dump.age $hash" "ack-drill $cipher 80 true"; do deny serve "$cmd"; done
+  "ack $cipher $(printf '%064d' 0)" "ack ../$cipher $hash" "ack $cipher BAD" "ack-drill $cipher $hash 81 true" \
+  "ack libetech-ai-os-20200101T000000Z.dump.age $hash" "ack-drill $cipher $hash 80 true"; do deny serve "$cmd"; done
 cp "$target" /tmp/saved
 unlink "$target"
 ln -s /tmp/saved "$target"
@@ -163,23 +180,32 @@ test "$(stat -c %a "$receipt")" = 600
 ino=$(stat -c %i "$receipt")
 test "$(serve "ack $cipher $hash")" = OK
 test "$(stat -c %i "$receipt")" = "$ino"
-deny serve "ack-drill $cipher 80 true"
-deny serve "ack-drill $cipher +81 true"
+deny serve "ack-drill $cipher $hash 80 true"
+deny serve "ack-drill $cipher $hash +81 true"
 run_id() { printf '%s-%s' "$(date +%s%6N)" 0123456789abcdef; }
 r1=$(run_id)
-deny serve "ack-drill $cipher 80 true $r1"
-test "$(serve "ack-drill $cipher 0 false $r1")" = OK
+# Equal name, different exercise digest, legacy message and malformed digest all fail closed.
+deny serve "ack-drill $cipher $(printf '%064d' 0) 81 true $r1"
+deny serve "ack-drill $cipher 81 true $r1"
+deny serve "ack-drill $cipher BAD 0 false $r1"
+test ! -e "$out/drill-$r1.json"
+test ! -e "$out/offhost-drill.json"
+deny serve "ack-drill $cipher $hash 80 true $r1"
+test "$(serve "ack-drill $cipher $hash 0 false $r1")" = OK
 r2=$(run_id)
-test "$(serve "ack-drill $cipher 81 true $r2")" = OK
+test "$(serve "ack-drill $cipher $hash 81 true $r2")" = OK
 drill="$out/offhost-drill.json"
 cp "$drill" /tmp/original
+grep -q "\"drillSha256\":\"$hash\"" "$drill"
+deny serve "ack-drill $cipher $(printf '%064d' 0) 81 true $r2"
+cmp "$drill" /tmp/original
 sleep 1
-test "$(serve "ack-drill $cipher 81 true $r2")" = OK
-test "$(serve "ack-drill $cipher 0 false $r1")" = OK
-deny serve "ack-drill $cipher 0 false $r2"
+test "$(serve "ack-drill $cipher $hash 81 true $r2")" = OK
+test "$(serve "ack-drill $cipher $hash 0 false $r1")" = OK
+deny serve "ack-drill $cipher $hash 0 false $r2"
 cmp "$drill" /tmp/original
 r3=$(run_id)
-test "$(serve "ack-drill $cipher 81 true $r3")" = OK
+test "$(serve "ack-drill $cipher $hash 81 true $r3")" = OK
 test "$(stat -c %a "$drill")" = 600
 grep -q "$r3" "$drill"
 cmp "$drill" "$out/drill-$r3.json"

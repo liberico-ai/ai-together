@@ -9,7 +9,7 @@ const receipt=z.strictObject({
   name:z.string().regex(archive),sha256:z.string().regex(/^[a-f0-9]{64}$/),
   device:z.literal('pull-01'),receivedAt:z.string().datetime(),
 });
-const drill=receipt.extend({runId:z.string().regex(/^[1-9]\d{15}-[a-f0-9]{16}$/),drillReceivedAt:z.string().datetime(),verifiedAt:z.string().datetime(),matchedTables:z.number().int().nonnegative(),passed:z.boolean()});
+const drill=receipt.extend({drillSha256:z.string().regex(/^[a-f0-9]{64}$/),runId:z.string().regex(/^[1-9]\d{15}-[a-f0-9]{16}$/),drillReceivedAt:z.string().datetime(),verifiedAt:z.string().datetime(),matchedTables:z.number().int().nonnegative(),passed:z.boolean()});
 
 async function checked(file:string,cap:number) {
   const dir=path.dirname(file);
@@ -71,17 +71,19 @@ async function collect(backupDir?:string) {
       JSON.stringify(drill.parse(await read('drill-'+d.runId+'.json')))===JSON.stringify(d) &&
       Math.floor(Number(d.runId.slice(0,16))/1000)===Date.parse(d.verifiedAt) &&
       Date.parse(d.verifiedAt)<=Date.parse(d.drillReceivedAt)+61000 &&
-      d.name===matching.name && d.sha256===matching.sha256 && d.receivedAt===matching.receivedAt &&
+      d.name===matching.name && d.drillSha256===d.sha256 && d.sha256===matching.sha256 && d.receivedAt===matching.receivedAt &&
       Date.parse(d.verifiedAt)>=Date.parse(d.receivedAt)};
   } catch {return {enabled:true,invalid:true};}
 }
 
 // Off-host evidence has its own short budget inside the shared collector's 45 seconds.
-export async function observeOffhost(backupDir?:string) {
+export async function observeOffhost(backupDir?:string,deadlineMs=performance.now()+1500) {
+  const remaining=Math.min(1500,deadlineMs-performance.now());
+  if (remaining<=0) return {enabled:true,invalid:true};
   let timer:ReturnType<typeof setTimeout>|undefined;
   try {
     return await Promise.race([collect(backupDir),new Promise<{enabled:true,invalid:true}>(resolve=>{
-      timer=setTimeout(()=>resolve({enabled:true,invalid:true}),1500);
+      timer=setTimeout(()=>resolve({enabled:true,invalid:true}),remaining);
     })]);
   } finally {clearTimeout(timer);}
 }

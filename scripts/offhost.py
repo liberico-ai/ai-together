@@ -337,21 +337,22 @@ def acknowledge(name, expected):
         require(record == prior)
 
 
-def drill(name, tables, passed, run):
+def drill(name, checksum, tables, passed, run):
     stamp(name)
     match = RUN.fullmatch(run)
     require(match and re.fullmatch(r"0|[1-9][0-9]{0,2}", tables) and passed in ("true", "false"))
     policy = Path(__file__).resolve().parents[1] / "deploy/offhost-policy.json"
     require(passed != "true" or int(tables) == json.loads(policy.read_text())["matchedTables"])
     proof = receipt(OUT / (name + ".ack.json"))
-    require(proof and proof["name"] == name)
+    # A run attests to the bytes on the Mac, even after the 72h transfer window.
+    require(SHA.fullmatch(checksum) and proof and proof["name"] == name and proof["sha256"] == checksum)
     micros = int(match[1])
     when = dt.datetime.fromtimestamp(micros / 1e6, dt.timezone.utc)
     require(dt.datetime.fromisoformat(proof["receivedAt"].replace("Z", "+00:00")) <= when)
     require(micros <= time.time_ns() // 1000 + 60000000)
     verified = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     archive = OUT / ("drill-" + run + ".json")
-    result = dict(proof, runId=run, verifiedAt=verified, matchedTables=int(tables), passed=passed == "true")
+    result = dict(proof, drillSha256=checksum, runId=run, verifiedAt=verified, matchedTables=int(tables), passed=passed == "true")
     record = receipt(archive)
     if record is None:
         record = dict(result, drillReceivedAt=iso())
@@ -380,18 +381,32 @@ def serve(command):
     with locked():
         if command == "list":
             lines = []
+            incomplete = False
             for name in sorted(os.listdir(OUT)):
-                if NAME.fullmatch(name) and time.time() - stamp(name)[0] <= TTL:
-                    require(len(lines) < 32)
+                if not NAME.fullmatch(name):
+                    continue
+                try:
+                    if time.time() - stamp(name)[0] > TTL:
+                        continue
                     with ExitStack() as stack:
                         _, sha, size = encrypted(stack, name)
-                        lines.append(f"{name} {size} {sha}\n")
+                except TimeoutError:
+                    raise  # Never swallow the command-wide alarm.
+                except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                    incomplete = True
+                    continue
+                require(len(lines) < 32)
+                lines.append(f"{name} {size} {sha}\n")
+            if incomplete:
+                stage("LIST_INCOMPLETE")
+                require(lines)
+                sys.stderr.write("OFFHOST_LIST_INCOMPLETE\n")
             response = "".join(lines)
         elif len(tokens) == 3 and tokens[0] == "ack":
             stage("ACK")
             acknowledge(*tokens[1:])
             response = "OK\n"
-        elif len(tokens) == 5 and tokens[0] == "ack-drill":
+        elif len(tokens) == 6 and tokens[0] == "ack-drill":
             stage("DRILL_RECEIPT")
             drill(*tokens[1:])
             response = "OK\n"

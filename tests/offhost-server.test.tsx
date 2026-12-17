@@ -5,7 +5,14 @@ import {realpathSync,lstatSync,unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {expect,test} from 'vitest';
+import {expect,test,vi} from 'vitest';
+import {collectOpsObservations} from '../src/server/ops-observer';
+import {lstat} from 'node:fs/promises';
+
+vi.mock('node:fs/promises',async importOriginal=>{
+  const real=await importOriginal<typeof import('node:fs/promises')>();
+  return {...real,lstat:vi.fn(real.lstat)};
+});
 import {evaluateOffhost} from '../src/server/offhost-status';
 import {observeOffhost} from '../src/server/offhost-observer';
 import {deriveClientOpsStatus,OpsStatusView} from '../src/components/ops-status';
@@ -78,16 +85,53 @@ test('check pinned metadata without rereading ciphertext, verify receipt, omit n
     write('offhost-receipt.json',JSON.stringify(receipt));write(name+'.ack.json',JSON.stringify(receipt));
     expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('unmeasured');
     const runId=String(now*1000)+'-0123456789abcdef';
-    const drill={...receipt,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:81,passed:true};
+    const drill={...receipt,drillSha256:sha256,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:81,passed:true};
     write('offhost-drill.json',JSON.stringify(drill));
     write('drill-'+runId+'.json',JSON.stringify(drill));
     const value=await observeOffhost(backup);
     expect(snapshot(value).backup.offhost?.status).toBe('ok');
     for(const sensitive of [sha256,name,root,receipt.device]) expect(JSON.stringify(value)).not.toContain(sensitive);
+    for (const drillSha256 of [undefined,'0'.repeat(64)]) {
+      const invalid=JSON.stringify({...drill,drillSha256});
+      write('offhost-drill.json',invalid);
+      write('drill-'+runId+'.json',invalid);
+      expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('error');
+    }
+    write('offhost-drill.json',JSON.stringify(drill));
+    write('drill-'+runId+'.json',JSON.stringify(drill));
     unlinkSync(join(out,name));write(name,'edit');
     expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('error');
   } finally {rmSync(root,{recursive:true,force:true});}
 });
+
+test.each([0,39_800,44_000])('offhost shares the 45s unit deadline after %i ms of startup',async elapsed=>{
+  vi.useFakeTimers();
+  const stat=vi.mocked(lstat);
+  stat.mockClear();
+  if (elapsed<40_000) stat.mockImplementationOnce(()=>new Promise(()=>{}));
+  try {
+    const start=performance.now();
+    const slow=elapsed===0 ? 44_000 : 0;
+    let first=true;
+    const run=collectOpsObservations({
+      gatewayUnit:'fixture.service',outboxUnit:'fixture',remindersUnit:'fixture',
+      backupDir:'/fixture/backups',pluginScanDirs:[],
+    },{
+      collectionDeadlineMs:start+40_000-elapsed,
+      readSystemdUnit:async()=>{
+        if(first && slow) await new Promise(resolve=>setTimeout(resolve,slow));
+        first=false;
+        return null;
+      },
+    });
+    expect(stat.mock.calls.some(([file])=>file==='/fixture/config/backup.env')).toBe(elapsed<40_000);
+    await vi.advanceTimersByTimeAsync(slow || Math.max(0,40_000-elapsed));
+    const rows=await run;
+    expect(rows.find(r=>r.kind==='backup')?.payload.offhost).toEqual({enabled:true,invalid:true});
+    expect(rows.length).toBeGreaterThan(1);
+    expect(performance.now()-start+elapsed).toBeLessThan(45_000);
+  } finally { stat.mockReset();vi.useRealTimers(); }
+},3000);
 
 const bins=process.env.OQ72_TEST_AGE_BIN;
 test('bash with isolated age and forced-command fixtures',()=>{

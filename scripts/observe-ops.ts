@@ -18,7 +18,9 @@ async function main(): Promise<void> {
   if (!dryRun && process.env.LIBETECH_DEMO === '1') {
     throw new Error('OPS observer refuses to run with LIBETECH_DEMO=1.');
   }
-  const observations = await collectOpsObservations(config);
+  // performance.now() counts from Node startup, including module loading.
+  // Keep the last 5s of TimeoutStartSec=45 free of optional collection.
+  const observations = await collectOpsObservations(config, { collectionDeadlineMs: 45_000 - 5_000 });
   const statuses = Object.fromEntries(observations.map(o => [`${o.kind}:${o.targetKey}`, o.status]));
 
   if (dryRun) {

@@ -77,6 +77,8 @@ export type OpsCollectorConfig = {
 };
 
 export type OpsCollectorDeps = {
+  /** Monotonic cutoff for optional evidence, excluding the PostgreSQL write reserve. */
+  collectionDeadlineMs?: number;
   now?: () => Date;
   hostname?: () => string;
   readSystemdUnit?: (unitName: string) => Promise<SystemdUnitInfo | null>;
@@ -1174,6 +1176,10 @@ export async function collectOpsObservations(
   config: OpsCollectorConfig,
   deps: OpsCollectorDeps = {},
 ): Promise<ObservationInput[]> {
+  // Start alongside the existing checks. A slow off-host read costs at most the
+  // unused part of its budget, never another 1.5s after a slow V4 hash.
+  const deadline = deps.collectionDeadlineMs ?? performance.now() + 40_000;
+  const offhost = observeOffhost(config.backupDir, deadline);
   const now = (deps.now ?? (() => new Date()))();
   const observedAt = now.toISOString();
   const rawHost = (deps.hostname ?? (() => os.hostname()))().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 128) || 'unknown-host';
@@ -2036,7 +2042,7 @@ export async function collectOpsObservations(
     targetKey: 'libetech-ai-os-postgres',
     status: bk.status,
     summary: bk.summary,
-    payload: {...bk.payload, offhost: await observeOffhost(config.backupDir)},
+    payload: {...bk.payload, offhost: await offhost},
   });
 
   for (const item of out) assertNoSecretsInObservation(item);
