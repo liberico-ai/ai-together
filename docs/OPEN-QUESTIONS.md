@@ -1393,7 +1393,7 @@ Các sai khác ghi nhận khi đối chiếu trực tiếp mã nguồn `NousRese
 
 Các giới hạn phạm vi và điểm cần Chairman quyết định sau lát V4 (GIAO VIỆC 11). Ghi nối cuối tệp để giữ nguyên số dòng các mục trước.
 
-- **OQ-72 — Đã chọn A, còn mở để nghiệm thu bản sao ngoài máy.**
+- **OQ-72 — Đã chọn A, còn mở để nghiệm thu bản sao ngoài máy (off-host).**
   - **Quyết định 17/12/2026.** Mac mini do Chairman kiểm soát kéo bản mã bằng khóa SSH riêng. Máy chủ mã hóa nguyên dump V4, không lọc bảng. Bao gồm chữ đã che trong `analytics.tech_source_notes_held`. Khóa giải mã do Chairman giữ ngoại tuyến. Nếu chuyển sang cloud hay đổi phạm vi kiểm soát phải mở lại quyết định dữ liệu.
   - **Trạng thái.** Hai phần A1 và A2 đang kiểm mã bằng dữ liệu giả. Cờ mặc định tắt. Chưa chứng minh triển khai hoặc tự chạy trên hai máy. V4 giữ nguyên lịch và 7 bản. Xem [runbook §9–12](RUNBOOK-BACKUP.md#9--oq-72-a--phạm-vi-và-chuẩn-bị-ngoại-tuyến).
   - **Điều kiện đóng.** Hai lượt tự kéo liên tiếp đúng hạn có ack cho hai dump khác nhau, diễn tập trên Mac mini đạt 81 bảng và hết CSDL tạm, thẻ /ops/status hiển thị đúng cả xanh và đỏ. BoM Tech đối chiếu, Chairman chốt.
