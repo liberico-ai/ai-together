@@ -29,7 +29,11 @@ for option in ("StrictHostKeyChecking=yes","IdentitiesOnly=yes","IdentityAgent=n
 assert sys.argv[-2]=="lab@invalid.test" and "SSH_AUTH_SOCK" not in os.environ
 with (base/"calls").open("a") as calls: print(cmd,file=calls)
 mode=(base/"mode").read_text()
+if mode.startswith("first-"):
+    first=(base/"listing").read_text().split()[0]
+    mode=mode[6:] if first in cmd.split() else "normal"
 if cmd=="list":
+    if mode=="partial": print("OFFHOST_LIST_INCOMPLETE",file=sys.stderr)
     sys.stdout.buffer.write((base/"listing").read_bytes())
 elif cmd.startswith("get "):
     raw=(base/"payload").read_bytes()
@@ -47,6 +51,7 @@ elif cmd.startswith("ack "):
     print("OK")
 elif cmd.startswith("ack-drill "):
     local=json.loads((base/"offhost-drill.json").read_text())
+    assert cmd.split()[2]==local["sha256"] and len(cmd.split())==6
     assert str(local["passed"]).lower()==cmd.split()[-2] and local["runId"]==cmd.split()[-1]
     print("OK")
 else: sys.exit(2)
@@ -123,6 +128,48 @@ class Pull(unittest.TestCase):
             self.assertEqual(list(self.store.iterdir()),[])
         self.assertNotIn("ack ",self.calls.read_text())
 
+    def two_entries(self,mode,stage):
+        older=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=12)).strftime("libetech-ai-os-%Y%m%dT%H%M%SZ.dump.age")
+        (self.lab/"listing").write_text(self.listing.replace(self.name,older)+self.listing)
+        (self.lab/"mode").write_text("first-"+mode)
+        p=self.command(ok=False)
+        self.assertEqual(p.stderr,("OFFHOST_"+stage+"\n").encode())
+        self.assertNotIn(b"PULL_OK",p.stdout)
+        self.assertEqual(self.target.read_bytes(),self.data)
+        calls=self.calls.read_text().splitlines()
+        self.assertEqual(calls[-1],"ack "+self.name+" "+self.sha)
+        self.assertIn("get "+older,calls)
+        self.assertEqual("ack "+older+" "+self.sha in calls,mode=="lost")
+        self.assertFalse(list(self.store.glob(".incoming-*")))
+
+    def test_get_failure_continues(self):
+        self.two_entries("interrupt","GET")
+
+    def test_checksum_failure_continues_without_bad_ack(self):
+        self.two_entries("corrupt","CHECKSUM")
+
+    def test_ack_failure_continues(self):
+        self.two_entries("lost","ACK")
+
+    def test_incomplete_server_list_still_pulls_valid_rows(self):
+        (self.lab/"mode").write_text("partial")
+        p=self.command(ok=False)
+        self.assertEqual(p.stderr,b"OFFHOST_LIST_INCOMPLETE\n")
+        self.assertIn("ack "+self.name,self.calls.read_text())
+        self.assertEqual(self.target.read_bytes(),self.data)
+
+    def test_daily_limit_does_not_block_other_day(self):
+        yesterday=(dt.datetime.now(c.ICT)-dt.timedelta(days=1)).astimezone(dt.timezone.utc)
+        base=yesterday.strftime("libetech-ai-os-%Y%m%dT%H%M%SZ")
+        for suffix in ("-01","-02"):
+            self.add_copy(base+suffix+".dump.age")
+        excess=base+"-03.dump.age"
+        (self.lab/"listing").write_text(self.listing.replace(self.name,excess)+self.listing)
+        p=self.command(ok=False)
+        self.assertEqual(p.stderr,b"OFFHOST_CAPACITY\n")
+        self.assertNotIn(excess,self.calls.read_text())
+        self.assertIn("ack "+self.name,self.calls.read_text())
+
     def test_recheck_existing(self):
         self.command()
         self.calls.write_text("")
@@ -187,7 +234,7 @@ class Pull(unittest.TestCase):
     def test_failed_drill(self):
         self.command()
         self.command("drill",self.name,"/not-an-identity",ok=False)
-        self.assertIn("ack-drill "+self.name+" 0 false ",self.calls.read_text())
+        self.assertIn("ack-drill "+self.name+" "+self.sha+" 0 false ",self.calls.read_text())
         self.assertFalse(json.loads((self.lab/"offhost-drill.json").read_text())["passed"])
 
     def test_drill_receipt_written_first(self):
@@ -196,7 +243,7 @@ class Pull(unittest.TestCase):
             def record(config,cmd):
                 saved=json.loads((self.lab/"offhost-drill.json").read_text())
                 self.assertEqual((saved["matchedTables"],saved["passed"]),(81,True))
-                self.assertEqual(cmd,"ack-drill "+self.name+" 81 true "+saved["runId"])
+                self.assertEqual(cmd,"ack-drill "+self.name+" "+self.sha+" 81 true "+saved["runId"])
                 return b"OK\n"
             reply.side_effect=record
             c.drill({},self.name,Path("placeholder"))
@@ -235,6 +282,42 @@ class Pull(unittest.TestCase):
             self.assertTrue(b.exists())
             self.assertFalse(a.exists())
             self.assertEqual(len(list((self.lab/"drills").glob("*.json"))),3)
+
+    def test_backlog_progress_and_monthly_protection(self):
+        monthly=self.add_copy("libetech-ai-os-20010101T000000Z.dump.age")
+        with mock.patch.object(c,"ROOT",self.lab):
+            c.record_drill(monthly.name,self.sha,True)
+        expired=[self.add_copy(f"libetech-ai-os-200102{day:02d}T000000Z.dump.age") for day in range(2,20)]
+        for remaining in (10,2,0):
+            self.command()
+            self.assertTrue(monthly.exists() and self.target.exists())
+            self.assertEqual(sum(item.exists() for item in expired),remaining)
+            self.assertTrue(all(not d.exists() for d in expired[:len(expired)-remaining]))
+
+    def test_future_copy_stops_even_small_cleanup(self):
+        old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
+        self.add_copy("libetech-ai-os-20990101T000000Z.dump.age")
+        self.assertEqual(self.command("retention",ok=False).stderr,b"OFFHOST_CLOCK\n")
+        self.assertTrue(old.exists())
+
+    def test_clock_jump_stops_cleanup(self):
+        old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
+        self.add_copy(self.name)
+        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store), \
+                mock.patch.object(c.time,"monotonic",side_effect=[10,200]), \
+                mock.patch.object(sys,"argv",["fixture","retention"]):
+            with self.assertRaises(ValueError):
+                c.main()
+            self.assertEqual(c.ERROR,"CLOCK")
+            self.assertTrue(old.exists())
+
+    def test_retry_rejects_malformed_digest_without_sending(self):
+        with mock.patch.object(c,"ROOT",self.lab), mock.patch.object(c,"request") as sent:
+            row=c.record_drill(self.name,self.sha,True)
+            for value in ["",self.sha.upper(),self.sha+" extra",self.sha+"\n"]:
+                with self.assertRaises(ValueError):
+                    c.report({},dict(row,sha256=value))
+            sent.assert_not_called()
 
     def test_resume_after_partial_delete_and_partial_download(self):
         for stage in (".incoming-cut",".deleting-cut"):

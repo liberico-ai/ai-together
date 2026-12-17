@@ -475,13 +475,19 @@ tail -n 5 "$R/logs/pull.log" "$R/logs/pull.err"
 
 ```bash
 # Máy chủ
-python3 - "$B/backups-offhost" <<'PY'
-import json,sys,re
+python3 -IB - "$B/backups-offhost" "$latest" <<'PY'
+import datetime as dt, json,sys,re
 from pathlib import Path
 d=Path(sys.argv[1])
 a=json.loads((d/'offhost-receipt.json').read_text())
 n=a['name']
-assert re.fullmatch(r'libetech-ai-os-\d{8}T\d{6}Z(?:-\d\d)?\.dump\.age',n)
+assert n==sys.argv[2]
+match=re.fullmatch(r'libetech-ai-os-(\d{8}T\d{6}Z)(?:-(?:0[1-9]|[1-9]\d))?\.dump\.age',n)
+assert match and re.fullmatch('[a-f0-9]{64}',a['sha256'])
+captured=dt.datetime.strptime(match[1],'%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
+received=dt.datetime.fromisoformat(a['receivedAt'].replace('Z','+00:00'))
+now=dt.datetime.now(dt.timezone.utc)
+assert captured<=received<=now and now-captured<=dt.timedelta(hours=26)
 assert a==json.loads((d/(n+'.ack.json')).read_text())
 assert a['sha256']==json.loads((d/(n+'.meta.json')).read_text())['sha256']
 print(n,a['sha256'],a['receivedAt'])
@@ -490,8 +496,8 @@ PY
 
 ```bash
 # Mac mini
-read -rp 'Tên bản mã từ ACK? ' NAME
-read -rp 'SHA-256 bản mã từ ACK? ' EXPECTED
+read -rp 'Tên bản mã từ ACK? ' NAME </dev/tty
+read -rp 'SHA-256 bản mã từ ACK? ' EXPECTED </dev/tty
 python3 -IB - "$R" "$NAME" "$EXPECTED" <<'PY'
 import sys,runpy
 from pathlib import Path
@@ -532,7 +538,7 @@ from pathlib import Path
 d=Path(sys.argv[1])
 r=json.loads((d/'offhost-drill.json').read_text())
 assert r==json.loads((d/('drill-'+r['runId']+'.json')).read_text())
-assert r['passed'] and r['sha256']==json.loads((d/(r['name']+'.ack.json')).read_text())['sha256']
+assert r['passed'] and r['drillSha256']==r['sha256']==json.loads((d/(r['name']+'.ack.json')).read_text())['sha256']
 print(r['runId'],r['matchedTables'],r['verifiedAt'],r['drillReceivedAt'])
 PY
 ```
@@ -541,7 +547,7 @@ Trên `/ops/status`, V4 giữ màu riêng. Dòng ngoài máy hiện «Chưa bậ
 
 ## 12 · Giới hạn, sự cố và thu hồi
 
-1. **Mac mini.** Đọc hai log và dung lượng trước mọi can thiệp. Chỉ tự xử lý khi đích, vân tay và dung lượng đúng. Danh sách tối đa 32 mục, 540 MiB mỗi bản, 2.160 MiB tổng khai báo. Mỗi ngày dữ liệu Việt Nam tối đa hai bản, kể cả lượt trước và bản cô lập. Mac kiểm trần toàn kho và mức dự trữ trước khi tải. `OFFHOST_CAPACITY` buộc dừng, không xóa bản cũ lấy chỗ. `OFFHOST_LOCAL_PAIR` báo mục hỏng hoặc xung đột. Kiểm `.quarantine-*`, giữ nguyên bằng chứng. Lượt mới vẫn xử lý mục khác. `OFFHOST_CLOCK_OR_BACKLOG` chặn hơn tám mục hết hạn cùng lúc. Kiểm đồng hồ và tồn đọng trước khi dọn.
+1. **Mac mini.** Đọc hai log và dung lượng trước mọi can thiệp. Chỉ tự xử lý khi đích, vân tay và dung lượng đúng. Danh sách tối đa 32 mục, 540 MiB mỗi bản, 2.160 MiB tổng khai báo. Mỗi ngày dữ liệu Việt Nam tối đa hai bản, kể cả lượt trước và bản cô lập. Mac kiểm trần toàn kho và mức dự trữ trước khi tải. `OFFHOST_CAPACITY` buộc dừng, không xóa bản cũ lấy chỗ. `OFFHOST_LOCAL_PAIR` báo mục hỏng hoặc xung đột. Kiểm `.quarantine-*`, giữ nguyên bằng chứng. Lượt mới vẫn xử lý mục khác. `OFFHOST_CLOCK` dừng dọn khi có ngày tương lai hoặc đồng hồ nhảy quá 60 giây trong lượt. Kiểm đồng bộ giờ trước khi thử lại. Mỗi lượt dọn tối đa tám bản đủ điều kiện, cũ nhất trước, giữ bản gần nhất và bản tháng gần nhất đã diễn tập đạt. Nếu còn tồn, để lượt sau tính lại và dọn tiếp.
 
 ```bash
 R="$HOME/.libetech-pull"
@@ -554,7 +560,7 @@ find "$R/archives" -maxdepth 1 -name '.quarantine-*' -print
 
 Mac dọn các thư mục `.incoming-*` hoặc `.deleting-*` dở khi giữ khóa riêng. Sau khi kéo, Mac áp dụng hợp của 30 ngày, 8 Chủ nhật, ngày 1 trong 12 tháng và bản mới nhất. Giữ điểm ngày 1 đã diễn tập đạt gần nhất tới khi có điểm tháng mới hơn cũng đã kiểm đạt. Bản hỏng được cô lập. Máy chủ không có lệnh xóa trên Mac. Không lấy ngày ACK làm ngày dump.
 
-2. **Máy chủ và Mac mini.** Khi `OFFHOST_LIST`, `GET`, `CHECKSUM`, `ACK`, kiểm tuyến, vân tay đã duyệt, quyền 0600/0700 và biên nhận. Máy chủ chỉ nhận bốn dạng `list`, `get NAME`, `ack NAME SHA256`, `ack-drill NAME COUNT true|false RUN_ID`. Hết 72 giờ máy chủ từ chối truyền, dọn khi bộ xuất chạy. `OFFHOST_PRUNE_INCOMPLETE` cần kiểm tồn dư riêng. Đĩa đầy có thể ảnh hưởng V4. Lỡ hạn thì ghi nhận khoảng trống, không sửa đồng hồ. Khi chỉ mất ACK kéo, chờ lần tự kéo kiểm lại. Nếu `OFFHOST_DRILL_ACK`, dùng **đúng ID đã lưu** sau khi đối chiếu với Chairman. Phải thấy `RETRY_OK` và giữ nguyên thời điểm diễn tập trên máy chủ.
+2. **Máy chủ và Mac mini.** `OFFHOST_LIST_INCOMPLETE` báo máy chủ bỏ qua bản thiếu hoặc hỏng. Kiểm tình trạng xuất bản và metadata tại máy chủ, giữ nguyên bằng chứng. Mac xử lý tiếp các bản hợp lệ khi có lỗi từng mục, ghi ACK sau khi kiểm đĩa, báo mã lỗi đầu tiên khi kết thúc và bỏ qua dọn khi lượt kéo lỗi. Khi `OFFHOST_LIST`, `GET`, `CHECKSUM`, `ACK`, kiểm tuyến, vân tay đã duyệt, quyền 0600/0700 và biên nhận. Máy chủ chỉ nhận bốn dạng `list`, `get NAME`, `ack NAME SHA256`, `ack-drill NAME SHA256 COUNT true|false RUN_ID`. Chỉ dùng hai đầu cùng giao thức vòng 3. SHA lấy từ biên nhận lúc diễn tập. Máy chủ so với ACK tải trước khi ghi, từ chối thiếu hoặc lệch SHA. Không dùng lại biên nhận máy chủ thiếu trường `drillSha256` để nghiệm thu. Hết 72 giờ máy chủ từ chối truyền, dọn khi bộ xuất chạy. `OFFHOST_PRUNE_INCOMPLETE` cần kiểm tồn dư riêng. Đĩa đầy có thể ảnh hưởng V4. Lỡ hạn thì ghi nhận khoảng trống, không sửa đồng hồ. Khi chỉ mất ACK kéo, chờ lần tự kéo kiểm lại. Nếu `OFFHOST_DRILL_ACK`, dùng **đúng ID đã lưu** sau khi đối chiếu với Chairman. Phải thấy `RETRY_OK` và giữ nguyên thời điểm diễn tập trên máy chủ.
 
 ```bash
 # Mac mini

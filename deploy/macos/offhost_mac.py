@@ -127,6 +127,14 @@ def pair(name, expected=None, size=None):
     return checksum
 
 
+class IncompleteListing(Exception):
+    """The server omitted damaged entries. Only complete rows may be processed."""
+
+    def __init__(self, rows):
+        super().__init__("LIST_INCOMPLETE")
+        self.rows = rows
+
+
 def request(config, command, cap=1024, output=None):
     host, port, user = config["host"], config["port"], config["user"]
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host) and
@@ -150,8 +158,13 @@ def request(config, command, cap=1024, output=None):
 
     # No shell evaluation. A hostile response cannot exhaust RAM or fill the destination disk.
     stream = output if output is not None else tempfile.TemporaryFile(dir=ROOT)
+    warning = None
     try:
-        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
+        # RLIMIT_FSIZE also bounds this private diagnostic stream. Never echo SSH output.
+        if command == "list":
+            warning = tempfile.TemporaryFile(dir=ROOT)
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream,
+                       stderr=warning if warning is not None else subprocess.DEVNULL,
                        env=CLEAN, check=True, preexec_fn=limit, timeout=600)
         require(stream.tell() <= cap)
         if output is not None:
@@ -159,8 +172,15 @@ def request(config, command, cap=1024, output=None):
             os.fsync(stream.fileno())
             return
         stream.seek(0)
-        return stream.read(cap+1)
+        data = stream.read(cap+1)
+        if warning is not None:
+            warning.seek(0)
+            if b"OFFHOST_LIST_INCOMPLETE" in warning.read(cap+1).splitlines():
+                raise IncompleteListing(data)
+        return data
     finally:
+        if warning is not None:
+            warning.close()
         if output is None:
             stream.close()
 
@@ -240,12 +260,12 @@ def isolate(name):
         exclusive_move(target, STORE / (".quarantine-" + name))
 
 
-def receive(config, remote, name, size, checksum):
+def receive(config, name, size, checksum):
     incoming = Path(tempfile.mkdtemp(prefix=".incoming-", dir=STORE))
     try:
         stage("GET")
         with (incoming / name).open("xb") as dest:
-            request(config, "get " + remote, size, dest)
+            request(config, "get " + name, size, dest)
         stage("CHECKSUM")
         check_cipher(incoming / name, checksum, size)
         write(incoming / (name + ".sha256"), sidecar(name, checksum))
@@ -257,47 +277,52 @@ def receive(config, remote, name, size, checksum):
             shutil.rmtree(incoming)
 
 
+def pull_one(config, name, size, checksum):
+    stage("LOCAL_PAIR")
+    require(not os.path.lexists(STORE / (".quarantine-" + name)))
+    if not os.path.lexists(STORE / name):
+        quota(config, {name: (size, checksum)})
+        receive(config, name, size, checksum)
+    stage("LOCAL_PAIR")
+    try:
+        actual = pair(name)
+    except (ValueError, OSError):
+        isolate(name)
+        raise
+    # Remote metadata cannot authorize replacing a good local copy.
+    require(actual == checksum and (STORE / name / name).stat().st_size == size)
+    stage("ACK")
+    require(request(config, "ack " + name + " " + checksum) == b"OK\n")
+
+
 def pull(config, now):
     stage("LIST")
+    first_error = None
     # launchd can coalesce missed wake events before networking is ready.
     for attempt in range(3):
         try:
             response = request(config, "list", 8192)
+            break
+        except IncompleteListing as exc:
+            response = exc.rows
+            first_error = "LIST_INCOMPLETE"
             break
         except subprocess.CalledProcessError as exc:
             if exc.returncode != 255 or attempt == 2:
                 raise
             time.sleep(30)
     entries = listing(response, max(now, dt.datetime.now(ICT)))
-    quota(config, entries)
-    bad = False
+    # Check store-wide invariants up front and charge individual arrivals only.
+    # A failed download consumes no slot. A lost ACK leaves a verified copy for retry.
+    quota(config, {})
     for remote in sorted(entries, key=instant):
-        name = local_name(remote)
-        size, checksum = entries[remote]
-        if os.path.lexists(STORE / (".quarantine-" + name)):
-            bad = True
-            continue
-        if not os.path.lexists(STORE / name):
-            quota(config, {name: (size, checksum)})
-            receive(config, remote, name, size, checksum)
-        stage("LOCAL_PAIR")
         try:
-            actual = pair(name)
-        except (ValueError, OSError):
-            bad = True
-            try:
-                isolate(name)
-            except OSError:
-                pass
-            continue
-        # A changed remote listing is never a reason to quarantine a valid local copy.
-        if actual != checksum or (STORE / name / name).stat().st_size != size:
-            bad = True
-            continue
-        stage("ACK")
-        require(request(config, "ack " + remote + " " + checksum) == b"OK\n")
-    stage("LOCAL_PAIR")
-    require(not bad)
+            pull_one(config, local_name(remote), *entries[remote])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            first_error = first_error or ERROR
+    if first_error:
+        stage(first_error)
+        raise ValueError()
     return len(entries)
 
 
@@ -355,7 +380,9 @@ def retention(today):
             except OSError:
                 pass
     # Never use a missing, corrupt or future replacement to expire a known good restore point.
-    require(not failed and all(instant(n)[0].date() <= today for n in valid))
+    require(not failed)
+    stage("CLOCK")
+    require(all(instant(n)[0].date() <= today for n in valid))
     if not valid:
         return
     keep = {max(valid, key=instant)}
@@ -363,10 +390,10 @@ def retention(today):
     if verified:
         keep.add(max(verified, key=instant))
     expired = [n for n in valid if n not in keep and not protected(instant(n)[0].date(), today)]
-    stage("CLOCK_OR_BACKLOG")
-    require(len(expired) <= 8)
+    # A long offline period is not evidence of a bad clock. Make bounded
+    # progress under run.lock and recompute the protected set each time.
     stage("RETENTION")
-    for name in expired:
+    for name in sorted(expired, key=instant)[:8]:
         tomb = STORE / (".deleting-" + secrets.token_hex(12))
         exclusive_move(STORE / name, tomb)
         shutil.rmtree(tomb)
@@ -542,7 +569,9 @@ def report(config, row):
     require(re.fullmatch(r"[1-9][0-9]{15}-[a-f0-9]{16}", row["runId"]) and type(row["passed"]) is bool)
     name = local_name(row["name"])
     require(row["matchedTables"] == (table_count() if row["passed"] else 0))
-    ack = f'ack-drill {name} {row["matchedTables"]} {str(row["passed"]).lower()} {row["runId"]}'
+    checksum = row["sha256"]
+    require(isinstance(checksum, str) and SHA.fullmatch(checksum))
+    ack = f'ack-drill {name} {checksum} {row["matchedTables"]} {str(row["passed"]).lower()} {row["runId"]}'
     require(request(config, ack) == b"OK\n")
 
 
@@ -573,12 +602,16 @@ def main():
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode) and os.fstat(fd).st_nlink == 1)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
         now = dt.datetime.now(ICT)
         if sys.argv[1:] in (["pull"], ["retention"]):
             incomplete = sweep()
             if sys.argv[1:] == ["pull"]:
                 count = pull(config, now)
-            retention(now.date())
+            stage("CLOCK")
+            current = dt.datetime.now(ICT)
+            require(abs((current-now).total_seconds() - (time.monotonic()-started)) <= 60)
+            retention(current.date())
             stage("STAGING_CLEANUP")
             require(not incomplete)
             if sys.argv[1:] == ["pull"]:
