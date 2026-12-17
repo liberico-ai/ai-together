@@ -1,7 +1,7 @@
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
-import {realpathSync} from 'node:fs';
+import {realpathSync,lstatSync,unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {renderToStaticMarkup} from 'react-dom/server';
@@ -37,23 +37,34 @@ test('legacy and disabled retain V4 health, enabled but absent is unmeasured, fa
   expect(snapshot({enabled:true}).backup.offhost?.label).toBe('Chưa đo');
   for (const invalid of [{invalid:true},{shaMatch:false},{drillPass:false},{receivedAt:iso(-61000)},
     {dumpAt:iso(hours+1)},{drillAt:iso(days+1)}]) {
-    expect(snapshot({...good,...invalid}).backup.effectiveStatus).toBe('error');
+    const server=snapshot({...good,...invalid});
+    for (const result of [server,deriveClientOpsStatus(server,now+1)]) {
+      expect(result.backup.effectiveStatus).toBe('ok');
+      expect(result.backup.offhost?.status).toBe('error');
+      expect(result.overallStatus).toBe('error');
+      expect(result.alerts.some(v=>v.includes('Bản sao ngoài máy'))).toBe(true);
+    }
   }
   const view=snapshot({...good,dumpAt:iso(hours)});
   expect(view.backup.effectiveStatus).toBe('ok');
-  expect(deriveClientOpsStatus(view,now+1).backup.effectiveStatus).toBe('error');
+  const expired=deriveClientOpsStatus(view,now+1);
+  expect(expired.backup.effectiveStatus).toBe('ok');
+  expect(expired.backup.offhost?.status).toBe('error');
+  expect(expired.overallStatus).toBe('error');
   const html=renderToStaticMarkup(<OpsStatusView initial={view} nowMs={now}/>);
   expect(html).toContain('Bản sao ngoài máy');
   expect(html).toContain('Diễn tập 81 bảng');
   expect(html).not.toContain('pull-01');
 });
 
-test('compute SHA from bytes, verify receipt, omit names and paths from observer projection',async()=>{
+test('check pinned metadata without rereading ciphertext, verify receipt, omit names and paths from observer projection',async()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'offhost-ops-')));
   const backup=join(root,'backups'),out=join(root,'backups-offhost');
   const write=(name:string,data:string)=>writeFileSync(join(out,name),data,{mode:0o600});
   try {
     mkdirSync(join(root,'config'),{mode:0o700});
+    expect(await observeOffhost(backup)).toEqual({enabled:false});
+    writeFileSync(join(root,'config','backup.env'),'LIBETECH_OFFHOST_ENABLED= "0"  \n',{mode:0o600});
     expect(await observeOffhost(backup)).toEqual({enabled:false});
     writeFileSync(join(root,'config','backup.env'),'LIBETECH_OFFHOST_ENABLED=1\n',{mode:0o600});
     mkdirSync(out,{mode:0o700});
@@ -62,21 +73,28 @@ test('compute SHA from bytes, verify receipt, omit names and paths from observer
     const sha256=createHash('sha256').update('fake').digest('hex');
     const receipt={name,sha256,device:'pull-01',receivedAt:iso()};
     write(name,'fake');write(name+'.sha256',sha256+'  '+name+'\n');
+    const st=lstatSync(join(out,name),{bigint:true});
+    write(name+'.meta.json',JSON.stringify({name,sha256,bytes:4,identity:[st.dev,st.ino,st.mtimeNs,st.ctimeNs].join(':')}));
     write('offhost-receipt.json',JSON.stringify(receipt));write(name+'.ack.json',JSON.stringify(receipt));
-    expect(snapshot(await observeOffhost(backup)).backup.effectiveStatus).toBe('unmeasured');
-    write('offhost-drill.json',JSON.stringify({...receipt,verifiedAt:iso(),matchedTables:81,passed:true}));
+    expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('unmeasured');
+    const runId=String(now*1000)+'-0123456789abcdef';
+    const drill={...receipt,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:81,passed:true};
+    write('offhost-drill.json',JSON.stringify(drill));
+    write('drill-'+runId+'.json',JSON.stringify(drill));
     const value=await observeOffhost(backup);
-    expect(snapshot(value).backup.effectiveStatus).toBe('ok');
+    expect(snapshot(value).backup.offhost?.status).toBe('ok');
     for(const sensitive of [sha256,name,root,receipt.device]) expect(JSON.stringify(value)).not.toContain(sensitive);
-    write(name,'edit');
-    expect(snapshot(await observeOffhost(backup)).backup.effectiveStatus).toBe('error');
+    unlinkSync(join(out,name));write(name,'edit');
+    expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('error');
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 
 const bins=process.env.OQ72_TEST_AGE_BIN;
-test.skipIf(!bins)('bash with isolated age and forced-command fixtures',()=>{
+test('bash with isolated age and forced-command fixtures',()=>{
+  expect(bins,'OQ72_TEST_AGE_BIN is mandatory for A1 acceptance').toBeTruthy();
   const args=['run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL',
     '--security-opt=no-new-privileges','--user=postgres','--tmpfs','/tmp:rw,exec,nosuid,mode=1777,size=900m',
+    '-v',resolve('deploy/offhost-policy.json')+':/app/deploy/offhost-policy.json:ro',
     '-v',resolve('scripts')+':/app/scripts:ro','-v',resolve('tests/offhost-server.sh')+':/test.sh:ro',
     '-v',resolve(bins!)+':/tools:ro','--entrypoint','/bin/bash',
     process.env.OQ72_TEST_IMAGE || 'libetech-oq72-pr1:isolated','/test.sh'];

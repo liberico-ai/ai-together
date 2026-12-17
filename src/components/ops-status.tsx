@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Clock3, Database, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { BaseCheckView, EffectiveStatus, OpsStatusSnapshot, OverallOpsStatus, PluginProfileView } from '../server/ops-status';
-import { expireOffhost } from '../server/offhost-status';
+import { expireOffhost, offhostAlerts } from '../server/offhost-status';
 import { api } from './api';
 
 export const OPS_REFRESH_TIMEOUT_MS = 15_000;
@@ -100,12 +100,11 @@ export function deriveClientOpsStatus(
   const outbox = expireCheck(snapshot.outbox, elapsedSec, forceReason, forceLabel);
   const reminders = expireCheck(snapshot.reminders, elapsedSec, forceReason, forceLabel);
   let backup = expireCheck(snapshot.backup, elapsedSec, forceReason, forceLabel);
-  if (!backup.stale && backup.offhost) {
-    const offhost = expireOffhost(backup.offhost, nowMs);
-    if (offhost.status === 'error' && backup.effectiveStatus !== 'error') {
-      backup = {...backup, offhost, effectiveStatus:'error', label:'Lỗi',
-        reasons:[...backup.reasons, 'Bản sao ngoài máy · ' + offhost.label]};
-    } else backup = {...backup,offhost};
+  if (backup.offhost) {
+    const offhost:typeof backup.offhost = backup.stale && backup.offhost.status!=='disabled'
+      ? {...backup.offhost,status:'unmeasured',label:'Chưa đo',expiresAt:null}
+      : expireOffhost(backup.offhost,nowMs);
+    backup = {...backup,offhost};
   }
   const profiles: PluginProfileView[] = snapshot.plugins.profiles.map(p =>
     expireCheck(p, elapsedSec, forceReason, forceLabel),
@@ -143,6 +142,7 @@ export function deriveClientOpsStatus(
     outbox.effectiveStatus,
     reminders.effectiveStatus,
     backup.effectiveStatus,
+    backup.offhost?.status ?? 'disabled',
   ];
 
   let overallStatus: OverallOpsStatus = 'unmeasured';
@@ -182,7 +182,7 @@ export function deriveClientOpsStatus(
     ? [forceReason!]
     : snapshotExpired
       ? [forceReason!]
-      : [...gateway.reasons, ...plugins.reasons, ...outbox.reasons, ...reminders.reasons, ...backup.reasons];
+      : [...gateway.reasons, ...plugins.reasons, ...outbox.reasons, ...reminders.reasons, ...backup.reasons, ...offhostAlerts(backup.offhost)];
 
   return {
     ...snapshot,

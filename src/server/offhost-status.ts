@@ -1,3 +1,4 @@
+import policy from '../../deploy/offhost-policy.json';
 // Pure projection shared by server and client. The clock is the original V4 UTC capture.
 export type OffhostView={
   status:'disabled'|'unmeasured'|'ok'|'error';
@@ -25,11 +26,16 @@ export function evaluateOffhost(input:unknown,now:number):OffhostView {
   if (r.drillAt===undefined && r.drillPass===undefined)
     return expireOffhost({...waiting,dumpAt,expiresAt:until},now);
   if (!valid(r.drillAt) || r.drillPass!==true) return bad;
-  return expireOffhost({dumpAt,drillAt:r.drillAt,status:'ok',label:'Đã nhận · Diễn tập 81 bảng',
+  return expireOffhost({dumpAt,drillAt:r.drillAt,status:'ok',label:'Đã nhận · Diễn tập '+policy.matchedTables+' bảng',
     expiresAt:Math.min(until,Date.parse(r.drillAt)+35*86400000)},now);
 }
 
 export function expireOffhost(value:OffhostView,now:number):OffhostView {
   return value.expiresAt!==null && now>value.expiresAt
     ? {...value,status:'error',label:'Quá hạn sao lưu hoặc diễn tập'}:value;
+}
+
+export function offhostAlerts(value?:OffhostView):string[] {
+  return value && (value.status==='error'||value.status==='unmeasured')
+    ? ['Bản sao ngoài máy · '+value.label] : [];
 }

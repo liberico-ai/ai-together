@@ -13,6 +13,7 @@ for dirname in ['src','migrations','scripts','deploy','bot-plugin','tests','data
 for name in ['package.json','package-lock.json','next.config.ts','tsconfig.json','next-env.d.ts','vitest.config.ts','AGENTS.md','README.md','.gitignore']:
     if (root/name).is_file():files.append(root/name)
 files.append(root/'docs/LBRC014-RECONCILIATION-20261108.json')
+files.append(root/'docs/OQ-72-SERVER.md')
 hashes={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
 manifest={'version':version,'createdAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'kind':'source-tree-digest-not-git-commit','treeSha256':hashlib.sha256(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'files':hashes}
 out=Path(f'/private/tmp/libetech-ai-os-{version}-{datetime.datetime.now(datetime.timezone.utc):%Y%m%d}.tar.gz')

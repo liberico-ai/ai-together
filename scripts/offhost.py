@@ -1,4 +1,6 @@
 """Option A only. Encrypt the entire V4 dump. No cloud, database or SSH client."""
+from contextlib import contextmanager, ExitStack
+import signal
 import datetime as dt
 import fcntl
 import hashlib
@@ -83,7 +85,9 @@ def configuration():
         if line.startswith("LIBETECH_OFFHOST_"):
             key, value = line.split("=", 1)
             require(key not in settings)
-            settings[key] = value
+            settings[key] = value.strip()
+            if re.fullmatch(r"""(["'])[01]\1""", settings[key]):
+                settings[key] = settings[key][1]
     require(settings.get("LIBETECH_OFFHOST_ENABLED") == "1")
     return settings
 
@@ -97,7 +101,7 @@ def syncdir():
 
 
 def write_atomic(target, data):
-    fd, tmp = tempfile.mkstemp(dir=OUT)
+    fd, tmp = tempfile.mkstemp(prefix=".offhost-", dir=OUT)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -109,70 +113,202 @@ def write_atomic(target, data):
         Path(tmp).unlink(missing_ok=True)
 
 
-def checked_pair(root, name):
-    raw = read(root / name, LIMIT)
-    sha = digest(raw)
-    require(read(root / (name + ".sha256"), 256) == f"{sha}  {name}\n".encode())
-    return raw, sha
+
+CHUNK = 1024**2
+RUN = re.compile(r"([1-9][0-9]{15})-[0-9a-f]{16}")
 
 
-def encrypted(name):
-    captured, _ = stamp(name)
-    require(time.time() - captured <= TTL)
-    raw, sha = checked_pair(OUT, name)
-    require(raw.startswith(b"age-encryption.org/v1\n"))
-    return raw, sha
+def stage(code):
+    global ERROR
+    ERROR = ("OFFHOST_" + code + "\n").encode()
+
+
+@contextmanager
+def locked():
+    # Serialize only opens and metadata changes. In-flight reads own a pinned fd.
+    fd = os.open(OUT, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def save(file, value):
+    write_atomic(file, (json.dumps(value, separators=(",", ":")) + "\n").encode())
+
+
+def stream_hash(stream, limit, sink=None):
+    hasher = hashlib.sha256()
+    size = 0
+    for block in iter(lambda: stream.read(CHUNK), b""):
+        size += len(block)
+        require(size <= limit)
+        hasher.update(block)
+        if sink:
+            sink.write(block)
+    require(size == os.fstat(stream.fileno()).st_size)
+    return hasher.hexdigest()
+
+
+def identity(st):
+    return ":".join(map(str, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)))
+
+
+def encrypted(stack, name):
+    require(time.time() - stamp(name)[0] <= TTL)
+    stream = stack.enter_context(opened(OUT / name, LIMIT))
+    info = os.fstat(stream.fileno())
+    meta = json.loads(read(OUT / (name + ".meta.json"), 1024))
+    sha = meta["sha256"]
+    require(SHA.fullmatch(sha) and meta == dict(name=name, bytes=info.st_size, sha256=sha, identity=identity(info)))
+    require(read(OUT / (name + ".sha256"), 256) == f"{sha}  {name}\n".encode())
+    return stream, sha, info.st_size
 
 
 def prune():
-    for item in OUT.iterdir():
-        if NAME.fullmatch(item.name) and time.time() - stamp(item.name)[0] > TTL:
-            side = OUT / (item.name + ".sha256")
-            with opened(item, LIMIT), opened(side, 256):
-                item.unlink()
-                side.unlink()
+    # A failed cleanup is observable, but is never a veto on a fresh V4 pair.
+    failed = False
+    names = set()
+    for path in OUT.iterdir():
+        try:
+            if path.name.startswith(".offhost-") or re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                with opened(path, LIMIT, empty=True):
+                    path.unlink()
+                continue
+            name = path.name.removesuffix(".sha256").removesuffix(".meta.json")
+            if NAME.fullmatch(name):
+                names.add(name)
+        except (OSError, ValueError):
+            failed = True
+    for name in names:
+        try:
+            parts = [OUT / (name + suffix) for suffix in ("", ".sha256", ".meta.json")]
+            expired = time.time() - stamp(name)[0] > TTL
+            if not expired and all(os.path.lexists(p) for p in parts):
+                continue
+            if not expired:
+                failed = True
+            for path in parts:
+                if os.path.lexists(path):
+                    with opened(path, LIMIT, empty=True):
+                        path.unlink()
+        except (OSError, ValueError):
+            failed = True
     syncdir()
+    return failed
 
 
-def encrypt(settings):
-    directory(BACKUPS)
-    prune()
+def pin_v4(stack):
+    stage("V4_LOCK")
     with opened(BACKUPS / ".backup.lock", 4096, empty=True) as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        names = [p.name for p in BACKUPS.iterdir() if NAME.fullmatch(p.name + ".age")]
-        latest = max(names, key=lambda n: stamp(n + ".age"))
+        for attempt in range(3):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 2:
+                    raise
+                time.sleep(300)
+        stage("V4_PAIR")
+        latest = max((p.name for p in BACKUPS.iterdir() if NAME.fullmatch(p.name + ".age")),
+                     key=lambda n: stamp(n + ".age"))
+        require(time.time() - stamp(latest + ".age")[0] <= TTL)
+        dump = stack.enter_context(opened(BACKUPS / latest, 512 * CHUNK))
+        side = stack.enter_context(opened(BACKUPS / (latest + ".sha256"), 256))
+    return latest, dump, side
+
+
+def seal(latest, dump, side, tool, exe, recipient, output):
+    stage("V4_PAIR")
+    require(dump.read(5) == b"PGDMP")
+    dump.seek(0)
+    expected = side.read(257)
+    stage("AGE_STREAM")
+    with os.fdopen(os.memfd_create("recipient"), "w+b") as pub:
+        pub.write(recipient)
+        pub.seek(0)
+        args = [exe, "-R", "/proc/self/fd/" + str(pub.fileno())]
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL,
+                                pass_fds=(tool.fileno(), pub.fileno()), env={})
+        try:
+            with proc.stdin:
+                sha = stream_hash(dump, 512 * CHUNK, proc.stdin)
+            require(proc.wait(timeout=600) == 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    stage("V4_DIGEST")
+    require(expected == f"{sha}  {latest}\n".encode())
+    stage("CIPHER_VERIFY")
+    size = os.fstat(output.fileno()).st_size
+    require(os.fstat(dump.fileno()).st_size < size <= LIMIT)
+    os.fsync(output.fileno())
+    output.seek(0)
+    require(output.read(22) == b"age-encryption.org/v1\n")
+    output.seek(0)
+    return stream_hash(output, LIMIT)
+
+
+def publish(settings):
+    directory(BACKUPS)
+    with ExitStack() as stack:
+        latest, dump, side = pin_v4(stack)
         name = latest + ".age"
-        require(time.time() - stamp(name)[0] <= TTL)
-        # The same immutable bytes are checked and passed to age. Never reopen the dump.
-        data, _ = checked_pair(BACKUPS, latest)
-        require(data.startswith(b"PGDMP") and len(data) <= 512 * 1024**2)
-    binary = Path.home() / ".local/libexec/libetech/age/1.4.0/age"
-    require(binary.resolve() == binary)
-    recipient = read(CONFIG / "recipient.pub", 4096)
-    require(re.fullmatch(rb"age1(?:[a-z0-9]{58}|pq1[a-z0-9]{1952})\n", recipient))
-    require(digest(recipient) == settings["LIBETECH_OFFHOST_RECIPIENT_SHA256"])
-    dest = OUT / name
-    with opened(binary, 64 * 1024**2, executable=True) as tool:
-        require(digest(tool.read()) == settings["LIBETECH_OFFHOST_AGE_SHA256"])
+        dest = OUT / name
+        stage("RECIPIENT")
+        recipient = read(CONFIG / "recipient.pub", 4096)
+        require(re.fullmatch(rb"age1(?:[a-z0-9]{58}|pq1[a-z0-9]{1952})\n", recipient))
+        require(digest(recipient) == settings["LIBETECH_OFFHOST_RECIPIENT_SHA256"])
+        stage("AGE_PIN")
+        binary = Path.home() / ".local/libexec/libetech/age/1.4.0/age"
+        require(binary.resolve() == binary)
+        tool = stack.enter_context(opened(binary, 64 * CHUNK, executable=True))
+        require(stream_hash(tool, 64 * CHUNK) == settings["LIBETECH_OFFHOST_AGE_SHA256"])
         exe = "/proc/self/fd/" + str(tool.fileno())
         version = subprocess.run([exe, "--version"], pass_fds=(tool.fileno(),), env={},
                                  capture_output=True, timeout=10, check=True).stdout.strip()
         require(version in (b"v1.4.0", b"1.4.0"))
-        if os.path.lexists(dest):
-            encrypted(name)
-            return
-        require(shutil.disk_usage(OUT).free >= len(data) * 2 + 512 * 1024**2)
-        # Only the pinned public recipient goes to this anonymous descriptor.
-        with os.fdopen(os.memfd_create("recipient"), "w+b") as pub:
-            pub.write(recipient)
-            pub.seek(0)
-            args = [exe, "-R", "/proc/self/fd/" + str(pub.fileno())]
-            raw = subprocess.run(args, input=data, pass_fds=(tool.fileno(), pub.fileno()), env={},
-                                 capture_output=True, timeout=600, check=True).stdout
-    require(raw.startswith(b"age-encryption.org/v1\n") and len(data) < len(raw) <= LIMIT)
-    write_atomic(OUT / (name + ".sha256"), f"{digest(raw)}  {name}\n".encode())
-    write_atomic(dest, raw)
-    encrypted(name)
+        stage("CIPHER_VERIFY")
+        with locked():
+            if os.path.lexists(dest):
+                encrypted(stack, name)
+                return
+        stage("DISK_SPACE")
+        require(shutil.disk_usage(OUT).free >= os.fstat(dump.fileno()).st_size * 2 + 512 * CHUNK)
+        fd, tmp = tempfile.mkstemp(prefix=".offhost-", dir=OUT)
+        try:
+            with os.fdopen(fd, "w+b") as output:
+                sha = seal(latest, dump, side, tool, exe, recipient, output)
+                stage("PUBLISH")
+                with locked():
+                    require(not os.path.lexists(dest))
+                    write_atomic(OUT / (name + ".sha256"), f"{sha}  {name}\n".encode())
+                    os.replace(tmp, dest)
+                    info = os.fstat(output.fileno())
+                    save(OUT / (name + ".meta.json"),
+                         dict(name=name, sha256=sha, bytes=info.st_size, identity=identity(info)))
+                    encrypted(stack, name)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+
+def encrypt(settings):
+    stage("PUBLISHER_LOCK")
+    fd = os.open(OUT / ".publisher.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with locked():
+                failed = prune()
+        except OSError:
+            failed = True
+        if failed:
+            sys.stderr.write("OFFHOST_PRUNE_INCOMPLETE\n")
+        publish(settings)
+    finally:
+        os.close(fd)
 
 
 def receipt(file):
@@ -184,18 +320,15 @@ def receipt(file):
     return row
 
 
-def save(file, value):
-    write_atomic(file, (json.dumps(value, separators=(",", ":")) + "\n").encode())
-
-
 def acknowledge(name, expected):
-    require(SHA.fullmatch(expected) and encrypted(name)[1] == expected)
+    with ExitStack() as stack:
+        require(SHA.fullmatch(expected) and encrypted(stack, name)[1] == expected)
     archive = OUT / (name + ".ack.json")
     record = receipt(archive)
     if record is None:
         record = dict(name=name, sha256=expected, receivedAt=iso(), device=DEVICE)
         save(archive, record)
-    require(record["sha256"] == expected)
+    require(record["name"] == name and record["sha256"] == expected)
     current = OUT / "offhost-receipt.json"
     prior = receipt(current)
     if prior is None or stamp(prior["name"]) < stamp(name):
@@ -204,62 +337,98 @@ def acknowledge(name, expected):
         require(record == prior)
 
 
-def drill(name, tables, passed):
+def drill(name, tables, passed, run):
     stamp(name)
-    require(re.fullmatch(r"0|[1-9][0-9]{0,2}", tables) and passed in ("true", "false"))
-    require(passed != "true" or tables == "81")
+    match = RUN.fullmatch(run)
+    require(match and re.fullmatch(r"0|[1-9][0-9]{0,2}", tables) and passed in ("true", "false"))
+    policy = Path(__file__).resolve().parents[1] / "deploy/offhost-policy.json"
+    require(passed != "true" or int(tables) == json.loads(policy.read_text())["matchedTables"])
     proof = receipt(OUT / (name + ".ack.json"))
     require(proof and proof["name"] == name)
+    micros = int(match[1])
+    when = dt.datetime.fromtimestamp(micros / 1e6, dt.timezone.utc)
+    require(dt.datetime.fromisoformat(proof["receivedAt"].replace("Z", "+00:00")) <= when)
+    require(micros <= time.time_ns() // 1000 + 60000000)
+    verified = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    archive = OUT / ("drill-" + run + ".json")
+    result = dict(proof, runId=run, verifiedAt=verified, matchedTables=int(tables), passed=passed == "true")
+    record = receipt(archive)
+    if record is None:
+        record = dict(result, drillReceivedAt=iso())
+        save(archive, record)
+    require(record == dict(result, drillReceivedAt=record["drillReceivedAt"]))
     target = OUT / "offhost-drill.json"
     prior = receipt(target)
-    if prior and prior["name"] == name and prior["passed"] == (passed == "true") and prior["matchedTables"] == int(tables):
-        return
-    save(target, dict(proof, verifiedAt=iso(), matchedTables=int(tables), passed=passed == "true"))
+    # Ordering uses the time of the exercise, never the time of a transport retry.
+    if prior is None or prior["runId"][:16] < run[:16]:
+        save(target, record)
+    elif prior["runId"][:16] == run[:16]:
+        require(prior == record)
 
 
 def serve(command):
     tokens = command.split(" ")
-    if command == "list":
-        lines = []
-        for name in sorted(os.listdir(OUT)):
-            if NAME.fullmatch(name) and time.time() - stamp(name)[0] <= TTL:
-                require(len(lines) < 32)
-                raw, sha = encrypted(name)
-                lines.append(f"{name} {len(raw)} {sha}\n")
-        sys.stdout.write("".join(lines))
-    elif len(tokens) == 2 and tokens[0] == "get":
-        sys.stdout.buffer.write(encrypted(tokens[1])[0])
-    elif len(tokens) == 3 and tokens[0] == "ack":
-        acknowledge(*tokens[1:])
-        print("OK")
-    elif len(tokens) == 4 and tokens[0] == "ack-drill":
-        drill(*tokens[1:])
-        print("OK")
-    else:
-        raise ValueError()
+    if len(tokens) == 2 and tokens[0] == "get":
+        with ExitStack() as stack:
+            with locked():
+                stream, sha, _ = encrypted(stack, tokens[1])
+            require(stream_hash(stream, LIMIT) == sha)
+            stream.seek(0)
+            shutil.copyfileobj(stream, sys.stdout.buffer, CHUNK)
+            sys.stdout.buffer.flush()
+        return
+    with locked():
+        if command == "list":
+            lines = []
+            for name in sorted(os.listdir(OUT)):
+                if NAME.fullmatch(name) and time.time() - stamp(name)[0] <= TTL:
+                    require(len(lines) < 32)
+                    with ExitStack() as stack:
+                        _, sha, size = encrypted(stack, name)
+                        lines.append(f"{name} {size} {sha}\n")
+            response = "".join(lines)
+        elif len(tokens) == 3 and tokens[0] == "ack":
+            stage("ACK")
+            acknowledge(*tokens[1:])
+            response = "OK\n"
+        elif len(tokens) == 5 and tokens[0] == "ack-drill":
+            stage("DRILL_RECEIPT")
+            drill(*tokens[1:])
+            response = "OK\n"
+        else:
+            raise ValueError()
+    sys.stdout.write(response)
+    sys.stdout.flush()
+
+
+def timeout(*_):
+    stage("TIMEOUT")
+    raise TimeoutError()
 
 
 def main():
     os.umask(0o077)
+    stage("CONFIG")
     settings = configuration()
     require(sys.argv[1:] in (["encrypt"], ["serve"]))
     if sys.argv[1] == "encrypt":
         OUT.mkdir(mode=0o700, exist_ok=True)
     directory(OUT)
-    fd = os.open(OUT, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(600 if sys.argv[1] == "serve" else 1440)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if sys.argv[1] == "serve":
+            stage("DENIED")
             serve(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
         else:
             encrypt(settings)
     finally:
-        os.close(fd)
+        signal.alarm(0)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
-        sys.stderr.buffer.write(ERROR)
-        sys.exit(1)
+        os.write(2, ERROR)
+        os._exit(1)

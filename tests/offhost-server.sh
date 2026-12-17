@@ -23,8 +23,10 @@ serve() { SSH_ORIGINAL_COMMAND="$1" /bin/bash /app/scripts/offhost-serve.sh; }
 deny() {
   if "$@" >/tmp/bad.out 2>/tmp/bad.err; then echo "expected denial at $LINENO"; exit 1; fi
   test ! -s /tmp/bad.out
-  test "$(cat /tmp/bad.err)" = OFFHOST_DENIED
+  grep -Eq '^OFFHOST_[A-Z0-9_]+$' /tmp/bad.err
 }
+postgres --version | grep -q ' 16\.'
+/tools/age --version | grep -Eq '^v?1\.4\.0$'
 configure 0
 deny encrypt
 deny serve list
@@ -36,17 +38,31 @@ export PGHOST=/tmp PGUSER=postgres
 initdb -U postgres --auth-local=trust --no-sync -D /tmp/cluster >/dev/null
 pg_ctl -D /tmp/cluster -l /tmp/pg.log -o "-k /tmp -c listen_addresses=''" -w start >/dev/null
 psql -Xqw -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+CREATE TABLE public.synthetic AS SELECT md5(n::text) FROM generate_series(1,90000) n;
 CREATE SCHEMA analytics;
 CREATE TABLE analytics.tech_source_notes_held (note text);
 INSERT INTO analytics.tech_source_notes_held SELECT 'fake-held-' || n FROM generate_series(1,9) n;
 SQL
 pg_dump -Fc --data-only -d postgres > "$file"
-pg_ctl -D /tmp/cluster -m fast -w stop >/dev/null
 deny encrypt
 printf 'bad\n' > "$file.sha256"
 deny encrypt
 (cd "$src"; sha256sum "$name" > "$name.sha256")
-( flock -x 8; deny encrypt ) 8>"$src/.backup.lock"
+# Exercise all three attempts without a real ten-minute wait.
+python3 -IB - <<'PY'
+import runpy,fcntl,time,contextlib
+C=runpy.run_path('/app/scripts/offhost.py')
+with (C['BACKUPS']/'.backup.lock').open('rb') as lock, contextlib.ExitStack() as stack:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    delays=[]
+    def retry(seconds):
+        delays.append(seconds)
+        if len(delays)==2:
+            fcntl.flock(lock,fcntl.LOCK_UN)
+    time.sleep=retry
+    C['pin_v4'](stack)
+    assert delays==[300,300]
+PY
 # Exhaust the free-space budget without filling the host.
 python3 -IB - <<'PY'
 import runpy,sys,shutil
@@ -69,7 +85,32 @@ configure 1
 sed -i 's/^LIBETECH_OFFHOST_AGE_SHA256=.*/LIBETECH_OFFHOST_AGE_SHA256=invalid/' "$cfg/backup.env"
 deny encrypt
 configure 1
-encrypt
+touch "$out/libetech-ai-os-20010101T000000Z.dump.age.sha256" "$out/.offhost-stale"
+touch "$out/libetech-ai-os-20010102T000000Z.dump.age"
+mkdir "$out/.offhost-broken"
+# V4 must actually complete during off-host streaming, even with an undrainable orphan.
+LIBETECH_BACKUP_DIR="$src" LIBETECH_BACKUP_PREFIX=lab PGDATABASE=postgres python3 -IB - <<'PY'
+import runpy,subprocess,sys,io,contextlib
+C=runpy.run_path('/app/scripts/offhost.py')
+def concurrent(stream,limit,sink=None):
+    if sink:
+        first=stream.read(64)
+        assert first.startswith(b"PGDMP")
+        subprocess.run(['bash','/app/scripts/backup-db.sh'],check=True,stdout=subprocess.DEVNULL)
+        stream.seek(0)
+    return C['stream_hash'](stream,limit,sink)
+C['main'].__globals__['stream_hash']=concurrent
+sys.argv=['offhost','encrypt']
+with contextlib.redirect_stderr(io.StringIO()) as log:
+    C['main']()
+assert 'OFFHOST_PRUNE_INCOMPLETE' in log.getvalue()
+PY
+test -f "$(find "$src" -name 'lab-*.dump' -print -quit)"
+rmdir "$out/.offhost-broken"
+test ! -e "$out/.offhost-stale"
+test ! -e "$out/libetech-ai-os-20010101T000000Z.dump.age.sha256"
+test ! -e "$out/libetech-ai-os-20010102T000000Z.dump.age"
+pg_ctl -D /tmp/cluster -m fast -w stop >/dev/null
 cipher="$name.age"
 target="$out/$cipher"
 test "$(stat -c %a "$target")" = 600
@@ -78,6 +119,21 @@ test "$(stat -c %a "$out")" = 700
 hash=$(sha "$target")
 encrypt
 test "$(serve list)" = "$cipher $(stat -c %s "$target") $hash"
+# Keep stdout blocked on a real pipe. The publisher/other SSH calls still acquire OUT.
+python3 -IB - "$out" "$cipher" <<'PY'
+import os,sys,fcntl,subprocess,signal
+p=subprocess.Popen(['bash','/app/scripts/offhost-serve.sh'],env=dict(os.environ,SSH_ORIGINAL_COMMAND='get '+sys.argv[2]),
+                   stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+try:
+    assert p.stdout.read(1)==b'a' and p.poll() is None
+    fd=os.open(sys.argv[1],os.O_DIRECTORY)
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    os.close(fd)
+    p.send_signal(signal.SIGALRM)
+    assert p.wait(timeout=5)!=0 and p.stderr.read().strip()==b'OFFHOST_TIMEOUT'
+finally:
+    if p.poll() is None:p.kill();p.wait()
+PY
 serve "get $cipher" >/tmp/copy
 "$bin/age" -d -i /tmp/lab-id /tmp/copy | cmp - "$file"
 (cd "$src"; sha256sum -c --status "$name.sha256")
@@ -85,13 +141,18 @@ for cmd in '' 'ls' 'list ' 'list more' 'get ../a' 'get /etc/passwd' "get ../$cip
   "get  $cipher" "get $cipher.sha256" "get $name" "get $cipher; list" $'list\n' "get libetech-ai-os-20260230T000000Z.dump.age" \
   "ack $cipher $(printf '%064d' 0)" "ack ../$cipher $hash" "ack $cipher BAD" "ack-drill $cipher 81 true" \
   "ack libetech-ai-os-20200101T000000Z.dump.age $hash" "ack-drill $cipher 80 true"; do deny serve "$cmd"; done
-mv "$target" /tmp/saved
+cp "$target" /tmp/saved
+unlink "$target"
 ln -s /tmp/saved "$target"
 deny serve list
 deny serve "get $cipher"
 deny serve "ack $cipher $hash"
 unlink "$target"
 mv /tmp/saved "$target"
+deny serve "get $cipher"
+unlink "$target"
+encrypt
+hash=$(sha "$target")
 cp "$target.sha256" /tmp/side
 printf x > "$target.sha256"
 deny serve "get $cipher"
@@ -104,9 +165,25 @@ test "$(serve "ack $cipher $hash")" = OK
 test "$(stat -c %i "$receipt")" = "$ino"
 deny serve "ack-drill $cipher 80 true"
 deny serve "ack-drill $cipher +81 true"
-test "$(serve "ack-drill $cipher 0 false")" = OK
-test "$(serve "ack-drill $cipher 81 true")" = OK
-test "$(stat -c %a "$out/offhost-drill.json")" = 600
+run_id() { printf '%s-%s' "$(date +%s%6N)" 0123456789abcdef; }
+r1=$(run_id)
+deny serve "ack-drill $cipher 80 true $r1"
+test "$(serve "ack-drill $cipher 0 false $r1")" = OK
+r2=$(run_id)
+test "$(serve "ack-drill $cipher 81 true $r2")" = OK
+drill="$out/offhost-drill.json"
+cp "$drill" /tmp/original
+sleep 1
+test "$(serve "ack-drill $cipher 81 true $r2")" = OK
+test "$(serve "ack-drill $cipher 0 false $r1")" = OK
+deny serve "ack-drill $cipher 0 false $r2"
+cmp "$drill" /tmp/original
+r3=$(run_id)
+test "$(serve "ack-drill $cipher 81 true $r3")" = OK
+test "$(stat -c %a "$drill")" = 600
+grep -q "$r3" "$drill"
+cmp "$drill" "$out/drill-$r3.json"
+test "$(find "$out" -name 'drill-*.json' | wc -l)" = 3
 old="$out/libetech-ai-os-20010101T000000Z.dump.age"
 cp "$target" "$old"
 cp "$target.sha256" "$old.sha256"

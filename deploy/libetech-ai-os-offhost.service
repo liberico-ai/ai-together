@@ -7,7 +7,8 @@ Type=oneshot
 WorkingDirectory=%h/.local/share/libetech-ai-os/app
 # The worker reads only OFFHOST fields. Do not export PG settings to this process.
 ExecStart=/bin/bash %h/.local/share/libetech-ai-os/app/scripts/offhost-encrypt.sh
-TimeoutStartSec=900
+TimeoutStartSec=1500
+MemoryMax=256M
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
