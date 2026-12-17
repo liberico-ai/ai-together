@@ -24,6 +24,7 @@ ANCILLARY = Path(__file__).resolve().parent
 NAME = re.compile(r"libetech-ai-os-([0-9]{8}T[0-9]{6}Z)(?:-(0[1-9]|[1-9][0-9]))?\.dump\.age")
 SHA = re.compile("[a-f0-9]{64}")
 MAX_BYTES = 540 * 1024**2
+TRANSFER_LIMIT = 4 * MAX_BYTES
 ICT = dt.timezone(dt.timedelta(hours=7))
 CLEAN = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(Path.home()), "LC_ALL": "C"}
 
@@ -135,7 +136,7 @@ class IncompleteListing(Exception):
         self.rows = rows
 
 
-def request(config, command, cap=1024, output=None):
+def request(config, command, cap=1024, output=None, *, clock=False):
     host, port, user = config["host"], config["port"], config["user"]
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host) and
             re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user) and type(port) is int and 0 < port < 65536)
@@ -165,7 +166,7 @@ def request(config, command, cap=1024, output=None):
             warning = tempfile.TemporaryFile(dir=ROOT)
         subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream,
                        stderr=warning if warning is not None else subprocess.DEVNULL,
-                       env=CLEAN, check=True, preexec_fn=limit, timeout=600)
+                       env=CLEAN, check=True, preexec_fn=limit, timeout=30 if clock else 600)
         require(stream.tell() <= cap)
         if output is not None:
             stream.flush()
@@ -175,8 +176,14 @@ def request(config, command, cap=1024, output=None):
         data = stream.read(cap+1)
         if warning is not None:
             warning.seek(0)
-            if b"OFFHOST_LIST_INCOMPLETE" in warning.read(cap+1).splitlines():
+            diagnostic = warning.read(cap+1).splitlines()
+            if b"OFFHOST_LIST_INCOMPLETE" in diagnostic:
                 raise IncompleteListing(data)
+            if clock:
+                # Never parse stdout or arbitrary SSH diagnostics as time.
+                samples = [line for line in diagnostic if line.startswith(b"OFFHOST_UTC")]
+                require(len(samples) == 1 and re.fullmatch(rb"OFFHOST_UTC [1-9][0-9]{9}", samples[0]))
+                return int(samples[0].split()[1])
         return data
     finally:
         if warning is not None:
@@ -195,7 +202,6 @@ def listing(data, now):
         require(re.fullmatch("[1-9][0-9]{0,8}", count) and int(count) <= MAX_BYTES and SHA.fullmatch(checksum))
         require(name not in entries and len(entries) < 32)
         entries[name] = int(count), checksum
-    require(sum(size for size, _ in entries.values()) <= 4 * MAX_BYTES)
     return entries
 
 
@@ -277,11 +283,13 @@ def receive(config, name, size, checksum):
             shutil.rmtree(incoming)
 
 
-def pull_one(config, name, size, checksum):
+def pull_one(config, name, size, checksum, reserve):
     stage("LOCAL_PAIR")
     require(not os.path.lexists(STORE / (".quarantine-" + name)))
     if not os.path.lexists(STORE / name):
         quota(config, {name: (size, checksum)})
+        if not reserve(size):
+            return False
         receive(config, name, size, checksum)
     stage("LOCAL_PAIR")
     try:
@@ -293,6 +301,23 @@ def pull_one(config, name, size, checksum):
     require(actual == checksum and (STORE / name / name).stat().st_size == size)
     stage("ACK")
     require(request(config, "ack " + name + " " + checksum) == b"OK\n")
+    return True
+
+
+def transfer_order(entries, cursor):
+    ordered = sorted(entries, key=instant)
+    if sum(size for size, _ in entries.values()) <= TRANSFER_LIMIT:
+        return ordered
+    # Serve the newest first. Rotate the rest so even repeated failures cannot
+    # consume the entire allowance in front of the same deferred file forever.
+    newest = ordered.pop()
+    if os.path.lexists(cursor):
+        try:
+            start = ordered.index(read(cursor, 128).decode("ascii"))
+            ordered = ordered[start:] + ordered[:start]
+        except (ValueError, OSError):
+            pass  # Scheduling hint only. Never use it to construct a path.
+    return [newest] + ordered
 
 
 def pull(config, now):
@@ -315,11 +340,32 @@ def pull(config, now):
     # Check store-wide invariants up front and charge individual arrivals only.
     # A failed download consumes no slot. A lost ACK leaves a verified copy for retry.
     quota(config, {})
-    for remote in sorted(entries, key=instant):
+    remaining = TRANSFER_LIMIT
+
+    def reserve(size):
+        nonlocal remaining
+        if size > remaining:
+            return False
+        remaining -= size  # Charge even failed GETs, but never a local recheck.
+        return True
+
+    cursor = ROOT / "transfer-next"
+    pending = []
+    for remote in transfer_order(entries, cursor):
         try:
-            pull_one(config, local_name(remote), *entries[remote])
+            if not pull_one(config, local_name(remote), *entries[remote], reserve):
+                pending.append(remote)
         except (OSError, ValueError, subprocess.SubprocessError):
             first_error = first_error or ERROR
+    if pending:
+        stage("TRANSFER_PENDING")
+        print("PULL_PENDING", len(pending))
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            tmp = Path(scratch) / "cursor"
+            write(tmp, pending[0].encode("ascii"))
+            os.replace(tmp, cursor)
+            sync(ROOT)
+        first_error = first_error or ERROR
     if first_error:
         stage(first_error)
         raise ValueError()
@@ -365,7 +411,24 @@ def verified_monthlies(valid):
     return verified
 
 
-def retention(today):
+def checked_day(today, config):
+    # A jump before process startup is invisible to a local monotonic timer.
+    # Use an authenticated, fresh server sample only as a veto, never as a
+    # deletion instruction. A missing pin, old server or slow reply fails closed.
+    stage("CLOCK")
+    started = time.monotonic()
+    before = dt.datetime.now(ICT)
+    remote = request(config, "list", 8192, clock=True)
+    after = dt.datetime.now(ICT)
+    elapsed = time.monotonic() - started
+    require(type(remote) is int and 0 <= elapsed <= 30)
+    require(abs((after-before).total_seconds() - elapsed) <= 1)
+    require(abs(after.timestamp() - remote) <= 60 and today == after.date())
+    # Across local midnight use the earlier day, never accelerate expiry.
+    return min(today, dt.datetime.fromtimestamp(remote, ICT).date())
+
+
+def retention(today, config):
     stage("RETENTION")
     valid, failed = {}, False
     for name in os.listdir(STORE):
@@ -390,6 +453,10 @@ def retention(today):
     if verified:
         keep.add(max(verified, key=instant))
     expired = [n for n in valid if n not in keep and not protected(instant(n)[0].date(), today)]
+    if not expired:
+        return
+    safe_day = checked_day(today, config)
+    expired = [n for n in expired if not protected(instant(n)[0].date(), safe_day)]
     # A long offline period is not evidence of a bad clock. Make bounded
     # progress under run.lock and recompute the protected set each time.
     stage("RETENTION")
@@ -611,7 +678,7 @@ def main():
             stage("CLOCK")
             current = dt.datetime.now(ICT)
             require(abs((current-now).total_seconds() - (time.monotonic()-started)) <= 60)
-            retention(current.date())
+            retention(current.date(), config)
             stage("STAGING_CLEANUP")
             require(not incomplete)
             if sys.argv[1:] == ["pull"]:

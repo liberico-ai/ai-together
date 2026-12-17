@@ -19,7 +19,7 @@ SPEC = importlib.util.spec_from_file_location("client", MODULE)
 c = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(c)
 STUB = r'''
-import os, sys, json, hashlib
+import os, sys, json, hashlib, time
 from pathlib import Path
 base=Path(__file__).parent
 cmd=sys.argv[-1]
@@ -33,6 +33,12 @@ if mode.startswith("first-"):
     first=(base/"listing").read_text().split()[0]
     mode=mode[6:] if first in cmd.split() else "normal"
 if cmd=="list":
+    if mode=="offline": sys.exit(1)
+    if mode=="clock-malformed": print("OFFHOST_UTC tomorrow",file=sys.stderr)
+    if mode not in ("clock-missing","clock-malformed"):
+        skew={"clock-before":-75*86400,"clock-ahead":86400}.get(mode,0)
+        print("OFFHOST_UTC",int(time.time())+skew,file=sys.stderr)
+    if mode=="clock-repeat": print("OFFHOST_UTC",int(time.time()),file=sys.stderr)
     if mode=="partial": print("OFFHOST_LIST_INCOMPLETE",file=sys.stderr)
     sys.stdout.buffer.write((base/"listing").read_bytes())
 elif cmd.startswith("get "):
@@ -229,7 +235,7 @@ class Pull(unittest.TestCase):
         self.command("retention")
         self.assertFalse(first.exists())
         self.assertTrue(second.exists())
-        self.assertEqual(self.calls.read_text(),"")
+        self.assertEqual(self.calls.read_text(),"list\n")
 
     def test_failed_drill(self):
         self.command()
@@ -300,6 +306,79 @@ class Pull(unittest.TestCase):
         self.assertEqual(self.command("retention",ok=False).stderr,b"OFFHOST_CLOCK\n")
         self.assertTrue(old.exists())
 
+    def test_clock_was_wrong_before_start(self):
+        # All 12 copies are 0..11 days old on the independent clock.
+        local=dt.datetime.now(dt.timezone.utc)
+        names=[(local-dt.timedelta(days=75+i)).strftime("libetech-ai-os-%Y%m%dT%H%M%SZ.dump.age")
+               for i in range(12)]
+        for name in names:
+            self.add_copy(name)
+        (self.lab/"listing").write_bytes(b"")
+        (self.lab/"mode").write_text("clock-before")
+        for role in ("retention","pull"):
+            self.assertEqual(self.command(role,ok=False).stderr,b"OFFHOST_CLOCK\n")
+            self.assertEqual(sorted(os.listdir(self.store)),sorted(names))
+            for name in names:
+                self.assertEqual((self.store/name/name).read_bytes(),self.data)
+
+    def test_no_cleanup_without_one_fresh_clock_sample(self):
+        self.add_copy(self.name)
+        old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
+        for mode in ("clock-missing","clock-malformed","clock-repeat","clock-ahead","offline"):
+            (self.lab/"mode").write_text(mode)
+            self.assertEqual(self.command("retention",ok=False).stderr,b"OFFHOST_CLOCK\n")
+            self.assertTrue(old.exists())
+        (self.lab/"mode").write_text("normal")
+        self.command("retention")
+        self.assertFalse(old.exists())
+
+    def test_batch_oversize_list_resumes_without_recharging_ack(self):
+        now=dt.datetime.now(c.ICT).replace(hour=0,minute=0,second=0,microsecond=0)
+        names=[(now-dt.timedelta(hours=h)).astimezone(dt.timezone.utc).strftime("libetech-ai-os-%Y%m%dT%H%M%SZ.dump.age")
+               for h in (48,40,24,16,0)]
+        size=500*1024**2
+        raw="".join(f"{n} {size} {self.sha}\n" for n in names).encode()
+        self.assertEqual(len(c.listing(raw,now)),5)
+        calls=[]
+        def rpc(config,cmd,*args):
+            calls.append(cmd)
+            if cmd=="list": return raw
+            if cmd.startswith("ack "): return b"OK\n"
+            self.fail(cmd)
+        def save(config,name,n,checksum):
+            self.assertEqual((n,checksum),(size,self.sha))
+            calls.append("get "+name)
+            self.add_copy(name)
+            # Sparse fixture. Stand in only for the disk hashing step.
+            with (self.store/name/name).open("r+b") as handle: handle.truncate(size)
+        with mock.patch.object(c,"STORE",self.store),mock.patch.object(c,"ROOT",self.lab), \
+                mock.patch.object(c,"request",side_effect=rpc),mock.patch.object(c,"receive",side_effect=save), \
+                mock.patch.object(c,"pair",return_value=self.sha):
+            with self.assertRaises(ValueError):
+                c.pull(dict(minFreeBytes=1),now)
+            self.assertEqual(c.ERROR,"TRANSFER_PENDING")
+            self.assertEqual(sum(cmd.startswith("get ") for cmd in calls),4)
+            self.assertIn("ack "+names[-1]+" "+self.sha,calls)
+            self.assertEqual(c.pull(dict(minFreeBytes=1),now),5)
+        self.assertEqual(sorted(cmd[4:] for cmd in calls if cmd.startswith("get ")),sorted(names))
+        self.assertEqual(sum(cmd.startswith("ack ") for cmd in calls),9)
+
+    def test_failed_get_counts_toward_transfer_budget(self):
+        now=dt.datetime.now(dt.timezone.utc)
+        names=[(now-dt.timedelta(hours=12*i)).strftime("libetech-ai-os-%Y%m%dT%H%M%SZ.dump.age") for i in range(5)]
+        raw="".join(f"{n} {c.MAX_BYTES} {self.sha}\n" for n in names).encode()
+        def fail(*args):
+            c.stage("GET")
+            raise OSError()
+        with mock.patch.object(c,"STORE",self.store),mock.patch.object(c,"ROOT",self.lab), \
+                mock.patch.object(c,"request",return_value=raw),mock.patch.object(c,"receive",side_effect=fail) as recv:
+            with self.assertRaises(ValueError): c.pull(dict(minFreeBytes=1),now)
+            self.assertEqual(c.ERROR,"GET")
+            self.assertEqual(recv.call_count,4)
+            self.assertEqual(recv.call_args_list[0].args[1],names[0])
+            with self.assertRaises(ValueError): c.pull(dict(minFreeBytes=1),now)
+            self.assertIn(names[-1],[call.args[1] for call in recv.call_args_list[4:]])
+
     def test_clock_jump_stops_cleanup(self):
         old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
         self.add_copy(self.name)
@@ -331,9 +410,9 @@ class Pull(unittest.TestCase):
         old=self.add_copy("libetech-ai-os-20010203T000000Z.dump.age")
         self.add_copy(self.name)
         with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store),\
-                mock.patch.object(c.shutil,"rmtree",side_effect=InterruptedError):
+                mock.patch.object(c,"checked_day",return_value=dt.datetime.now(c.ICT).date()),mock.patch.object(c.shutil,"rmtree",side_effect=InterruptedError):
             with self.assertRaises(InterruptedError):
-                c.retention(dt.datetime.now(c.ICT).date())
+                c.retention(dt.datetime.now(c.ICT).date(),{})
         self.assertFalse(old.exists())
         tomb,=self.store.glob(".deleting-*")
         self.assertEqual(len(list(tomb.iterdir())),2)
