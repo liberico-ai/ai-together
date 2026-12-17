@@ -1393,8 +1393,7 @@ Các sai khác ghi nhận khi đối chiếu trực tiếp mã nguồn `NousRese
 
 Các giới hạn phạm vi và điểm cần Chairman quyết định sau lát V4 (GIAO VIỆC 11). Ghi nối cuối tệp để giữ nguyên số dòng các mục trước.
 
-- **OQ-72 — Chưa có bản sao lưu ngoài máy (off-host) trong lát V4: mất đĩa `d1-ai1` là mất cả bản lưu.**
-  - **Thực trạng V4:** job sao lưu hằng ngày (`scripts/backup-db.sh`) và phục hồi thử hằng tuần (`scripts/verify-backup.sh`) chỉ lưu tối đa `7` bản `.dump` + `.sha256` và biên nhận `latest-restore-receipt.json` ngay trên đĩa cục bộ của `d1-ai1` (`/home/iptech/.local/share/libetech-ai-os/backups`). Cơ chế này bảo vệ trước lỗi thao tác, nâng cấp hỏng, hoặc hỏng dữ liệu logic, **không** bảo vệ nếu ổ đĩa hoặc máy chủ `d1-ai1` hỏng hoàn toàn (cả CSDL đang chạy lẫn mọi bản sao lưu cục bộ mất cùng lúc).
-  - **Lý do chưa làm trong V4:** ngoài phạm vi lát V4 (không cài đích lưu ngoài máy, chưa có quyết định về nơi lưu trữ đáp ứng R6 / phân vùng miền dữ liệu, khoá mã hoá bản lưu trước khi rời máy, và chính sách lưu giữ dài hạn).
-  - **Phương án:** (1) chấp nhận tạm thời lưu cục bộ trên `d1-ai1` trong giai đoạn bật V4, mở lát riêng sau V4 cho bản sao ngoài máy có mã hoá đầu-cuối (ví dụ đồng bộ bản đã mã hoá sang máy thứ hai hoặc object storage được duyệt, tách quyền chỉ ghi/không xoá bản cũ); (2) trì hoãn bật tự động tới khi có đích off-host.
-  - **Ai quyết:** Chairman (về đích lưu off-host, mức chấp nhận rủi ro R6 và kỳ hạn lưu giữ) cùng BoM Tech (cơ chế mã hoá và diễn tập phục hồi trên máy sạch khác). Tạm: (1), chưa triển khai off-host trong V4.
+- **OQ-72 — Đã chọn A, còn mở để nghiệm thu bản sao ngoài máy.**
+  - **Quyết định 17/12/2026.** Mac mini do Chairman kiểm soát kéo bản mã bằng khóa SSH riêng. Máy chủ mã hóa nguyên dump V4, không lọc bảng. Bao gồm chữ đã che trong `analytics.tech_source_notes_held`. Khóa giải mã do Chairman giữ ngoại tuyến. Nếu chuyển sang cloud hay đổi phạm vi kiểm soát phải mở lại quyết định dữ liệu.
+  - **Trạng thái.** Hai phần A1 và A2 đang kiểm mã bằng dữ liệu giả. Cờ mặc định tắt. Chưa chứng minh triển khai hoặc tự chạy trên hai máy. V4 giữ nguyên lịch và 7 bản. Xem [runbook §9–12](RUNBOOK-BACKUP.md#9--oq-72-a--phạm-vi-và-chuẩn-bị-ngoại-tuyến).
+  - **Điều kiện đóng.** Hai lượt tự kéo liên tiếp đúng hạn có ack cho hai dump khác nhau, diễn tập trên Mac mini đạt 81 bảng và hết CSDL tạm, thẻ /ops/status hiển thị đúng cả xanh và đỏ. BoM Tech đối chiếu, Chairman chốt.

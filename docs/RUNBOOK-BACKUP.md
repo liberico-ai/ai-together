@@ -181,3 +181,52 @@ Nếu thấy CSDL tạm sót và chắc chắn không có lượt `libetech-ai-o
   -h /home/iptech/.local/share/libetech-ai-os/socket -p 5547 -U iptech -d postgres -X -v ON_ERROR_STOP=1 -c \
   "DROP DATABASE IF EXISTS \"<tên_csdl_tạm>\" WITH (FORCE);"
 ```
+
+## 9 · OQ-72 A · Phạm vi và chuẩn bị ngoại tuyến
+
+**Mặc định tắt.** Chỉ dùng khi cả hai phần A1 và A2 đã được rà và có phê duyệt vận hành riêng. V4 tiếp tục giữ 7 cặp gốc. Phương án A mã hóa **nguyên dump V4**, bao gồm dữ liệu đã che trong `analytics.tech_source_notes_held`. Chỉ Mac mini do Chairman kiểm soát được nhận bản mã. Cấm đưa lên kho đám mây, vào thư mục đồng bộ, Hermes hay bản sao lưu không được duyệt. Khi đổi đích phải mở lại quyết định phạm vi trước bước chuyển. Hai PR không tự bật lịch.
+
+1. Xác nhận tuyến SSH từ Mac, tên người dùng hệ điều hành, múi giờ Mac là Asia/Ho_Chi_Minh, FileVault, dung lượng khả dụng, chế độ ngủ và quyền độc lập của tài khoản Mac. Cần Python 3.9+, OpenSSH và Docker chạy cục bộ. Không dùng Docker context từ xa. Cần image nội bộ đã kiểm có PostgreSQL 16, bash, Python 3, flock và công cụ GNU. Cố định image theo ID SHA-256 trên máy. Chạy thử ở môi trường tách biệt. Không dùng dump chưa rõ nguồn.
+2. BoM Tech kiểm nguồn phát hành và bằng chứng Sigsum của [age 1.4.0](https://github.com/FiloSottile/age/releases/tag/v1.4.0). Kiểm kiến trúc và ghim SHA-256 của từng tệp thực thi đã xác minh. Linux và macOS có thể khác nhau. Không tải rồi chạy trực tiếp. Cất age trên máy chủ ở `~/.local/libexec/libetech/age/1.4.0/age` và trên Mac ở `~/.libetech-pull/age`, quyền 0700.
+3. Chairman dùng máy tách mạng và thiết bị rời đã mã hóa. Chạy `umask 077`, `age-keygen -o <đường-dẫn-trên-thiết-bị-rời>`, rồi `age-keygen -y <đường-dẫn-trên-thiết-bị-rời> > recipient.pub`. Giữ khóa giải mã và bản dự phòng ngoại tuyến ở hai nơi riêng. Không chép khóa bí mật lên máy chủ, đĩa Mac, repo hay chat. Chỉ chuyển tệp công khai một người nhận dạng native, có một LF cuối, kiểm SHA qua kênh độc lập. Gắn thiết bị rời khi diễn tập có người trực rồi tháo ngay.
+4. Phân biệt khóa giải mã ngoại tuyến với khóa **xác thực SSH** chỉ dùng để kéo. Mac giữ khóa SSH chuyên dụng, không dùng agent, không dùng lại khóa quản trị. Không cấp quyền SSH chiều ngược lại.
+
+## 10 · Cấu hình và bật có kiểm soát
+
+Trên máy chủ, dùng thư mục chuẩn `~/.local/share/libetech-ai-os`, ba thư mục `config`, `backups`, `backups-offhost` quyền 0700, thuộc đúng chủ sở hữu. Giữ prefix V4 mặc định. Kiểm không có symlink, không nằm trong phạm vi quét bot. Tệp `config/recipient.pub` và `config/backup.env` quyền 0600. Bổ sung ba biến OFFHOST ở mẫu A1, mỗi biến một dòng không dấu nháy. Điền SHA-256 của age và recipient.pub đã ghim. Không thay thông số V4. Giữ `LIBETECH_OFFHOST_ENABLED=0` tới lúc được duyệt.
+
+Tài khoản dịch vụ sở hữu đầu ra dùng một dòng riêng trong authorized_keys. Dùng đường dẫn tuyệt đối tới wrapper của bản đã kiểm, thay chỗ giữ chỗ bằng **khóa công khai SSH** của Mac. Không cho ghi vào wrapper hay truyền biến khởi động shell, HOME, PATH hoặc biến thay lệnh qua SSH. Kiểm độc lập cấu hình sshd, hạn chế IP nếu tuyến ổn định, vô hiệu hóa chuyển tiếp và không cấp shell qua khóa này.
+
+```text
+restrict,command="/ABSOLUTE/REVIEWED/scripts/offhost-serve.sh" ssh-ed25519 <MAC_PULL_PUBLIC_KEY>
+```
+
+Trên tài khoản chuyên dụng của Mac, tạo `~/.libetech-pull` và thư mục con `archives` quyền 0700 bên ngoài Drive. Dùng đường dẫn HOME chuẩn không khoảng trắng. Cài bản phát hành đã xác minh vào thư mục con `release` gồm đầy đủ script, SQL và migrations đúng phiên bản. Giữ tệp `known_hosts` với đúng alias `oq72-v4` đã đối chiếu dấu vân tay bằng kênh riêng. Tệp này, `pull_identity` và `config.json` thuộc chủ sở hữu, quyền 0600. Không chấp nhận khóa máy chủ lần đầu tự động. Mẫu dưới đây cố tình chưa chạy được.
+
+```json
+{
+  "enabled": false,
+  "host": "approved.invalid",
+  "port": 22,
+  "user": "reviewed_account",
+  "ageSha256": "<verified-macos-executable-sha256>",
+  "image": "sha256:<approved-local-image-id>"
+}
+```
+
+Sau khi duyệt riêng, bật cờ máy chủ bằng 1, nạp riêng service và timer A1 đã kiểm vào systemd user, chạy daemon-reload rồi chỉ bật `libetech-ai-os-offhost.timer`. Không đụng hai lịch V4. Kiểm lần mã hóa 09:45 ICT thành công. Nếu V4 còn giữ khóa, dừng, điều tra rồi thử lại sau theo quyền vận hành. Trên Mac đổi enabled thành true, kiểm `plutil -lint` trên plist và đặt vào LaunchAgents của đúng người dùng. Nạp bằng `launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.liberico.libetech-offhost-pull.plist"` trong phiên người dùng. Giờ 10:00, 10:20, 10:40 theo múi giờ máy. Lịch theo lịch dân sự sẽ gộp các mốc lỡ khi thức dậy, RunAtLoad kiểm bù lúc đăng nhập. Máy tắt, bị khóa FileVault sau khởi động hoặc chưa đăng nhập có thể lỡ lịch. Kiểm bằng biên nhận thực tế.
+
+## 11 · Kiểm dữ liệu và diễn tập
+
+- Máy chủ chỉ chấp nhận `list`, `get <tên>`, `ack <tên> <sha256>` và `ack-drill <tên> <số-bảng> <true|false>`. Bản mã mang giờ UTC của dump gốc. Danh sách giới hạn 32 bản, 540 MiB mỗi bản và 2.160 MiB tổng khai báo. Mac đọc vào tạm riêng, fsync, đọc lại, kiểm số byte và SHA, tạo sidecar, đổi tên cùng đĩa, đồng bộ thư mục và kiểm lại trước khi ack. Mất phản hồi thì lần sau kiểm bản sẵn có rồi ack lại. Cấm ghi đè. Không lấy giờ ack làm giờ của dữ liệu.
+- Máy chủ từ chối lấy sau 72 giờ và dọn khi job chạy. Máy không chạy thì cần kiểm dung lượng và tồn dư lúc phục hồi. Chỉ dọn bản mã theo mẫu ở outbox. Lịch V4 và 7 bản gốc giữ nguyên. Mac tự tính theo lịch Việt Nam, giữ hợp của 30 ngày, 8 Chủ nhật, ngày 1 trong 12 tháng và điểm mới nhất nếu mất nguồn lâu. `offhost-retention.sh` chỉ dùng đồng hồ và thư mục Mac. Khi thiếu ngày thì số điểm thực có thể ít hơn.
+- Chairman trực tiếp chọn thư mục bản mã có ack, xác nhận image cục bộ và bản khôi phục khớp lược đồ. Cắm thiết bị rời riêng, gọi `offhost-drill.sh <tên.dump.age> /Volumes/<thiết-bị>/<tệp-khóa>`. Script chạy age -d -i dưới quyền người trực, giữ dữ liệu giải mã trong bộ nhớ rồi chuyển bằng stdin vào Docker tắt mạng, tmpfs 4 GiB và filesystem gốc chỉ đọc. Không mount kho lưu hay khóa vào container. Chạy verify-backup.sh V4, gồm guard trước và sau phục hồi. Chỉ đạt khi 81 bảng và 0 CSDL tạm. Kiểm `DRILL_OK`, biên nhận cục bộ, ack-drill và quan sát mới trên máy chủ. Tháo khóa sau khi xong. Chạy lần đầu, sau đổi khóa hoặc bộ khôi phục và hằng tháng theo nhắc của Cowork. Không lên lịch tự mở khóa.
+- Trên /ops/status, thẻ sao lưu phải giữ hành vi V4 khi “Chưa bật”. Khi bật mà chưa có đủ bằng chứng hiện “Chưa đo”. Lệch SHA, diễn tập lỗi, tuổi dump trên 26 giờ hoặc tuổi diễn tập trên 35 ngày phải đỏ. Kiểm cả hai màu bằng dữ liệu kiểm soát. Hai lượt kéo tự động liên tiếp đúng hạn có ack trên hai dump khác nhau, diễn tập thật trên Mac đạt và thẻ đúng mới đủ căn cứ đóng OQ-72.
+
+## 12 · Sự cố và thu hồi
+
+Mất mạng, SSH sai dấu vân tay, hết chỗ hay bản trùng lệch hash thì giữ nguyên bản đã lưu, không tự vô hiệu hóa kiểm khóa. Kiểm lỗi OFFHOST_FAILED, OFFHOST_DENIED, lịch và dung lượng. Không sửa hash để qua kiểm. Nếu lỡ quá 72 giờ, ghi khoảng trống và đối soát bản V4 còn lại với người có quyền. Trên Mac nếu thấy thư mục tạm bị bỏ dở, kiểm bằng chứng trước khi dọn thủ công.
+
+SSH xác thực bên nhận nhưng không có chữ ký độc lập ở lát này. Người nắm khóa kéo có thể xác nhận sai, máy chủ bị chiếm có thể sửa sổ nguồn. Đối chiếu với bản Mac và diễn tập độc lập. Khi nghi lộ khóa, gỡ đúng dòng authorized_keys, tắt timer ngoài máy và cờ riêng, bỏ nạp plist bằng launchctl bootout, cô lập bằng chứng và đối soát. Không tự xóa bản mã hoặc 7 bản V4. Khi thay người nhận, giữ khả năng khôi phục các kỳ cũ bằng khóa ngoại tuyến tương ứng.
+
+Kiểm không mạng trong repo bằng `python3 -IB tests/offhost-client.py`. Đặt OQ72_TEST_IMAGE thành ID image thử PG16 cục bộ đã kiểm rồi chạy Vitest để chạy cả diễn tập Docker. Không coi một lần pull thủ công, ACK lặp, timer active hoặc kết quả kho giả là nghiệm thu thật.
