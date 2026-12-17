@@ -20,6 +20,7 @@ CONFIG = BASE / "config"
 BACKUPS = BASE / "backups"
 OUT = BASE / "backups-offhost"
 NAME = re.compile(r"libetech-ai-os-([0-9]{8}T[0-9]{6}Z)(?:-(0[1-9]|[1-9][0-9]))?\.dump\.age")
+PART = re.compile(rf"({NAME.pattern})(?:\.sha256|\.meta\.json)?")
 SHA = re.compile("[0-9a-f]{64}")
 LIMIT = 540 * 1024**2
 TTL = 72 * 3600
@@ -166,6 +167,15 @@ def encrypted(stack, name):
     return stream, sha, info.st_size
 
 
+def part_exists(path):
+    # lexists() also catches TimeoutError, which would consume SIGALRM.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def prune():
     # A failed cleanup is observable, but is never a veto on a fresh V4 pair.
     failed = False
@@ -176,23 +186,26 @@ def prune():
                 with opened(path, LIMIT, empty=True):
                     path.unlink()
                 continue
-            name = path.name.removesuffix(".sha256").removesuffix(".meta.json")
-            if NAME.fullmatch(name):
-                names.add(name)
+            if match := PART.fullmatch(path.name):
+                names.add(match[1])
+        except TimeoutError:
+            raise
         except (OSError, ValueError):
             failed = True
     for name in names:
         try:
             parts = [OUT / (name + suffix) for suffix in ("", ".sha256", ".meta.json")]
             expired = time.time() - stamp(name)[0] > TTL
-            if not expired and all(os.path.lexists(p) for p in parts):
+            if not expired and all(part_exists(p) for p in parts):
                 continue
             if not expired:
                 failed = True
             for path in parts:
-                if os.path.lexists(path):
+                if part_exists(path):
                     with opened(path, LIMIT, empty=True):
                         path.unlink()
+        except TimeoutError:
+            raise
         except (OSError, ValueError):
             failed = True
     syncdir()
@@ -302,6 +315,8 @@ def encrypt(settings):
         try:
             with locked():
                 failed = prune()
+        except TimeoutError:
+            raise
         except OSError:
             failed = True
         if failed:
@@ -358,8 +373,21 @@ def newest_verified_ack(fallback):
 
 def update_pointer(record, created):
     current = OUT / "offhost-receipt.json"
-    exists = os.path.lexists(current)
-    if exists:
+    try:
+        info = current.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None and stat.S_ISLNK(info.st_mode):
+        # Keep the link bytes as inert evidence before replacing just this
+        # directory entry. Never resolve the target or use it as an ACK.
+        link = os.readlink(os.fsencode(current))
+        fd, _ = tempfile.mkstemp(prefix="invalid-ack-link-", suffix=".bin", dir=OUT)
+        with os.fdopen(fd, "wb") as evidence:
+            evidence.write(link)
+            evidence.flush()
+            os.fsync(evidence.fileno())
+        syncdir()
+    elif info is not None:
         try:
             prior = transfer_receipt(current)
             require(transfer_receipt(OUT / (prior["name"] + ".ack.json")) == prior)
@@ -384,7 +412,7 @@ def update_pointer(record, created):
     # Missing also covers interruption between quarantine and atomic publish.
     newest = newest_verified_ack(record)
     save(current, newest)
-    if exists or not created or newest != record:
+    if info is not None or not created or newest != record:
         sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
 
 
@@ -445,9 +473,9 @@ def serve(command):
         if command == "list":
             lines = []
             incomplete = False
-            for name in sorted(os.listdir(OUT)):
-                if not NAME.fullmatch(name):
-                    continue
+            # A crash can leave just a sidecar. Count each publication once.
+            names = {m[1] for part in os.listdir(OUT) if (m := PART.fullmatch(part))}
+            for name in sorted(names):
                 try:
                     if time.time() - stamp(name)[0] > TTL:
                         continue

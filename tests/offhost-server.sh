@@ -63,6 +63,63 @@ with (C['BACKUPS']/'.backup.lock').open('rb') as lock, contextlib.ExitStack() as
     C['pin_v4'](stack)
     assert delays==[300,300]
 PY
+# Sidecars alone flag an incomplete list, even with no ciphertext to enumerate.
+python3 -IB - <<'PY'
+import contextlib, io, runpy, signal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+g=runpy.run_path("/app/scripts/offhost.py")["serve"].__globals__
+day=g["iso"]().replace("-","").replace(":","")
+with TemporaryDirectory() as folder:
+    root=g["OUT"]=Path(folder)
+    orphan=root/f"libetech-ai-os-{day}.dump.age"
+    (root/(orphan.name+".ack.json")).touch()
+    (root/"libetech-ai-os-20000101T000000Z.dump.age.sha256").touch()
+    (root/(orphan.name+".meta.json.sha256")).touch()
+    def check_list(broken):
+        out,err=io.StringIO(),io.StringIO()
+        with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+            try: g["serve"]("list")
+            except ValueError:
+                assert broken and g["ERROR"]==b"OFFHOST_LIST_INCOMPLETE\n"
+            else:
+                assert not broken and err.getvalue().startswith("OFFHOST_UTC ")
+        assert not out.getvalue()
+    check_list(False)
+    for suffix in (".sha256",".meta.json"):
+        side=root/(orphan.name+suffix)
+        side.touch()
+        check_list(True)
+        assert side.exists()
+        side.unlink()
+
+# Exercise the real SIGALRM handler at each cleanup boundary. None of
+# these interrupts may turn into a partial cleanup followed by publish.
+signal.signal(signal.SIGALRM,g["timeout"])
+def interrupt(*args,**kwargs):
+    signal.raise_signal(signal.SIGALRM)
+for part in (".offhost-stale","libetech-ai-os-20000101T000000Z.dump.age.sha256",None):
+    with TemporaryDirectory() as folder:
+        root=g["OUT"]=Path(folder)
+        if part: (root/part).touch()
+        published=[]
+        hooks={"opened" if part else "prune":interrupt,"publish":lambda _: published.append(True)}
+        with patch.dict(g,hooks):
+            try: g["encrypt"]({})
+            except TimeoutError: assert g["ERROR"]==b"OFFHOST_TIMEOUT\n"
+            else: raise AssertionError("alarm swallowed")
+            assert not published and (not part or (root/part).exists())
+with TemporaryDirectory() as folder:
+    root=g["OUT"]=Path(folder)
+    part=root/"libetech-ai-os-20000101T000000Z.dump.age"
+    part.touch()
+    with patch.object(Path,"lstat",interrupt), patch.dict(g,{"publish":lambda _: published.append(True)}):
+        try: g["encrypt"]({})
+        except TimeoutError: assert g["ERROR"]==b"OFFHOST_TIMEOUT\n"
+        else: raise AssertionError("alarm swallowed by existence check")
+    assert not published and part.exists()
+PY
 # Exhaust the free-space budget without filling the host.
 python3 -IB - <<'PY'
 import runpy,sys,shutil
@@ -138,6 +195,13 @@ done
 unlink "$unfinished.meta.json"
 unlink "$unfinished.sha256"
 unlink "$unfinished"
+for suffix in .sha256 .meta.json; do
+  touch "$unfinished$suffix"
+  serve list >/tmp/list.out 2>/tmp/list.err
+  test "$(cat /tmp/list.out)" = "$cipher $(stat -c %s "$target") $hash"
+  grep -qx OFFHOST_LIST_INCOMPLETE /tmp/list.err
+  unlink "$unfinished$suffix"
+done
 # Keep stdout blocked on a real pipe. The publisher/other SSH calls still acquire OUT.
 python3 -IB - "$out" "$cipher" <<'PY'
 import os,sys,fcntl,subprocess,signal
@@ -231,12 +295,44 @@ with TemporaryDirectory() as folder:
     ack(a,True)
     ack(b)
     assert ptr.read_bytes()==last and file(a).read_bytes()==first and file(b).read_bytes()==last
+    # A fresh ACK must succeed even if the summary links to an older ACK.
+    before=api["identity"](file(a).stat())
+    fresh=add(4)
     ptr.unlink()
     ptr.symlink_to(file(a))
-    try: ack(a)
+    ack(fresh,True)
+    expected=file(fresh).read_bytes()
+    assert not ptr.is_symlink() and ptr.read_bytes()==expected
+    assert api["identity"](file(a).stat())==before and file(a).read_bytes()==first
+    ack(fresh)
+    assert file(fresh).read_bytes()==expected
+    # An older retry still restores the newest valid ACK. Keep raw link
+    # bytes as private regular files, including dangling and cyclic links.
+    links=[os.fsencode(file(a)),b"../missing-\xff",os.fsencode(ptr.name)]
+    for link in links[1:]:
+        ptr.unlink()
+        os.symlink(link,os.fsencode(ptr))
+        ack(a,True)
+        assert not ptr.is_symlink() and ptr.read_bytes()==expected
+    evidence=list(root.glob("invalid-ack-link-*.bin"))
+    assert all(stat.S_ISREG(f.lstat().st_mode) and stat.S_IMODE(f.lstat().st_mode)==0o600 for f in evidence)
+    assert sorted(f.read_bytes() for f in evidence)==sorted(links)
+    # A summary hard link must still be refused without altering either entry.
+    ptr.unlink()
+    os.link(file(a),ptr)
+    try: ack(fresh)
     except (ValueError,OSError): pass
-    else: raise AssertionError("unsafe pointer accepted")
-    assert ptr.is_symlink() and file(a).read_bytes()==first
+    else: raise AssertionError("hard link accepted")
+    assert ptr.samefile(file(a)) and file(a).read_bytes()==first
+    ptr.unlink()
+    ack(fresh,True)
+    # No recovery exception for individual ACKs.
+    file(fresh).unlink()
+    file(fresh).symlink_to(file(a))
+    try: ack(fresh)
+    except (ValueError,OSError): pass
+    else: raise AssertionError("individual ACK link accepted")
+    assert file(fresh).is_symlink() and file(a).read_bytes()==first and ptr.read_bytes()==expected
 PY
 deny serve "ack-drill $cipher $hash 80 true"
 deny serve "ack-drill $cipher $hash +81 true"
