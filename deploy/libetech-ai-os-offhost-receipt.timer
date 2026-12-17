@@ -1,0 +1,10 @@
+# Schedule contract for an isolated test host only. Deliberately no [Install] section.
+[Unit]
+Description=OQ-72 offline laboratory receipt schedule
+ConditionPathExists=/etc/oq72/lab-only
+
+[Timer]
+OnCalendar=*-*-* *:05:00 Asia/Ho_Chi_Minh
+AccuracySec=1m
+Persistent=true
+Unit=libetech-ai-os-offhost-receipt.service

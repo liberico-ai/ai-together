@@ -1,0 +1,24 @@
+# Offline role contract only. No live adapter or activation marker is distributed.
+[Unit]
+Description=OQ-72 offline laboratory publish
+ConditionPathExists=/etc/oq72/lab-only
+ConditionFileIsExecutable=/usr/local/libexec/oq72-lab/publish
+After=libetech-ai-os-offhost-prepare.service
+
+[Service]
+Type=oneshot
+User=oq72-publish
+Group=oq72-publish
+StateDirectory=oq72-lab-publish
+StateDirectoryMode=0700
+Environment=LIBETECH_OFFHOST_PREPARE=0 LIBETECH_OFFHOST_SEND=0
+ExecStart=/usr/local/libexec/oq72-lab/publish
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+TimeoutStartSec=15min
