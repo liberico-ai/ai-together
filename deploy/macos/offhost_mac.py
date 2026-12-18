@@ -2,6 +2,7 @@
 import ctypes
 import secrets
 import signal
+import selectors
 import time
 import datetime as dt
 import fcntl
@@ -21,9 +22,9 @@ ROOT = Path.home() / ".libetech-pull"
 STORE = ROOT / "archives"
 SSH = "/usr/bin/ssh"
 ANCILLARY = Path(__file__).resolve().parent
-NAME = re.compile(r"libetech-ai-os-([0-9]{8}T[0-9]{6}Z)(?:-(0[1-9]|[1-9][0-9]))?\.dump\.age")
+NAME = re.compile(r"libetech-ai-os-([0-9]{8}T[0-9]{6}Z)(?:-(0[1-9]|[1-9][0-9]))?\.dump")
 SHA = re.compile("[a-f0-9]{64}")
-MAX_BYTES = 540 * 1024**2
+MAX_BYTES = 512 * 1024**2
 TRANSFER_LIMIT = 4 * MAX_BYTES
 ICT = dt.timezone(dt.timedelta(hours=7))
 CLEAN = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(Path.home()), "LC_ALL": "C"}
@@ -91,15 +92,19 @@ def instant(name):
     return utc.astimezone(ICT), int(match[2] or 0)
 
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
+def require_filevault():
+    # An encrypted startup volume does not cover an external archive mount.
+    stage("FILEVAULT")
+    data_device = Path("/System/Volumes/Data").stat().st_dev
+    require(ROOT.stat().st_dev == STORE.stat().st_dev == data_device)
+    require(bounded(["/usr/bin/fdesetup", "status"], seconds=10, cap=256) == b"FileVault is On.\n")
 
 
 def sidecar(name, checksum):
     return f"{checksum}  {name}\n".encode()
 
 
-def check_cipher(file, checksum, size=None):
+def check_dump(file, checksum, size=None):
     h = hashlib.sha256()
     with checked(file, MAX_BYTES) as stream:
         total = 0
@@ -108,7 +113,7 @@ def check_cipher(file, checksum, size=None):
             if not block:
                 break
             if not total:
-                require(block.startswith(b"age-encryption.org/v1\n"))
+                require(block.startswith(b"PGDMP"))
             h.update(block)
             total += len(block)
             require(total <= MAX_BYTES)
@@ -124,7 +129,7 @@ def pair(name, expected=None, size=None):
     checksum = saved[:64].decode("ascii")
     require(SHA.fullmatch(checksum) and saved == sidecar(name, checksum) and
             (expected is None or expected == checksum))
-    check_cipher(directory / name, checksum, size)
+    check_dump(directory / name, checksum, size)
     return checksum
 
 
@@ -134,6 +139,49 @@ class IncompleteListing(Exception):
     def __init__(self, rows):
         super().__init__("LIST_INCOMPLETE")
         self.rows = rows
+
+
+def ssh_diagnostics(argv, stream, limit, seconds):
+    # Drain stderr even when a banner exceeds stdout's file-size limit.
+    # Only retain exact, LF-terminated protocol lines. Ignore a long line
+    # until its delimiter, including fragments that straddle read boundaries.
+    deadline = time.monotonic() + seconds
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream,
+                             stderr=subprocess.PIPE, env=CLEAN, preexec_fn=limit)
+    flags = set()
+    clock = None
+    line = b""
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stderr, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError()
+                block = os.read(child.stderr.fileno(), 8192)
+                if not block:
+                    break
+                chunks = block.split(b"\n")
+                for i, part in enumerate(chunks):
+                    line += part[:65-len(line)]
+                    if i == len(chunks)-1:
+                        break
+                    if line in (b"OFFHOST_LIST_INCOMPLETE", b"OFFHOST_ACK_RECOVERED",
+                                b"OFFHOST_DRILL_RECOVERED", b"OFFHOST_DUMP_MISSING"):
+                        flags.add(line)
+                    elif line.startswith(b"OFFHOST_UTC"):
+                        clock = (int(line[12:]) if clock is None and
+                                 re.fullmatch(rb"OFFHOST_UTC [1-9][0-9]{9}", line) else False)
+                    line = b""
+        rc = child.wait(timeout=max(0, deadline-time.monotonic()))
+        if rc:
+            raise subprocess.CalledProcessError(rc, argv)
+        return flags, None if line.startswith(b"OFFHOST_UTC") else clock
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stderr.close()
 
 
 def request(config, command, cap=1024, output=None, *, clock=False):
@@ -159,38 +207,34 @@ def request(config, command, cap=1024, output=None, *, clock=False):
 
     # No shell evaluation. A hostile response cannot exhaust RAM or fill the destination disk.
     stream = output if output is not None else tempfile.TemporaryFile(dir=ROOT)
-    warning = None
     try:
-        # RLIMIT_FSIZE also bounds this private diagnostic stream. Never echo SSH output.
-        if command == "list" or command.startswith("ack "):
-            warning = tempfile.TemporaryFile(dir=ROOT)
-        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream,
-                       stderr=warning if warning is not None else subprocess.DEVNULL,
-                       env=CLEAN, check=True, preexec_fn=limit, timeout=30 if clock else 600)
-        require(stream.tell() <= cap)
         if output is not None:
+            subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
+                           env=CLEAN, check=True, preexec_fn=limit, timeout=600)
+            require(stream.tell() <= cap)
             stream.flush()
             os.fsync(stream.fileno())
             return
+        flags, sample = ssh_diagnostics(argv, stream, limit, 30 if clock else 600)
         stream.seek(0)
         data = stream.read(cap+1)
-        if warning is not None:
-            warning.seek(0)
-            diagnostic = warning.read(cap+1).splitlines()
-            if command.startswith("ack "):
-                if data == b"OK\n" and b"OFFHOST_ACK_RECOVERED" in diagnostic:
-                    sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
-            elif b"OFFHOST_LIST_INCOMPLETE" in diagnostic:
+        require(len(data) <= cap)
+        if command == "list":
+            if b"OFFHOST_LIST_INCOMPLETE" in flags:
                 raise IncompleteListing(data)
             if clock:
-                # Never parse stdout or arbitrary SSH diagnostics as time.
-                samples = [line for line in diagnostic if line.startswith(b"OFFHOST_UTC")]
-                require(len(samples) == 1 and re.fullmatch(rb"OFFHOST_UTC [1-9][0-9]{9}", samples[0]))
-                return int(samples[0].split()[1])
+                require(type(sample) is int)
+                return sample
+        elif data == b"OK\n":
+            if command.startswith("ack "):
+                if b"OFFHOST_ACK_RECOVERED" in flags:
+                    sys.stderr.write("OFFHOST_ACK_RECOVERED\n")
+                if b"OFFHOST_DUMP_MISSING" in flags:
+                    sys.stderr.write("OFFHOST_DUMP_MISSING\n")
+            elif command.startswith("ack-drill ") and b"OFFHOST_DRILL_RECOVERED" in flags:
+                sys.stderr.write("OFFHOST_DRILL_RECOVERED\n")
         return data
     finally:
-        if warning is not None:
-            warning.close()
         if output is None:
             stream.close()
 
@@ -212,7 +256,7 @@ def listing(data, now):
 def local_name(name):
     stamp, seq = instant(name)
     base = stamp.astimezone(dt.timezone.utc).strftime("libetech-ai-os-%Y%m%dT%H%M%SZ")
-    result = base + (f"-{seq:02d}" if seq else "") + ".dump.age"
+    result = base + (f"-{seq:02d}" if seq else "") + ".dump"
     require(name == result)
     return result
 
@@ -254,7 +298,7 @@ def quota(config, entries):
             daily[day] = daily.get(day, 0) + 1
     extra = 0
     for name, (size, _) in entries.items():
-        if os.path.lexists(STORE / name) or os.path.lexists(STORE / (".quarantine-" + name)):
+        if os.path.lexists(STORE / name):
             continue
         day = instant(name)[0].date()
         daily[day] = daily.get(day, 0) + 1
@@ -276,7 +320,7 @@ def receive(config, name, size, checksum):
         with (incoming / name).open("xb") as dest:
             request(config, "get " + name, size, dest)
         stage("CHECKSUM")
-        check_cipher(incoming / name, checksum, size)
+        check_dump(incoming / name, checksum, size)
         write(incoming / (name + ".sha256"), sidecar(name, checksum))
         sync(incoming)
         stage("PUBLISH")
@@ -288,7 +332,11 @@ def receive(config, name, size, checksum):
 
 def pull_one(config, name, size, checksum, reserve):
     stage("LOCAL_PAIR")
-    require(not os.path.lexists(STORE / (".quarantine-" + name)))
+    # A second copy is a new admission, including the daily limit.
+    # A pre-existing quarantine is never removed or used as a source.
+    evidence = STORE / (".quarantine-" + name)
+    if os.path.lexists(evidence):
+        private(evidence)
     if not os.path.lexists(STORE / name):
         quota(config, {name: (size, checksum)})
         if not reserve(size):
@@ -472,7 +520,6 @@ def retention(today, config):
 
 def bounded(argv, seconds=30, stdin=subprocess.DEVNULL, cap=4096):
     # Keep the pipe and the CLI bounded even if a restore prints without limit.
-    import selectors
     deadline = time.monotonic() + seconds
     child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              env=CLEAN, start_new_session=True)
@@ -540,7 +587,7 @@ def cancelled(*_):
     raise DrillCancelled()
 
 
-def sandbox(cli, create_args, decoder, cipher, expected, timeout=1200):
+def sandbox(cli, create_args, dump, expected, timeout=1200):
     name = "oq72-drill-" + secrets.token_hex(16)
     old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     for s in old:
@@ -549,23 +596,10 @@ def sandbox(cli, create_args, decoder, cipher, expected, timeout=1200):
         stage("DOCKER_CREATE")
         created = bounded(cli + ["create", "--name", name] + create_args, seconds=60)
         require(re.fullmatch(rb"[a-f0-9]{64}\n", created))
-        stage("DECRYPT")
-        # A direct pipe keeps decrypted bytes out of the filesystem and Python heap.
-        child = subprocess.Popen(decoder, stdin=cipher, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 env=CLEAN, start_new_session=True)
-        try:
-            stage("RESTORE")
-            output = bounded(cli + ["start", "-a", "-i", name], timeout, stdin=child.stdout, cap=128)
-            child.stdout.close()
-            stage("DECRYPT")
-            require(child.wait(timeout=10) == 0)
-            stage("RESTORE_RECEIPT")
-            require(output == expected)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait()
-            child.stdout.close()
+        stage("RESTORE")
+        output = bounded(cli + ["start", "-a", "-i", name], timeout, stdin=dump, cap=128)
+        stage("RESTORE_RECEIPT")
+        require(output == expected)
     finally:
         for s in old:
             signal.signal(s, signal.SIG_IGN)
@@ -582,20 +616,8 @@ def table_count():
     return count
 
 
-def exercise(config, name, identity):
-    stage("AGE_PIN")
-    age = ROOT / "age"
-    st = age.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
-            and stat.S_IMODE(st.st_mode) == 0o700 and st.st_size < 64*1024**2)
-    require(sha(age.read_bytes()) == config["ageSha256"])
-    require(bounded([str(age), "--version"], 10).strip() in (b"v1.4.0", b"1.4.0"))
+def exercise(config, name, checksum):
     cli = engine()
-    stage("IDENTITY")
-    require(identity.is_absolute() and identity.resolve() == identity and
-            str(identity).startswith("/Volumes/") and not str(identity).startswith(str(ROOT) + "/"))
-    with checked(identity, 65536):
-        pass
     stage("IMAGE_PIN")
     image = config["image"]
     require(re.fullmatch("sha256:[a-f0-9]{64}", image))
@@ -607,9 +629,10 @@ def exercise(config, name, identity):
     for entry in ("migrations", "deploy/pre-restore.sql", "deploy/post-restore.sql", "deploy/restore-plan.py",
                   "scripts/verify-backup.sh", "deploy/macos/offhost-sandbox.sh", "deploy/offhost-policy.json"):
         args.extend(["-v", str(repo / entry) + ":/app/" + entry + ":ro"])
-    args.extend(["--entrypoint", "/bin/bash", image, "/app/deploy/macos/offhost-sandbox.sh", name[:-4]])
-    with checked(STORE / name / name, MAX_BYTES) as cipher:
-        sandbox(cli, args, [str(age), "-d", "-i", str(identity)], cipher, f"V4_OK {table_count()} 0\n".encode())
+    args.extend(["--entrypoint", "/bin/bash", image, "/app/deploy/macos/offhost-sandbox.sh", name, checksum])
+    # The container checks the received bytes against the original ACK digest.
+    with checked(STORE / name / name, MAX_BYTES) as dump:
+        sandbox(cli, args, dump, f"V4_OK {table_count()} 0\n".encode())
 
 
 def record_drill(name, checksum, passed):
@@ -645,11 +668,11 @@ def report(config, row):
     require(request(config, ack) == b"OK\n")
 
 
-def drill(config, name, identity):
+def drill(config, name):
     stage("LOCAL_PAIR")
     checksum = pair(name)
     try:
-        exercise(config, name, identity)
+        exercise(config, name, checksum)
     except Exception:
         failure = ERROR
         try:
@@ -667,6 +690,7 @@ def main():
     private(STORE)
     config = json.loads(read(ROOT / "config.json", 8192))
     require(config.get("enabled") is True)
+    require_filevault()
     stage("LOCK")
     fd = os.open(ROOT / "run.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
@@ -680,14 +704,19 @@ def main():
                 count = pull(config, now)
             stage("CLOCK")
             current = dt.datetime.now(ICT)
-            require(abs((current-now).total_seconds() - (time.monotonic()-started)) <= 60)
+            drift = (current-now).total_seconds() - (time.monotonic()-started)
+            # A suspended Mac may stop its monotonic clock. Keep the same
+            # deletion veto and distinguish an ambiguous wake from bad UTC.
+            if drift > 60:
+                stage("WAKE_OR_CLOCK")
+            require(abs(drift) <= 60)
             retention(current.date(), config)
             stage("STAGING_CLEANUP")
             require(not incomplete)
             if sys.argv[1:] == ["pull"]:
                 print("PULL_OK", count)
-        elif sys.argv[1:2] == ["drill"] and len(sys.argv) == 4:
-            drill(config, sys.argv[2], Path(sys.argv[3]))
+        elif sys.argv[1:2] == ["drill"] and len(sys.argv) == 3:
+            drill(config, sys.argv[2])
             print("DRILL_OK")
         elif sys.argv[1:2] == ["retry"] and len(sys.argv) == 3:
             stage("DRILL_RECORD")

@@ -4,7 +4,7 @@ import {lstat,open,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {z} from 'zod';
 
-const archive=/^libetech-ai-os-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-(?:0[1-9]|[1-9]\d))?\.dump\.age$/;
+const archive=/^libetech-ai-os-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-(?:0[1-9]|[1-9]\d))?\.dump$/;
 const receipt=z.strictObject({
   name:z.string().regex(archive),sha256:z.string().regex(/^[a-f0-9]{64}$/),
   device:z.literal('pull-01'),receivedAt:z.string().datetime(),
@@ -58,7 +58,7 @@ async function collect(backupDir?:string) {
     const meta=await read(ack.name+'.meta.json');
     const saved=receipt.parse(await read(ack.name+'.ack.json'));
     const shaMatch=info.isFile() && info.nlink===1n && (info.mode&0o777n)===0o600n &&
-      Number(info.uid)===process.getuid?.() && info.size>0n && info.size<=540n*1024n*1024n &&
+      Number(info.uid)===process.getuid?.() && info.size>0n && info.size<=512n*1024n*1024n &&
       meta.name===ack.name && meta.sha256===ack.sha256 && meta.bytes===Number(info.size) &&
       meta.identity===[info.dev,info.ino,info.mtimeNs,info.ctimeNs].join(':') &&
       JSON.stringify(saved)===JSON.stringify(ack) &&

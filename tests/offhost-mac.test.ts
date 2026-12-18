@@ -1,11 +1,12 @@
 import {spawnSync} from 'node:child_process';
+import policy from '../deploy/offhost-policy.json';
 import {resolve} from 'node:path';
 import {test,expect} from 'vitest';
 
 test('Mac pull, local retention, pinned SSH stub and receipt order',()=>{
   const p=spawnSync('python3',['-IB','tests/offhost-client.py'],{encoding:'utf8',timeout:120000});
   expect(p.status,p.stderr.slice(-1200)).toBe(0);
-  expect(p.stderr).toMatch(/Ran 39 tests/);
+  expect(p.stderr).toMatch(/Ran 47 tests/);
 },130000);
 
 const image=process.env.OQ72_TEST_IMAGE;
@@ -17,7 +18,7 @@ test('isolated PG16 exercise uses V4, drops the temporary DB and rejects damage'
   args.push('-v',resolve('tests/offhost-v4-fixture.sh')+':/fixture:ro','--entrypoint','/bin/bash',image!,'/fixture');
   const p=spawnSync('docker',args,{encoding:'utf8',timeout:240000});
   expect(p.status,p.stderr.slice(-400)).toBe(0);
-  expect(p.stdout.trim()).toBe('V4_OK 81 0');
+  expect(p.stdout.trim()).toBe('V4_OK '+policy.matchedTables+' 0');
 },250000);
 
 test('real local Docker removes a loaded synthetic tmpfs after timeout and SIGTERM',()=>{

@@ -1,8 +1,8 @@
 #!/bin/bash
-# Inside a disposable, networkless, non-root PG16 container only. Input is the decrypted stream.
+# Inside a disposable, networkless, non-root PG16 container only. Check the V4 stream before restore.
 set -euo pipefail
 umask 077
-[[ $# -eq 1 && $1 =~ ^libetech-ai-os-[0-9]{8}T[0-9]{6}Z(-[0-9]{2})?\.dump$ ]]
+[[ $# -eq 2 && $2 =~ ^[a-f0-9]{64}$ && $1 =~ ^libetech-ai-os-[0-9]{8}T[0-9]{6}Z(-[0-9]{2})?\.dump$ ]]
 [[ "$(id -u)" != 0 && "$(postgres --version)" == *" 16."* ]]
 [[ "$(stat -f -c %T /tmp)" == tmpfs && -d /app/migrations ]]
 work=$(mktemp -d /tmp/drill.XXXXXXXX)
@@ -11,7 +11,8 @@ mkdir -m700 "$LIBETECH_BACKUP_DIR"
 cd "$LIBETECH_BACKUP_DIR"
 head -c 536870913 > "$1"
 [[ "$(stat -c %s "$1")" -le 536870912 && "$(head -c 5 "$1")" == PGDMP ]]
-sha256sum "$1" > "$1.sha256"
+printf '%s  %s\n' "$2" "$1" > "$1.sha256"
+sha256sum --check --status "$1.sha256"
 initdb -U postgres -D "$work/pg" --no-locale -E UTF8 -A trust --no-sync >/dev/null
 pg_ctl -D "$work/pg" -w -l "$work/pg.log" -o "-F -h '' -k $work -p 5471" start >/dev/null
 trap 'pg_ctl -D "$work/pg" -w -m immediate stop >/dev/null' EXIT
