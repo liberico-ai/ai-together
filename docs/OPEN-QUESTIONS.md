@@ -1393,7 +1393,8 @@ Các sai khác ghi nhận khi đối chiếu trực tiếp mã nguồn `NousRese
 
 Các giới hạn phạm vi và điểm cần Chairman quyết định sau lát V4 (GIAO VIỆC 11). Ghi nối cuối tệp để giữ nguyên số dòng các mục trước.
 
-- **OQ-72 — Đã chọn A, còn mở để nghiệm thu bản sao ngoài máy (off-host).**
-  - **Quyết định 17/12/2026.** Mac mini do Chairman kiểm soát kéo bản mã bằng khóa SSH riêng. Máy chủ mã hóa nguyên dump V4, không lọc bảng. Bao gồm chữ đã che trong `analytics.tech_source_notes_held`. Khóa giải mã do Chairman giữ ngoại tuyến. Nếu chuyển sang cloud hay đổi phạm vi kiểm soát phải mở lại quyết định dữ liệu.
-  - **Trạng thái.** Hai phần A1 và A2 đang kiểm mã bằng dữ liệu giả. Cờ mặc định tắt. Chưa chứng minh triển khai hoặc tự chạy trên hai máy. V4 giữ nguyên lịch và 7 bản. Xem [runbook §9–12](RUNBOOK-BACKUP.md#9--oq-72-a--phạm-vi-và-chuẩn-bị-ngoại-tuyến).
-  - **Điều kiện đóng.** Hai lượt tự kéo liên tiếp đúng hạn có ack cho hai dump khác nhau, diễn tập trên Mac mini đạt 81 bảng và hết CSDL tạm, thẻ /ops/status hiển thị đúng cả xanh và đỏ. BoM Tech đối chiếu, Chairman chốt.
+- **OQ-72 — Còn mở, chờ nghiệm thu sao lưu ngoài máy (off-host).**
+  - **Quyết định 18/12/2026, 14:11 ICT.** Chairman thay D1/D2 ngày 17/12, bỏ mã hóa age và quy trình giữ khóa giải mã. Mac mini thuộc quyền kiểm soát của Chairman kéo nguyên dump V4 qua SSH giới hạn lệnh. Giữ nguyên các bảng và quy tắc che dữ liệu hiện hành.
+  - **Rủi ro FA #1 được chấp nhận trong phạm vi này.** Nội dung đã che của IBS HI trong `analytics.tech_source_notes_held` đọc được từ bản sao trong hàng xuất và trên Mac mini khi đã mở khóa máy. FileVault bắt buộc trên ổ chứa kho. Phải loại kho, vùng tạm và bản cô lập khỏi Time Machine, iCloud và các chương trình đồng bộ khác. SSH bảo vệ đường truyền. Người có quyền đọc tệp hoặc giữ khóa SSH kéo có thể lấy toàn bộ dump. Đổi máy đích, phạm vi kiểm soát hoặc chuyển lên cloud phải quyết định lại.
+  - **Trạng thái.** Mặc định tắt. Kiểm mã với dữ liệu giả chưa chứng minh tự chạy. Giữ lịch V4 và 7 bản tại chỗ. Chairman tạo tài khoản chuẩn và duyệt bật. Codex thực hiện hai phía theo [runbook §9–12](RUNBOOK-BACKUP.md#oq72).
+  - **Điều kiện đóng.** Hai lượt kéo tự động liên tiếp đúng hạn có ACK khớp SHA cho hai dump khác nhau, một lượt diễn tập PG16 có ACK khớp SHA, 81 bảng, 0 CSDL tạm và kiểm cả hai trạng thái xanh, đỏ trên `/ops/status`. Codex đối chiếu, Cowork kiểm độc lập, Chairman chốt.

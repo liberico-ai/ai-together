@@ -1,3 +1,4 @@
+import policy from '../deploy/offhost-policy.json';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync,mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
@@ -28,6 +29,16 @@ test.each([-1,0,1])('original UTC + 26h and last exercise + 35d, boundary delta 
   const status=delta>0?'error':'ok';
   expect(evaluateOffhost({...good,dumpAt:iso(hours+delta)},now).status).toBe(status);
   expect(evaluateOffhost({...good,drillAt:iso(days+delta)},now).status).toBe(status);
+});
+
+test('show distinct receipt, dump and exercise faults without echoing input',()=>{
+  for (const [input,label] of [
+    [{invalid:true},'Lỗi biên nhận'],
+    [{shaMatch:false},'Bản sao hoặc SHA không khớp'],
+    [{drillPass:false},'Diễn tập chưa đạt'],
+  ] as const) {
+    expect(evaluateOffhost({...good,...input,detail:'private'},now)).toMatchObject({status:'error',label});
+  }
 });
 
 function snapshot(offhost:unknown) {
@@ -61,11 +72,11 @@ test('legacy and disabled retain V4 health, enabled but absent is unmeasured, fa
   expect(expired.overallStatus).toBe('error');
   const html=renderToStaticMarkup(<OpsStatusView initial={view} nowMs={now}/>);
   expect(html).toContain('Bản sao ngoài máy');
-  expect(html).toContain('Diễn tập 81 bảng');
+  expect(html).toContain('Diễn tập '+policy.matchedTables+' bảng');
   expect(html).not.toContain('pull-01');
 });
 
-test('check pinned metadata without rereading ciphertext, verify receipt, omit names and paths from observer projection',async()=>{
+test('check pinned metadata without rereading dump, verify receipt, omit names and paths from observer projection',async()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'offhost-ops-')));
   const backup=join(root,'backups'),out=join(root,'backups-offhost');
   const write=(name:string,data:string)=>writeFileSync(join(out,name),data,{mode:0o600});
@@ -77,7 +88,7 @@ test('check pinned metadata without rereading ciphertext, verify receipt, omit n
     writeFileSync(join(root,'config','backup.env'),'LIBETECH_OFFHOST_ENABLED=1\n',{mode:0o600});
     mkdirSync(out,{mode:0o700});
     expect(await observeOffhost(backup)).toEqual({enabled:true});
-    const name='libetech-ai-os-20261217T075959Z-01.dump.age';
+    const name='libetech-ai-os-20261217T075959Z-01.dump';
     const sha256=createHash('sha256').update('fake').digest('hex');
     const receipt={name,sha256,device:'pull-01',receivedAt:iso()};
     write(name,'fake');write(name+'.sha256',sha256+'  '+name+'\n');
@@ -86,12 +97,42 @@ test('check pinned metadata without rereading ciphertext, verify receipt, omit n
     write('offhost-receipt.json',JSON.stringify(receipt));write(name+'.ack.json',JSON.stringify(receipt));
     expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('unmeasured');
     const runId=String(now*1000)+'-0123456789abcdef';
-    const drill={...receipt,drillSha256:sha256,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:81,passed:true};
+    const drill={...receipt,drillSha256:sha256,runId,verifiedAt:iso(),drillReceivedAt:iso(),matchedTables:policy.matchedTables,passed:true};
     write('offhost-drill.json',JSON.stringify(drill));
     write('drill-'+runId+'.json',JSON.stringify(drill));
     const value=await observeOffhost(backup);
     expect(snapshot(value).backup.offhost?.status).toBe('ok');
     for(const sensitive of [sha256,name,root,receipt.device]) expect(JSON.stringify(value)).not.toContain(sensitive);
+    const nextId=String((now+1)*1000)+'-0123456789abcdef';
+    const next={...drill,runId:nextId,passed:false,matchedTables:0,verifiedAt:iso(-1),drillReceivedAt:iso(-1)};
+    const red=async()=>{
+      const view=snapshot(await observeOffhost(backup));
+      expect(view.backup.offhost).toMatchObject({status:'error',label:'Lỗi biên nhận'});
+      expect(view.overallStatus).toBe('error');
+      const html=renderToStaticMarkup(<OpsStatusView initial={view} nowMs={now}/>);
+      expect(html).toContain('Lỗi biên nhận');
+      expect(html).not.toContain('Đã nhận · Diễn tập');
+    };
+    unlinkSync(join(out,'offhost-receipt.json'));
+    await red(); // existing drill evidence without the ACK is not an empty store
+    write('offhost-receipt.json',JSON.stringify(receipt));
+    write('offhost-drill.json',JSON.stringify(next));
+    await red(); // latest failed run lost its individual file
+    write('offhost-drill.json',JSON.stringify(drill));
+    write('drill-'+nextId+'.json',JSON.stringify(next));
+    await red(); // interrupted between writing the failure and moving the pointer
+    write('offhost-drill.json',JSON.stringify(next));
+    expect(snapshot(await observeOffhost(backup)).backup.offhost?.label).toBe('Diễn tập chưa đạt');
+    unlinkSync(join(out,'offhost-drill.json'));
+    await red();
+    unlinkSync(join(out,'drill-'+nextId+'.json'));
+    write('offhost-drill.json',JSON.stringify(drill));
+    for (const other of [runId.slice(0,17)+'fedcba9876543210','invalid']) {
+      write('drill-'+other+'.json',JSON.stringify({...drill,runId:other}));
+      await red();
+      unlinkSync(join(out,'drill-'+other+'.json'));
+    }
+    expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('ok');
     for (const drillSha256 of [undefined,'0'.repeat(64)]) {
       const invalid=JSON.stringify({...drill,drillSha256});
       write('offhost-drill.json',invalid);
@@ -134,15 +175,14 @@ test.each([0,39_800,44_000])('offhost shares the 45s unit deadline after %i ms o
   } finally { stat.mockReset();vi.useRealTimers(); }
 },3000);
 
-const bins=process.env.OQ72_TEST_AGE_BIN;
-test('bash with isolated age and forced-command fixtures',()=>{
-  expect(bins,'OQ72_TEST_AGE_BIN is mandatory for A1 acceptance').toBeTruthy();
+test('publish V4 without a transformation and verify forced-command fixtures',()=>{
+  expect(process.env.OQ72_TEST_IMAGE).toBeTruthy();
   const args=['run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL',
     '--security-opt=no-new-privileges','--user=postgres','--tmpfs','/tmp:rw,exec,nosuid,mode=1777,size=900m',
     '-v',resolve('deploy/offhost-policy.json')+':/app/deploy/offhost-policy.json:ro',
     '-v',resolve('scripts')+':/app/scripts:ro','-v',resolve('tests/offhost-server.sh')+':/test.sh:ro',
-    '-v',resolve(bins!)+':/tools:ro','--entrypoint','/bin/bash',
-    process.env.OQ72_TEST_IMAGE || 'libetech-oq72-pr1:isolated','/test.sh'];
+    '--entrypoint','/bin/bash',
+    process.env.OQ72_TEST_IMAGE!,'/test.sh'];
   const done=spawnSync('docker',args,{encoding:'utf8',timeout:90000});
   expect(done.status,done.stderr.slice(-400)).toBe(0);
   expect(done.stdout.trim()).toBe('OFFHOST_SERVER_OK');

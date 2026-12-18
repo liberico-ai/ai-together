@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from unittest.mock import patch
 
@@ -18,7 +19,6 @@ args = ["--pull=never", "--network=none", "--user=postgres", "--read-only", "--c
         "--memory=256m", "--memory-swap=256m", "--pids-limit=32", "--log-driver=none",
         "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777,size=4m", "-i", "--entrypoint", "/bin/bash", image, "-c",
         'cat >/tmp/clear && test "$(cat /tmp/clear)" = PGDMPsynthetic && touch /tmp/loaded && sleep 90']
-decoder = [sys.executable, "-c", "print('PGDMPsynthetic')"]
 
 
 def exercise(cancel):
@@ -42,7 +42,10 @@ def exercise(cancel):
     worker.start()
     try:
         with patch.object(client.secrets,"token_hex",return_value=token):
-            client.sandbox(cli,args,decoder,subprocess.DEVNULL,b"unreachable",timeout=20 if cancel else 6)
+            with tempfile.TemporaryFile() as dump:
+                dump.write(b"PGDMPsynthetic")
+                dump.seek(0)
+                client.sandbox(cli,args,dump,b"unreachable",timeout=20 if cancel else 6)
     except (TimeoutError, client.DrillCancelled) as exc:
         assert ready.is_set(), "missing loaded marker"
         assert isinstance(exc, client.DrillCancelled if cancel else TimeoutError)
