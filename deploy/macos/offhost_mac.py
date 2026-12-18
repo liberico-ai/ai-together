@@ -100,6 +100,30 @@ def require_filevault():
     require(bounded(["/usr/bin/fdesetup", "status"], seconds=10, cap=256) == b"FileVault is On.\n")
 
 
+def require_local_storage(config):
+    # FileVault does not protect copies made by a different backup service.
+    # A custom sync job can target any path: require explicit operator review
+    # bound to this exact private store as well as checking known cloud roots.
+    stage("SYNC_SCOPE")
+    require(ROOT == Path.home() / ".libetech-pull" and STORE == ROOT / "archives")
+    require(STORE.resolve(strict=True) == STORE)
+    prefixes = ("mobile documents", "cloudstorage", "icloud", "dropbox",
+                "onedrive", "google drive", "googledrive", "box sync", "box drive")
+    require(not any(part.casefold().startswith(prefixes) for part in STORE.parts))
+    require(config.get("localOnlyStore") == f"{STORE}:{STORE.stat().st_ino}")
+    stage("TIME_MACHINE")
+    # Sticky exclusion of the parent covers newly created staging directories
+    # and quarantine moves. Check existing quarantines explicitly as well.
+    paths = [ROOT, STORE]
+    for folder in STORE.iterdir():
+        if folder.name.startswith(".quarantine-"):
+            private(folder)
+            paths.append(folder)
+    for folder in paths:
+        status = bounded(["/usr/bin/tmutil", "isexcluded", str(folder)], seconds=10, cap=4096)
+        require(re.fullmatch(rb"\[Excluded\][ \t]+" + re.escape(os.fsencode(folder)) + rb"\n?", status))
+
+
 def sidecar(name, checksum):
     return f"{checksum}  {name}\n".encode()
 
@@ -289,7 +313,9 @@ def quota(config, entries):
     require(all(type(n) is int and n > 0 for n in (limit, reserve)))
     daily = {}
     for entry in STORE.iterdir():
-        name = entry.name.removeprefix(".quarantine-")
+        name = entry.name
+        if name.startswith(".quarantine-"):
+            name = re.sub(r"-[0-9a-f]{16}$", "", name.removeprefix(".quarantine-"))
         if NAME.fullmatch(name):
             try:
                 day = instant(name)[0].date()
@@ -310,7 +336,12 @@ def quota(config, entries):
 def isolate(name):
     target = STORE / name
     if os.path.lexists(target):
-        exclusive_move(target, STORE / (".quarantine-" + name))
+        evidence = STORE / (".quarantine-" + name)
+        # Keep the first name stable. Never replace a previous failed copy.
+        try:
+            exclusive_move(target, evidence)
+        except FileExistsError:
+            exclusive_move(target, STORE / (evidence.name + "-" + secrets.token_hex(8)))
 
 
 def receive(config, name, size, checksum):
@@ -447,11 +478,17 @@ def sweep():
 
 def verified_monthlies(valid):
     directory = ROOT / "drills"
-    if not os.path.lexists(directory):
+    try:
+        directory.lstat()
+    except FileNotFoundError:
         return set()
     private(directory)
+    # A partial directory read must never shrink the protected set. glob
+    # suppresses access and I/O errors, including failures after one result.
+    with os.scandir(directory) as entries:
+        paths = [directory / item.name for item in entries if item.name.endswith(".json")]
     verified = set()
-    for path in directory.glob("*.json"):
+    for path in paths:
         row = json.loads(read(path, 2048))
         name = row["name"]
         require(row["runId"] + ".json" == path.name and type(row["passed"]) is bool)
@@ -481,26 +518,25 @@ def checked_day(today, config):
 
 def retention(today, config):
     stage("RETENTION")
-    valid, failed = {}, False
+    valid, damaged = {}, []
     for name in os.listdir(STORE):
         if not NAME.fullmatch(name):
             continue
         try:
             valid[name] = pair(name)
         except (ValueError, OSError):
-            failed = True
-            try:
-                isolate(name)
-            except OSError:
-                pass
+            damaged.append(name)
+    # Finish the evidence scan before moving any archive, even a damaged one.
+    verified = verified_monthlies(valid)
+    for name in damaged:
+        isolate(name)
     # Never use a missing, corrupt or future replacement to expire a known good restore point.
-    require(not failed)
+    require(not damaged)
     stage("CLOCK")
     require(all(instant(n)[0].date() <= today for n in valid))
     if not valid:
         return
     keep = {max(valid, key=instant)}
-    verified = verified_monthlies(valid)
     if verified:
         keep.add(max(verified, key=instant))
     expired = [n for n in valid if n not in keep and not protected(instant(n)[0].date(), today)]
@@ -691,6 +727,7 @@ def main():
     config = json.loads(read(ROOT / "config.json", 8192))
     require(config.get("enabled") is True)
     require_filevault()
+    require_local_storage(config)
     stage("LOCK")
     fd = os.open(ROOT / "run.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:

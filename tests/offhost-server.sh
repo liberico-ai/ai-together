@@ -331,6 +331,19 @@ with TemporaryDirectory() as folder:
         except TimeoutError: pass
         else: raise AssertionError("alarm swallowed")
     assert api["identity"](file(a).stat())==before and file(a).read_bytes()==first
+    # An alarm while rebuilding the index is not an empty directory.
+    import signal
+    def alarm_on_scan(*args):
+        signal.raise_signal(signal.SIGALRM)
+    signal.signal(signal.SIGALRM,api["timeout"])
+    ptr.unlink()
+    with patch.object(os,"scandir",alarm_on_scan):
+        try: ack(a,True)
+        except TimeoutError: pass
+        else: raise AssertionError("ACK scan swallowed the alarm")
+    assert not ptr.exists() and file(fresh).read_bytes()==expected
+    ack(a,True)
+    assert ptr.read_bytes()==expected
     # A summary hard link must still be refused without altering either entry.
     ptr.unlink()
     os.link(file(a),ptr)
@@ -424,6 +437,21 @@ chmod 0644 "$drill"
 test "$(serve "ack-drill $exported $hash 81 true $r3")" = OK
 cmp "$drill" "$out/drill-$r4.json"
 test "$(stat -c %a "$drill")" = 600
+# Simulate interruption after committing R4 failure, while R3 success is still the pointer.
+cp "$out/drill-$r3.json" "$drill"
+test "$(serve "ack-drill $exported $hash 81 true $r3")" = OK
+cmp "$drill" "$out/drill-$r4.json"
+# A later failed run cannot disappear through either replay or a conflicting resubmission.
+mv "$out/drill-$r4.json" /tmp/r4-private
+for mode in 0600 0644; do
+    chmod "$mode" "$drill"
+    deny serve "ack-drill $exported $hash 81 true $r3"
+    deny serve "ack-drill $exported $hash 81 true $r4"
+    test ! -e "$out/drill-$r4.json"
+    cmp "$drill" /tmp/r4-private
+done
+chmod 0600 "$drill"
+mv /tmp/r4-private "$out/drill-$r4.json"
 other="${r4%-*}-fedcba9876543210"
 deny serve "ack-drill $exported $hash 81 true $other"
 test ! -e "$out/drill-$other.json"

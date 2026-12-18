@@ -1,5 +1,6 @@
 """Local fixtures only. The client copy used by these tests cannot execute SSH."""
 import datetime as dt
+import errno
 import hashlib
 import importlib.util
 import json
@@ -102,7 +103,8 @@ class Pull(unittest.TestCase):
         (self.lab / "mode").write_text("normal")
         for file in ("pull_identity", "known_hosts"):
             (self.lab / file).write_text("local-fixture-only")
-        (self.lab / "config.json").write_text(json.dumps(dict(enabled=True,host="invalid.test",user="lab",port=22,minFreeBytes=1)))
+        (self.lab / "config.json").write_text(json.dumps(dict(enabled=True,host="invalid.test",user="lab",port=22,minFreeBytes=1,
+            localOnlyStore=f"{self.store}:{self.store.stat().st_ino}")))
         shutil.copy(c.POLICY,home/"offhost-policy.json")
         stub = self.lab / "ssh-stub"
         stub.write_text("#!" + sys.executable + "\n" + STUB)
@@ -113,6 +115,18 @@ class Pull(unittest.TestCase):
         code = code.replace('Path("/System/Volumes/Data")', 'ROOT').replace(
             '["/usr/bin/fdesetup", "status"]', '["/bin/echo", "FileVault is On."]')
         self.assertNotIn('/usr/bin/fdesetup',code)
+        tm=self.lab/"tm-stub"
+        tm.write_text("""#!/bin/sh
+test "$1" = isexcluded || exit 4
+case "$2" in
+  "$HOME/.libetech-pull"|"$HOME/.libetech-pull/archives"|"$HOME/.libetech-pull/archives/.quarantine-"*) ;;
+  *) exit 5 ;;
+esac
+printf '[Excluded]    %s\\n' "$2"
+""")
+        tm.chmod(0o700)
+        code=code.replace('"/usr/bin/tmutil"',repr(str(tm)))
+        self.assertNotIn('/usr/bin/tmutil',code)
         (self.lab / MODULE.name).write_text(code)
         for f in MODULE.parent.glob("offhost-*.sh"):
             shutil.copy(f,self.lab)
@@ -205,6 +219,28 @@ class Pull(unittest.TestCase):
         self.assertEqual(isolated.stat().st_ino,before.st_ino)
         self.assertEqual(self.calls.read_text().count("get "),2)
 
+    def test_second_corruption_preserves_both_copies_and_retention_progress(self):
+        self.command()
+        self.target.write_bytes(b"first")
+        self.command(ok=False)
+        first=self.store/(".quarantine-"+self.name)/self.name
+        before=first.stat()
+        self.command()
+        self.target.write_bytes(b"second")
+        old=self.add_copy("libetech-ai-os-20010203T000000Z.dump")
+        self.add_copy("libetech-ai-os-20010205T000000Z.dump")
+        self.assertEqual(self.command("retention",ok=False).stderr,b"OFFHOST_RETENTION\n")
+        self.assertFalse(self.target.exists())
+        second,=self.store.glob(".quarantine-"+self.name+"-*")
+        self.assertTrue(old.exists())
+        self.command("retention")
+        self.assertFalse(old.exists())
+        self.assertEqual(first.read_bytes(),b"first")
+        self.assertEqual(first.stat().st_ino,before.st_ino)
+        self.assertEqual((second/self.name).read_bytes(),b"second")
+        self.assertEqual(self.command(ok=False).stderr,b"OFFHOST_CAPACITY\n")
+        self.assertEqual(self.calls.read_text().count("get "),2)
+
     def test_quarantine_retry_cannot_skip_daily_limit(self):
         self.command()
         self.target.write_bytes(b"bad")
@@ -217,7 +253,8 @@ class Pull(unittest.TestCase):
 
     def test_suspend_veto_preserves_saved_transfer(self):
         with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store), \
-                mock.patch.object(c,"require_filevault"), mock.patch.object(c.time,"monotonic",side_effect=[100,101]), \
+                mock.patch.object(c,"require_filevault"), mock.patch.object(c,"require_local_storage"), \
+                mock.patch.object(c.time,"monotonic",side_effect=[100,101]), \
                 mock.patch.object(c,"retention") as cleanup, \
                 mock.patch.object(c,"pull",return_value=1), \
                 mock.patch.object(sys,"argv",["fixture","pull"]):
@@ -351,6 +388,46 @@ class Pull(unittest.TestCase):
         (dest/(name+".sha256")).write_bytes(c.sidecar(name,self.sha))
         return dest
 
+    def test_only_absent_drills_directory_yields_empty_set(self):
+        directory=self.lab/"drills"
+        real_stat=Path.lstat
+        def fail_stat(path):
+            if path==directory: raise OSError(errno.EIO,"unavailable")
+            return real_stat(path)
+        with mock.patch.object(c,"ROOT",self.lab):
+            self.assertEqual(c.verified_monthlies({}),set())
+            with mock.patch.object(Path,"lstat",fail_stat),self.assertRaises(OSError):
+                c.verified_monthlies({})
+
+    def test_unreadable_drills_abort_all_moves_even_after_one_receipt(self):
+        old=self.add_copy("libetech-ai-os-20010101T000000Z.dump")
+        expired=self.add_copy("libetech-ai-os-20010102T000000Z.dump")
+        self.add_copy(self.name)
+        today=dt.datetime.now(c.ICT).date()
+        directory=self.lab/"drills"
+        real_scan=os.scandir
+        def partial():
+            with real_scan(directory) as entries:
+                yield min(entries,key=lambda entry:entry.name)
+            raise OSError(errno.EIO,"incomplete")
+        with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store), \
+                mock.patch.object(c,"checked_day",return_value=today):
+            c.record_drill(old.name,self.sha,False)
+            c.record_drill(old.name,self.sha,True)
+            self.assertEqual(c.verified_monthlies({old.name:self.sha}),{old.name})
+            for error in [PermissionError(errno.EACCES,"denied"),OSError(errno.EIO,"unavailable"),None]:
+                def scan(path):
+                    if Path(path)!=directory: return real_scan(path)
+                    if error: raise error
+                    return mock.MagicMock(__enter__=mock.Mock(return_value=partial()))
+                with self.subTest(error=error),mock.patch.object(os,"scandir",side_effect=scan), \
+                        mock.patch.object(c,"exclusive_move") as move, mock.patch.object(c.shutil,"rmtree") as delete:
+                    with self.assertRaises(OSError):
+                        c.retention(today,{})
+                    move.assert_not_called()
+                    delete.assert_not_called()
+                    self.assertTrue(old.exists() and expired.exists())
+
     def test_monthly_proof_outlives_failed_retry_and_unverified_newer_copy(self):
         self.command()
         a=self.add_copy("libetech-ai-os-20010101T000000Z.dump")
@@ -462,7 +539,8 @@ class Pull(unittest.TestCase):
         old=self.add_copy("libetech-ai-os-20010203T000000Z.dump")
         self.add_copy(self.name)
         with mock.patch.object(c,"ROOT",self.lab),mock.patch.object(c,"STORE",self.store), \
-                mock.patch.object(c,"require_filevault"), mock.patch.object(c.time,"monotonic",side_effect=[10,200]), \
+                mock.patch.object(c,"require_filevault"), mock.patch.object(c,"require_local_storage"), \
+                mock.patch.object(c.time,"monotonic",side_effect=[10,200]), \
                 mock.patch.object(sys,"argv",["fixture","retention"]):
             with self.assertRaises(ValueError):
                 c.main()
@@ -550,6 +628,47 @@ class Pull(unittest.TestCase):
                          c.sidecar(self.name,self.sha))
         self.command("drill",self.name,"extra",ok=False)
         self.assertNotIn("ack-drill",self.calls.read_text())
+
+    def test_time_machine_requires_exact_positive_status_before_ssh(self):
+        for response in ("[Included]    $2", "", "[Excluded] /other", "[Excluded] $2\\n[Included] $2",
+                         "unknown", "[Excluded] $2"):
+            with self.subTest(response=response):
+                status=1 if response=="[Excluded] $2" else 0
+                (self.lab/"tm-stub").write_text(f'#!/bin/sh\necho "{response}"\nexit {status}\n')
+                self.assertEqual(self.command(ok=False).stderr,b"OFFHOST_TIME_MACHINE\n")
+        self.assertFalse(self.calls.read_text())
+
+    def test_check_each_quarantine_and_both_parents_before_use(self):
+        folder=self.store/(".quarantine-"+self.name)
+        folder.mkdir()
+        for name in (self.lab,self.store,folder):
+            (self.lab/"tm-stub").write_text(
+                '#!/bin/sh\nif [ "$2" = "'+str(name)+'" ]; then echo "[Included] $2"; else echo "[Excluded] $2"; fi\n')
+            for role in ("pull","drill","retention"):
+                self.assertEqual(self.command(role,ok=False).stderr,b"OFFHOST_TIME_MACHINE\n")
+        self.assertFalse(self.calls.read_text())
+
+    def test_unknown_sync_scope_and_moved_store_block_fetch(self):
+        file=self.lab/"config.json"
+        config=json.loads(file.read_bytes())
+        for wrong in (None,True,str(self.store),str(self.store)+":0"):
+            file.write_text(json.dumps({**config,"localOnlyStore":wrong}))
+            self.assertEqual(self.command(ok=False).stderr,b"OFFHOST_SYNC_SCOPE\n")
+        self.assertFalse(self.calls.read_text())
+
+    def test_synced_home_is_denied_even_when_scope_attested(self):
+        for path in ("Library/Mobile Documents/com~apple~CloudDocs","Library/CloudStorage/provider",
+                     "iCloud Drive","Dropbox (Team)","Google Drive","OneDrive - Team"):
+            home=self.lab.parent/path
+            root=home/".libetech-pull"
+            store=root/"archives"
+            store.mkdir(parents=True)
+            with self.subTest(path=path),mock.patch.object(c,"ROOT",root),mock.patch.object(c,"STORE",store), \
+                    mock.patch.object(Path,"home",return_value=home),mock.patch.object(c,"bounded") as runner:
+                with self.assertRaises(ValueError):
+                    c.require_local_storage({"localOnlyStore":f"{store}:{store.stat().st_ino}"})
+                self.assertEqual(c.ERROR,"SYNC_SCOPE")
+                runner.assert_not_called()
 
     def test_filevault_required_before_fetch(self):
         live = self.lab / MODULE.name

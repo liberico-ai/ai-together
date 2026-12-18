@@ -241,6 +241,30 @@ test -f "$R/release/deploy/macos/offhost-drill.sh"
 }
 ```
 
+**Giới hạn bản sao trên Mac mini.** Trước khi cấp quyền kéo, loại cả kho và thư mục chứa dump khỏi Time Machine. Dùng loại trừ gắn với thư mục để các thư mục tạm và cô lập mới nằm trong phạm vi này. Với kho đã có vật chứng, kiểm từng thư mục cô lập. Chỉ chạy trên máy đã duyệt, sau khi kiểm đúng chủ và đường dẫn, dừng nếu có liên kết hoặc thiếu quyền.
+
+```bash
+{
+set -euo pipefail
+test "$R" = "$HOME/.libetech-pull"
+test "$(cd "$R/archives" && pwd -P)" = "$R/archives"
+for dir in "$R" "$R/archives" "$R"/archives/.quarantine-*; do
+  test ! -L "$dir"
+  if [ ! -e "$dir" ] && [ "$dir" = "$R/archives/.quarantine-*" ]; then continue; fi
+  test -d "$dir"
+  test "$(stat -f %u:%Lp "$dir")" = "$(id -u):700"
+  /usr/bin/tmutil addexclusion "$dir"
+  answer="$(/usr/bin/tmutil isexcluded "$dir")"
+  printf '%s\n' "$answer"
+  [[ "$answer" =~ ^\[Excluded\][[:blank:]]+"$dir"$ ]] || exit 1
+done
+}
+```
+
+Mỗi đường dẫn phải hiện đúng một dòng `[Excluded]`. Kiểm riêng cấu hình iCloud Drive, Google Drive, Dropbox, OneDrive, các công cụ đồng bộ, lịch sao lưu và tác vụ tùy chỉnh của máy, kể cả tác vụ sao lưu toàn bộ thư mục nhà. Xác minh chúng không lấy `$R` hay bất cứ thư mục con nào. Ghi người kiểm, giờ, đường dẫn và kết quả vào biên bản nội bộ. Nếu từng có bản nằm ngoài phạm vi, dừng và báo Chairman. Lệnh loại trừ không thu hồi bản đã sao chép.
+
+Mỗi lượt chạy kiểm FileVault, vị trí kho, dấu xác nhận `localOnlyStore` gắn với đường dẫn và inode của kho, cùng kết quả `tmutil isexcluded` trên cả hai thư mục và từng bản cô lập. Máy không thể tự phát hiện mọi tác vụ đồng bộ tùy chỉnh. Khi đổi kho hoặc chính sách đồng bộ, dừng lịch trước, kiểm lại và ghi nhận lại với Chairman trước khi bật.
+
 ## 10 · Ghép đường kéo, ghim máy chủ và image
 
 1. **Codex trên Mac mini.** Tạo khóa SSH riêng cho launchd. Giữ khóa riêng tại chỗ. Chuyển duy nhất `pull_identity.pub` qua kênh nội bộ đã xác minh, đặt tại `$HOME/oq72-inbox/pull_identity.pub` của tài khoản dịch vụ. Ghi vân tay ở máy gửi để đối chiếu độc lập.
@@ -402,12 +426,17 @@ cmp "$latest.sha256" "$B/backups/$latest.sha256"
 2. **Mac mini.** Sau khi bước 1 đạt và được duyệt bật, nạp LaunchAgent. Lượt `RunAtLoad` chạy ngay. Lịch cố định 10:00, 10:20, 10:40 theo giờ Mac. Khi thức dậy các mốc lỡ có thể gộp lại. Lỗi kết nối lúc lấy danh sách được thử lại hai lần, cách 30 giây. FileVault chưa mở hoặc chưa đăng nhập có thể làm lỡ lịch. Phải thấy `PULL_OK` với số dương, mã thoát 0, không có lỗi mới. Dừng nếu chỉ có `PULL_OK 0` hoặc mã lỗi. Không nạp hai lần.
 
 ```bash
+read -rp 'Đã ghi biên bản loại trừ Time Machine và toàn bộ đồng bộ ở §9 cho đúng kho? Nhập LOCAL-ONLY để xác nhận. ' LOCAL_CHECK </dev/tty
+test "$LOCAL_CHECK" = LOCAL-ONLY || exit 1
 python3 - "$R/config.json" <<'PY'
 import json,sys,os
 from pathlib import Path
 p=Path(sys.argv[1])
 data=json.loads(p.read_text())
 assert data['enabled'] is False
+store=p.parent/'archives'
+assert store.is_dir() and store.resolve(strict=True)==store==Path.home()/'.libetech-pull'/'archives'
+data['localOnlyStore']=f"{store}:{store.stat().st_ino}"
 data['enabled']=True
 tmp=p.with_name('config.new')
 with tmp.open('x') as f:
@@ -516,10 +545,16 @@ Lượt kéo lỗi không tự dọn bản hết hạn. Nếu hết dung lượn
 
 Mac dọn các thư mục `.incoming-*` hoặc `.deleting-*` dở khi giữ khóa riêng. Sau khi kéo, Mac áp dụng hợp của 30 ngày, 8 Chủ nhật, ngày 1 trong 12 tháng và bản mới nhất. Giữ điểm ngày 1 đã diễn tập đạt gần nhất tới khi có điểm tháng mới hơn cũng đã kiểm đạt. Bản hỏng được cô lập. Máy chủ không có lệnh xóa trên Mac. Không lấy ngày ACK làm ngày dump.
 
-2. **Máy chủ và Mac mini.** `OFFHOST_LIST_INCOMPLETE` báo máy chủ bỏ qua bản thiếu hoặc hỏng. Kiểm tình trạng xuất bản và metadata tại máy chủ, giữ nguyên bằng chứng. Mac xử lý tiếp các bản hợp lệ khi có lỗi từng mục, ghi ACK sau khi kiểm đĩa, báo mã lỗi đầu tiên khi kết thúc và bỏ qua dọn khi lượt kéo lỗi. Khi `OFFHOST_LIST`, `GET`, `CHECKSUM`, `ACK`, kiểm tuyến, vân tay đã duyệt, quyền 0600/0700 và biên nhận. Máy chủ chỉ nhận bốn dạng `list`, `get NAME`, `ack NAME SHA256`, `ack-drill NAME SHA256 COUNT true|false RUN_ID`. Dùng cả hai bản vòng 5 để nhận cảnh báo phục hồi ACK trên Mac. SHA lấy từ biên nhận lúc diễn tập. Máy chủ so với ACK tải trước khi ghi, từ chối thiếu hoặc lệch SHA. Không dùng lại biên nhận máy chủ thiếu trường `drillSha256` để nghiệm thu. Hết 72 giờ máy chủ từ chối truyền, dọn khi bộ xuất chạy. `OFFHOST_PRUNE_INCOMPLETE` cần kiểm tồn dư riêng. Đĩa đầy có thể ảnh hưởng V4. Lỡ hạn thì ghi nhận khoảng trống, không sửa đồng hồ. Khi SSH thoát thành công và trả đúng một dòng OK, Mac chỉ ghi các mã cảnh báo khớp nguyên dòng kết thúc bằng LF. Kiểm banner SSH trong môi trường thử, kể cả khi dài hơn 1 KiB. Nội dung chẩn đoán thô không được ghi vào nhật ký.
+**Bản cô lập.** `.quarantine-*` có thể chứa dump đọc được. Khi cùng bản hỏng lần nữa, giữ nguyên bản đầu và thêm hậu tố ngẫu nhiên vào tên bản sau. Cả hai tính vào giới hạn ngày và dung lượng. Chúng nằm ngoài lịch dọn tự động 30/8/12. Người vận hành lập biên bản ngay khi phát hiện, ghi tên, thời điểm, quyền, SHA nếu đọc an toàn, nguyên nhân và người giữ. Giữ tại chỗ tối đa 30 ngày trước khi rà soát bắt buộc. Chỉ dọn tay đúng thư mục sau khi đã đối chiếu bản thay thế có SHA khớp và diễn tập đạt, hết nhu cầu điều tra và có duyệt riêng của Chairman. Ghi kết quả vào biên bản. Nếu chưa đủ điều kiện, báo Chairman để ấn định người giữ và ngày xét lại. Không xóa theo mẫu tên hoặc để giải phóng dung lượng.
+
+**Lỗi biên nhận.** Nếu không đọc đủ thư mục `drills`, ngừng dọn và kiểm quyền, đĩa, biên nhận riêng. Nếu con trỏ diễn tập và lần mới nhất không khớp, giờ trùng, hoặc mất tệp riêng, thẻ báo lỗi. Giữ chứng cứ và đối chiếu đúng lần. Không gửi lại kết quả cũ để thay lần mới hơn.
+
+2. **Máy chủ và Mac mini.** `OFFHOST_LIST_INCOMPLETE` báo máy chủ bỏ qua bản thiếu hoặc hỏng. Kiểm tình trạng xuất bản và metadata tại máy chủ, giữ nguyên bằng chứng. Mac xử lý tiếp các bản hợp lệ khi có lỗi từng mục, ghi ACK sau khi kiểm đĩa, báo mã lỗi đầu tiên khi kết thúc và bỏ qua dọn khi lượt kéo lỗi. Khi `OFFHOST_LIST`, `GET`, `CHECKSUM`, `ACK`, kiểm tuyến, vân tay đã duyệt, quyền 0600/0700 và biên nhận. Máy chủ chỉ nhận bốn dạng `list`, `get NAME`, `ack NAME SHA256`, `ack-drill NAME SHA256 COUNT true|false RUN_ID`. Máy chủ và Mac mini phải cùng commit đã duyệt cho giao thức dump V4 nguyên byte. Đối chiếu SHA hai phía trước khi bật. Dừng nếu còn thành phần dùng định dạng cũ. SHA lấy từ biên nhận lúc diễn tập. Máy chủ so với ACK tải trước khi ghi, từ chối thiếu hoặc lệch SHA. Không dùng lại biên nhận máy chủ thiếu trường `drillSha256` để nghiệm thu. Hết 72 giờ máy chủ từ chối truyền, dọn khi bộ xuất chạy. `OFFHOST_PRUNE_INCOMPLETE` cần kiểm tồn dư riêng. Đĩa đầy có thể ảnh hưởng V4. Lỡ hạn thì ghi nhận khoảng trống, không sửa đồng hồ. Khi SSH thoát thành công và trả đúng một dòng OK, Mac chỉ ghi các mã cảnh báo khớp nguyên dòng kết thúc bằng LF. Kiểm banner SSH trong môi trường thử, kể cả khi dài hơn 1 KiB. Nội dung chẩn đoán thô không được ghi vào nhật ký.
 
 | Mã cảnh báo | Đối chiếu |
 |---|---|
+| `OFFHOST_TIME_MACHINE` | Dừng. Kiểm lại từng loại trừ ở §9, kể cả thư mục cô lập. |
+| `OFFHOST_SYNC_SCOPE` | Dừng. Đối chiếu đường dẫn, inode, cấu hình đồng bộ và biên bản trước khi xác nhận lại. |
 | `OFFHOST_ACK_RECOVERED` | Kiểm con trỏ với biên nhận tải hợp lệ mới nhất và giờ nhận gốc. |
 | `OFFHOST_DRILL_RECOVERED` | Kiểm biên nhận diễn tập mới nhất theo giờ thực hiện, kể cả lần thất bại. So ID, SHA, giờ thực hiện và giờ nhận đầu tiên. |
 | `OFFHOST_DUMP_MISSING` | Giữ con trỏ hợp lệ mới hơn. Tìm nguyên nhân mất dump. ACK cũ không chứng minh kho hiện đủ. |

@@ -353,7 +353,11 @@ def newest_verified_ack(fallback):
     # Caller already holds locked() and has verified the incoming archive.
     # A recovery may only promote an independently valid, still available pair.
     best = fallback
-    for path in OUT.glob("*.dump.ack.json"):
+    # glob can suppress OSError, including a timeout raised by SIGALRM.
+    with os.scandir(OUT) as entries:
+        names = [entry.name for entry in entries if entry.name.endswith(".dump.ack.json")]
+    for filename in names:
+        path = OUT / filename
         name = path.name.removesuffix(".ack.json")
         if not NAME.fullmatch(name):
             continue
@@ -483,6 +487,26 @@ def verified_run(run):
     return row
 
 
+def pointed_run(path, info):
+    # A readable ID is a lower bound even on a summary needing permission
+    # repair. Never follow a link or use this unverified hint to certify a run.
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        actual = os.fstat(fd)
+        require(identity(actual) == identity(info) and actual.st_nlink == 1 and
+                actual.st_uid == os.getuid() and actual.st_size <= 2048)
+        data = stream.read(2049)
+        require(len(data) == actual.st_size)
+    try:
+        row = json.loads(data)
+    except (ValueError, RecursionError):
+        return None  # retain malformed summary via preserve_summary
+    run = row.get("runId") if isinstance(row, dict) else None
+    return run if isinstance(run, str) and RUN.fullmatch(run) else None
+
+
 def drill(name, checksum, tables, passed, run):
     result = drill_result(name, checksum, tables, passed, run)
     archive = OUT / ("drill-" + run + ".json")
@@ -492,9 +516,19 @@ def drill(name, checksum, tables, passed, run):
     runs = {run}
     for filename in os.listdir(OUT):
         candidate = filename[6:-5]
-        if filename.startswith("drill-") and filename.endswith(".json") and RUN.fullmatch(candidate):
+        if filename.startswith("drill-") and filename.endswith(".json"):
+            require(RUN.fullmatch(candidate))
             runs.add(candidate)
     latest = max(runs)
+    target = OUT / "offhost-drill.json"
+    info = summary_info(target)
+    prior_id = pointed_run(target, info)
+    if prior_id:
+        # A replay cannot roll back a missing newer receipt, recreate it
+        # with a different outcome, or decide between equal timestamps.
+        require(prior_id[:16] < latest[:16] or prior_id == latest)
+        if prior_id[:16] == run[:16]:
+            require(prior_id == run and not created)
     for candidate in runs:
         if candidate[:16] == run[:16]:
             require(candidate == run)
@@ -507,8 +541,6 @@ def drill(name, checksum, tables, passed, run):
     # An interrupted write can leave a valid but stale summary. Never skip
     # a damaged latest run to make a failed exercise appear successful.
     winner = record if latest == run else verified_run(latest)
-    target = OUT / "offhost-drill.json"
-    info = summary_info(target)
     if info is not None:
         try:
             require(stat.S_ISREG(info.st_mode))
