@@ -1,27 +1,45 @@
-# LibeTech AI OS — live 0.5.0; 0.6.0 candidate
+# AI Together · LibeTech AI OS
 
-Private operational platform for LibeTech: scoped work, evidence and independent technical/business acceptance. The second slice adds username/password organization accounts, persistent PostgreSQL sessions, verified Telegram identity linking, and a read-only bot bridge. Implementation references: `src/server/service.ts:14`, `src/server/identity.ts:64`; live pilot receipt: `docs/TELEGRAM-GROUP-VERIFICATION-20261109T0922.json:1`.
+**Bản web đã nghiệm thu là 0.9.8 theo [biên bản phát hành](docs/RUNBOOK-098-20261207.md#L3-L5).** AI Together gồm ứng dụng LibeTech AI OS, bot `libetech` và bảng việc của Team Tech. Phát triển trên `libetech-ai-os`. Nhánh `main` giữ ứng dụng lab cũ.
 
-Version 0.6.0 is an isolated candidate for first-account Telegram approval by Chairman and one of the three BoM Tech members before issuing an invitation; it is not deployed. See [SPEC-007](docs/SPEC-007-telegram-account-approval.md).
+- [Sổ yêu cầu và thiết kế](docs/SO-YEU-CAU-THIET-KE.md) — tìm yêu cầu theo mã, kênh nhận việc, nguồn quyết định, quyền và câu mở.
+- [Lộ trình](docs/IMPLEMENTATION-ROADMAP.md) — xem từng giai đoạn, bằng chứng còn thiếu và thứ tự làm tiếp.
+- [Kiến trúc ứng dụng](docs/ARCHITECTURE.md) · [Tài khoản và PostgreSQL](docs/SPEC-002-identity-postgres.md) · [Sổ dự án và tài liệu](docs/ADR-002-project-document-ownership.md).
 
-Version 0.5.0 is live at https://libetech.btnet.vn. It adds member registration requests, administrator-reviewed project grants, and scoped bug/idea reports with manager triage. See [SPEC-006](docs/SPEC-006-team-registration-feedback.md) and [the dated deployment record](docs/DELIVERY-005-team-open-20261110.md).
+## Đọc đúng trạng thái
 
-## Current status
+| Mốc giờ Việt Nam | Bằng chứng | Giới hạn |
+|---|---|---|
+| 09/12/2026, 20:30 | [Runbook 0.9.8, dòng 3–5](docs/RUNBOOK-098-20261207.md#L3-L5) ghi gói `0.9.8-20261209b` đạt 5/5 mục §8. | [DELIVERY-028](docs/DELIVERY-028-ops-backup-release-098-20261207.md) mô tả gói trước triển khai. Bản sửa runbook 1.13 có sau nghiệm thu. |
+| 09/12 · mốc nghiệm thu | [Kiểm bản đang nạp](docs/RUNBOOK-098-20261207.md#L4394-L4400) của gói này dùng cầu nối 0.3.7. | Khi kiểm bản mới, đối chiếu biên nhận đúng tiến trình của lần triển khai đó. Không suy phiên bản hiện tại từ tệp trong Git. |
+| 18/12 | [OQ-72](docs/OPEN-QUESTIONS.md#L1396-L1400) có phương án sao lưu ngoài máy và tiêu chí nghiệm thu. | Mã đã gộp, tính năng mặc định tắt. |
 
-The 0.2.0 backend and private PostgreSQL are deployed on d1-ai1 behind the Hermes portal. On 2026-11-09 at 09:22 Vietnam time, live user traffic verified chairman Telegram pairing, an exact-SHA LBRC014 read in LibeAI and scope denial in Libe–Xeca; see [dated evidence](docs/TELEGRAM-GROUP-VERIFICATION-20261109T0922.json). A read-only server inspection at 15:36 confirmed only the activated, Telegram-linked chairman account, one project, one historical reconciliation and zero work/evidence records or live invitations. The 2026-11-09 access gap is historical; the 2026-11-10 registration and feedback rollout is recorded [here](docs/DELIVERY-005-team-open-20261110.md). See [prior flows and data](docs/RESUME-TEAM-ACCESS-20261109.md) and [prior server observation](docs/RESUME-SERVER-OBSERVED-20261109.json). LBRC014 remains a source reconciliation, not a migrated canonical work item or accepted deliverable. The earlier [local verification](docs/VERIFICATION-002-20261108.md) is retained as historical evidence.
+## Làm việc với hệ thống
 
-## Identity flow
+Đăng ký hoặc nhận lời mời, tự đặt mật khẩu, vào phiên tổ chức, lấy mã ghép có hiệu lực năm phút và gửi qua tin riêng với bot. Quyền tra cứu phụ thuộc đồng thời vào tài khoản đã ghép và phạm vi của kênh. Danh tính do hệ thống xác minh. Đăng ký không tự cấp quyền truy cập dự án. Xem [các điểm cần cập nhật về quyền](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
 
-Operator invitation → user chooses password → organization session → five-minute pairing code → private `/libetech_link` command → verified Telegram ID. The bridge intersects the linked user's projects with the actual chat's grants. No actor or tenant comes from model arguments.
+Yêu cầu Tech đi qua bot. Biên nhận IN cho biết hệ thống đã ghi nhận. Muốn kiểm việc đã tạo, tra tiếp quyết định, mã việc và người thực hiện. Tiến độ nội bộ cập nhật trên bảng AI Together. Việc do BU giao giữ liên kết tới thẻ gốc để tránh nhập hai lần.
 
-## Run
+## Chạy thử cục bộ
 
-- `npm ci --ignore-scripts`
-- `npm run build`
-- `npm run start:demo`: existing loopback-only synthetic PGlite workspace, port 3147.
-- Server mode: protected `DATABASE_URL`, `IDENTITY_DATABASE_URL`, `LIBETECH_TENANT_ID`, `LIBETECH_ORIGIN`, optional `LIBETECH_BRIDGE_CONFIG`; `npm start`, loopback 3148. Never combine demo with a server database. Configuration references: `package.json:9`, `src/server/db.ts:44`, `src/server/identity.ts:142`.
-- `npm test -- --coverage`, `npm run typecheck`, `python3 -m unittest discover -s tests -p 'test_bot_bridge.py'`.
+Dùng dữ liệu mẫu PGlite và cấu hình demo tách biệt. Không kết nối demo với cơ sở dữ liệu thật.
 
-Registration requests are public, but project access remains administrator approved. Runtime credentials are not migration credentials and never own tables. All migrations are versioned under `migrations/`. Keep `.runtime`, `.data`, `.env*`, keys and database archives out of source packages and git.
+```sh
+npm ci --ignore-scripts
+npm run build
+npm run start:demo
+```
 
-[Scope and acceptance](docs/SPEC-002-identity-postgres.md) · [Private server install and rollback](docs/DEPLOY-002.md) · [Foundation architecture](docs/ARCHITECTURE.md)
+Kiểm mã bằng `npm run typecheck`, `npm test -- --coverage` và `python3 -m unittest discover -s tests -p 'test_bot_bridge.py'`. Kiểm điều kiện của từng bộ thử trước khi dùng PostgreSQL. [Kịch bản npm](package.json) tách chế độ demo và chế độ máy chủ.
+
+Cấu hình máy chủ do vận hành quản lý riêng. Xem [kết nối](src/server/db.ts), [danh tính](src/server/identity.ts), [nghiệp vụ](src/server/service.ts) và [runbook](docs/RUNBOOK-098-20261207.md). Tách vai chạy ứng dụng khỏi vai migration và chủ bảng. Giữ cấu hình cục bộ, khóa và bản sao dữ liệu ngoài Git và gói nguồn.
+
+## Lịch sử
+
+| Mốc | Điều đã ghi nhận ở thời điểm đó |
+|---|---|
+| 08–09/11 · 0.2.0 | Sau [kiểm cục bộ](docs/VERIFICATION-002-20261108.md), backend và PostgreSQL riêng được triển khai. [Ca Telegram ngày 09/11 lúc 09:22](docs/TELEGRAM-GROUP-VERIFICATION-20261109T0922.json) xác nhận ghép, đọc LBRC014 đúng SHA ở kênh được cấp và từ chối ở nhóm khác. Lúc 15:36 có một tài khoản đã ghép, một dự án, một bản đối soát, chưa có việc, bằng chứng hoặc lời mời còn hạn. LBRC014 khi đó chỉ là bản đối soát nguồn. [Luồng truy cập](docs/RESUME-TEAM-ACCESS-20261109.md) · [quan sát](docs/RESUME-SERVER-OBSERVED-20261109.json) · [cài đặt và quay lui đời đầu](docs/DEPLOY-002.md). |
+| 10/11 · 0.5.0 | [DELIVERY-005](docs/DELIVERY-005-team-open-20261110.md) ghi mở đăng ký, xét quyền dự án và phân loại phản hồi theo [SPEC-006](docs/SPEC-006-team-registration-feedback.md). |
+| Mốc README cũ · 0.6.0 | [SPEC-007](docs/SPEC-007-telegram-account-approval.md) khi đó là ứng viên duyệt tài khoản lần đầu qua Telegram, chưa triển khai ở mốc viết đó. Thẩm quyền hiện hành xem M01 trong sổ. |
+
+[Bản README trước lần cập nhật](https://github.com/liberico-ai/ai-together/blob/103955eca57fea419221c8cbecde30189c048553/README.md) lưu nguyên các chi tiết kỹ thuật, cấu hình chạy và mô tả lịch sử. Các bản kế tiếp được nối theo thời gian ở [lộ trình](docs/IMPLEMENTATION-ROADMAP.md).
