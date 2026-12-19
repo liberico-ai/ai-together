@@ -2,7 +2,7 @@
 
 **AI Together gồm web LibeTech AI OS, bot `libetech` và bảng việc Team Tech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. Phát triển trên `libetech-ai-os`. Nhánh `main` giữ ứng dụng lab cũ.
 
-- [Sổ yêu cầu và thiết kế](docs/SO-YEU-CAU-THIET-KE.md) — tìm yêu cầu theo mã, kênh nhận việc, nguồn quyết định, quyền và câu mở.
+- [Sổ yêu cầu và thiết kế](docs/SO-YEU-CAU-THIET-KE.md) — tìm yêu cầu theo mã, kênh nhận việc, nguồn quyết định, quyền và câu mở. [Nhật ký quyết định](docs/SO-YEU-CAU-THIET-KE.md#quyet-dinh) phân biệt PR ghi quyết định, PR thực hiện và hồ sơ sau merge.
 - [Lộ trình](docs/IMPLEMENTATION-ROADMAP.md) — xem từng giai đoạn, bằng chứng còn thiếu và thứ tự làm tiếp.
 - [Cách nhận và theo dõi yêu cầu](docs/SO-YEU-CAU-THIET-KE.md#bot) · [Các câu hỏi còn mở](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
 
@@ -21,6 +21,14 @@ Bản P2 `7ce317c` đang chạy chưa có trên nhánh `libetech-ai-os` tại `1
 Đăng ký hoặc nhận lời mời, tự đặt mật khẩu, vào phiên tổ chức, lấy mã ghép có hiệu lực năm phút và gửi qua tin riêng với bot. Quyền tra cứu phụ thuộc đồng thời vào tài khoản đã ghép và phạm vi của kênh. Danh tính do hệ thống xác minh. Đăng ký không tự cấp quyền truy cập dự án. Xem [các điểm cần cập nhật về quyền](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
 
 Yêu cầu Tech đi qua bot. Biên nhận IN cho biết hệ thống đã ghi nhận. Muốn kiểm việc đã tạo, tra tiếp quyết định, mã việc và người thực hiện. Tiến độ nội bộ cập nhật trên bảng AI Together. Việc do BU giao và nghiệm thu cập nhật ở thẻ LBROS, giữ liên kết để tránh nhập hai lần.
+
+## Giới hạn cần biết
+
+- **Nhập lô (CV-02).** Đã có hai lô khác nhau trên hệ thống thật. Ca nhập lại cùng nguồn để kiểm chống trùng mới có bằng chứng trên CSDL thử.
+- **Tài liệu (OQ-07).** Trước khi thí điểm bản chuẩn, phải chốt quyền nguồn, chính sách lưu giữ và thử khôi phục thành công chính kho tài liệu.
+- **Nháp AI (OQ-14).** Z4 chưa bật. Cần thiết kế và migration riêng cho danh tính chạy AI. Chairman duyệt bảng phân loại dữ liệu theo mô hình và duyệt riêng việc bật Z4.
+
+Xem [điều kiện và nguồn đối chiếu](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
 
 ## Chạy thử cục bộ
 
