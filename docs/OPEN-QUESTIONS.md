@@ -22,12 +22,12 @@ Ngày 12/11 thống nhất hướng cho 21 câu hỏi đầu tiên. ADR-002 bả
 | <a id="oq-06"></a>**OQ-06** | Việc chưa đối soát | Giữ tham chiếu nguồn và nhãn chưa đối soát. Người quản lý dự án xác nhận ánh xạ trước khi cấp mã việc. | 85–93 |
 | <a id="oq-07"></a>**OQ-07** | Lưu bản chụp | Trước khi thí điểm, chốt quyền truy cập nguồn, thời hạn lưu và thử phục hồi kho bản chuẩn thành công ít nhất một lần. Khi chưa đủ, chỉ quản lý chỉ mục, tham chiếu và nháp, ghi mức kiểm chứng mã băm. Chưa đóng băng, tải lên, duyệt hay công bố bản chuẩn thật. Xem [§5, OQ-07](SO-YEU-CAU-THIET-KE.md#cau-mo). | 94–102 |
 | <a id="oq-08"></a>**OQ-08** | Quyền của bot | Tách quyền tra cứu chỉ đọc khỏi quyền tiếp nhận giới hạn. Kiểm riêng quyền cho từng thao tác ghi. | 103–111 |
-| <a id="oq-09"></a>**OQ-09** | Hai đường nhận tin | Sổ ticket vẫn quản lý trạng thái ticket. Chứng minh cùng một tin nhóm thật đến cả inbox và plugin priority1. Đối soát thủ công hai bản kê do mỗi bên tự xuất. Không đạt thì dừng và trình lại Chairman, giữ nguyên priority1. Xem [§5, OQ-09](SO-YEU-CAU-THIET-KE.md#cau-mo). | 112–120 |
+| <a id="oq-09"></a>**OQ-09** | Hai đường nhận tin | Sổ ticket vẫn quản lý trạng thái ticket. Chứng minh cùng một tin nhóm thật đến cả inbox và plugin priority1. Chờ Chairman duyệt trước khi đối soát thật bằng tay với hai bản kê do mỗi bên tự xuất. Không đạt thì dừng và trình lại Chairman, giữ nguyên priority1. Xem [§5, OQ-09](SO-YEU-CAU-THIET-KE.md#cau-mo). | 112–120 |
 | <a id="oq-10"></a>**OQ-10** | Tin có tệp | Nhận tin qua tuyến ký riêng trong vùng bị proxy chặn. Với tệp, chỉ truyền con trỏ và mã băm. Giới hạn loại và kích thước tệp là đề xuất đã qua kiểm tra kỹ thuật, còn chờ duyệt thành chính sách. | 121–129 |
 | <a id="oq-11"></a>**OQ-11** | Gửi phản hồi | Gateway kéo tin từ hàng gửi và trả biên nhận. Giữ cấu hình gateway, không đổi privacy mode. Ánh xạ đề xuất chưa kích hoạt. Kiểm nhóm, chủ đề và quyền nhận rồi dừng chờ duyệt trước khi gửi thật. | 130–138 |
 | <a id="oq-12"></a>**OQ-12** | Kiểm luồng tài khoản | Kiểm riêng tin nhắn trực tiếp tự động có biên nhận, phiếu đổi quyền và UAT với hai người thực sự bỏ phiếu. UAT thật cần được duyệt riêng. Đối chiếu M01 trước khi áp dụng. | 139–147 |
 | <a id="oq-13"></a>**OQ-13** | Bộ ca quản lý dự án | Giữ tám ca PM riêng với các ca tiếp nhận thật. Phạm vi ban đầu gồm XI-01, XI-07 và XI-08. Hoãn XI-02 đến XI-06. | 148–156 |
-| <a id="oq-14"></a>**OQ-14** | Kỹ năng AI | Thử sáu kỹ năng bằng đầu ra giả lập. Trước khi bật Z4, phải kiểm mã, thiết kế danh tính AI riêng và áp migration tương ứng. Chairman duyệt bảng phân loại dữ liệu cho từng mô hình và quyết định riêng việc bật Z4. Xem [§5, OQ-14](SO-YEU-CAU-THIET-KE.md#cau-mo). | 157–165 |
+| <a id="oq-14"></a>**OQ-14** | Kỹ năng AI | Khi chưa đủ điều kiện, chỉ thử sáu kỹ năng bằng đầu ra giả lập, không gọi mô hình và không cấp khóa cho pipeline AI. Trước khi bật Z4, phải kiểm mã, thiết kế danh tính AI riêng và áp migration tương ứng. Chairman duyệt bảng phân loại dữ liệu cho từng mô hình và chốt nơi chạy kỹ năng cùng bảng đó. Việc bật Z4 cần quyết định riêng của Chairman. Xem [§5, OQ-14](SO-YEU-CAU-THIET-KE.md#cau-mo). | 157–165 |
 | <a id="oq-15"></a>**OQ-15** | Nghiệm thu công việc | Đã chọn (a). Giữ và kiểm hồi quy chia lại việc 3/3 cùng ba sự kiện riêng là đóng ticket, chấp nhận kỹ thuật và nghiệm thu nghiệp vụ. Không mở rộng nghiệm thu sang bằng chứng phi mã, không thêm migration cho bảng `evidence`. Đối chiếu M01. | 166–174 |
 | <a id="oq-16"></a>**OQ-16** | Phụ thuộc tài liệu | Trước hết lưu liên kết và đánh dấu cần xem lại. Sau đó mới truy tác động và thông báo. Mỗi bước giữ quyền đọc của dự án. | 175–183 |
 | <a id="oq-17"></a>**OQ-17** | Đánh giá cá nhân | Hiển thị công việc và độ phủ bằng chứng. Điểm nháp chỉ dùng tham khảo. Cần chốt cách tính, người được xem và mục đích trước khi sử dụng chính thức. | 184–192 |
@@ -42,15 +42,15 @@ Các quyết định 12–14/11 tương ứng với nền tảng tra cứu và t
 
 | Mã | Vấn đề | Hướng xử lý và điều kiện | Dòng cũ |
 |---|---|---|---|
-| <a id="oq-22"></a>**OQ-22** | Cập nhật chỉ mục | Chỉ tác nhân vận hành được phép tạo lại chỉ mục. Tách quyền này khỏi quyền dùng ứng dụng. | 233–242 |
+| <a id="oq-22"></a>**OQ-22** | Cập nhật chỉ mục | Chỉ tác nhân vận hành được chạy bộ chiếu chỉ mục, bằng tay hoặc theo lịch. Giao diện hiển thị thời điểm chiếu. Phải dừng chờ duyệt triển khai trước khi thêm lịch tự chạy. Tách quyền này khỏi quyền dùng ứng dụng. | 233–242 |
 | <a id="oq-23"></a>**OQ-23** | Bằng chứng cầu nối | Giữ nhãn chưa xác minh tới khi có bằng chứng độc lập từ đường nhận thật. Kiểm riêng biên nhận gửi và kết quả nghiệp vụ. | 243–252 |
 | <a id="oq-24"></a>**OQ-24** | Mã thao tác tài liệu | Từ chối dùng lại cùng mã thao tác cho dự án khác. Kiểm cả trường hợp gửi lại đúng yêu cầu ban đầu. | 253–262 |
-| <a id="oq-25"></a>**OQ-25** | Liên kết nguồn | Chỉ nhận địa chỉ thuộc danh sách cho phép của từng loại nguồn. Kiểm riêng cấu hình và bằng chứng truy cập thực tế. | 263–278 |
-| <a id="oq-26"></a>**OQ-26** | Đối soát ticket | Thử bằng dữ liệu giả lập. Khi đối soát thật, mỗi bên xuất bản kê riêng. Không tự nhập trạng thái từ sổ khác. | 279–289 |
-| <a id="oq-27"></a>**OQ-27** | Kênh nhiều dự án | Đường tiếp nhận trực tiếp đòi hỏi một dự án xác định. Từ chối khi mơ hồ. Đường phân loại nhóm chung xem [OQ-61](#oq-61). | 290–301 |
+| <a id="oq-25"></a>**OQ-25** | Liên kết nguồn | Danh sách tên máy chủ được phép cho từng loại nguồn cố định trong mã. Thay đổi phải qua PR và đánh giá. Với liên kết mở được, kiểm khi đăng ký và mỗi lần mở, chỉ chấp nhận tên khớp chính xác, không nhận tên miền con hay cổng riêng. Địa chỉ trong bản sửa chỉ hiển thị dạng chữ, không mở được nên ngoài phạm vi kiểm này. Kiểm riêng cấu hình và bằng chứng truy cập thực tế. | 263–278 |
+| <a id="oq-26"></a>**OQ-26** | Đối soát ticket | Thử bằng dữ liệu giả lập. Chỉ tiến hành đối soát thật sau khi Chairman duyệt. Mỗi bên tự xuất bản kê để đối soát thủ công. Không đạt thì dừng, trình lại và giữ nguyên priority1. Không tự nhập trạng thái từ sổ khác. | 279–289 |
+| <a id="oq-27"></a>**OQ-27** | Kênh nhiều dự án | Đường tiếp nhận trực tiếp chỉ nhận nhóm gắn đúng một dự án. Nhóm gắn từ hai dự án trở lên bị từ chối và không lưu gì cho đến khi tách cấu hình. Đường phân loại nhóm chung xem [OQ-61](#oq-61). | 290–301 |
 | <a id="oq-28"></a>**OQ-28** | Lưu trích đoạn | Ngày 14/11, Chairman quyết khai cờ lưu trích theo từng nhóm, độc lập với nhãn miền. Cấu hình vận hành cấp cờ. Nhóm thật phải chờ duyệt, không cấp cờ cho nhóm thuộc miền hạn chế. Xem [hai cách áp dụng còn chờ xác nhận](#luu-trich). | 302–318 |
 | <a id="oq-29"></a>**OQ-29** | Đổi quyền tài khoản | Ngày 14/11, Chairman quyết đổi quyền cần 1 thành viên BoM trong danh sách đã chốt đồng ý (Q04). Cấp lần đầu vẫn cần Chairman và một thành viên BoM. Theo S13, với mọi phiếu đổi quyền, lá đồng ý của Chairman không tính, lá từ chối đóng phiếu. Xem [ba quy tắc còn chờ xác nhận](#xac-nhan-doi-quyen). Việc còn áp dụng sau chỉ đạo 18/12 chờ M01. | 319–337 |
-| <a id="oq-30"></a>**OQ-30** | Chính sách thay đổi | Xét chính sách tại từng lần sửa. Khi quyền bị thu hẹp, che ngay cả nội dung đã lưu. Xử lý xóa theo quy trình riêng. | 338–355 |
+| <a id="oq-30"></a>**OQ-30** | Chính sách thay đổi | Xét chính sách tại từng lần sửa. Khi quyền bị thu hẹp, ẩn ngay nội dung không còn được phép hiện và giữ nguyên bản ghi bất biến. Quy trình xóa hoặc che có người duyệt sẽ được thiết kế riêng ở đợt sau. | 338–355 |
 
 <a id="luu-trich"></a>
 ### Áp dụng cờ lưu trích theo OQ-28
@@ -80,9 +80,9 @@ Các lựa chọn ngày 15–16/11 áp dụng theo dự án và loại tài li�
 | <a id="oq-31"></a>**OQ-31** | Phân vai | Quy tắc gốc là “Manager + phiếu BoM”. Điều phối dự án chỉ định người nhận xét. Quyền duyệt bản chuẩn cần phiếu đổi quyền theo [OQ-29](#oq-29). Cấm tự chỉ định, phải nêu loại tài liệu. Việc còn áp dụng sau chỉ đạo 18/12 chờ M01. | 356–384 |
 | <a id="oq-32"></a>**OQ-32** | Kênh quyết định | Chỉ quyết định trên web cho cả thẻ nhận xét và thẻ 3/3. Mỗi lệnh phải nêu đúng một thẻ còn hiệu lực. Từ chối thẻ hết hiệu lực và câu trả lời “yes” qua chat. Phần Telegram để đợt sau. Quy tắc 3/3 chờ đối chiếu M01. | 385–407 |
 | <a id="oq-33"></a>**OQ-33** | Người trình phiếu | Điều phối dự án được trình phiếu cấp quyền duyệt bản chuẩn cho thành viên cùng dự án, không tự trình cho mình. Ghi căn cứ và người trình. Giữ người bỏ phiếu, cách đếm và hạn như [OQ-29](#oq-29). Sau biểu quyết, chỉ quản trị tài khoản áp quyền. Đối chiếu M01. | 408–432 |
-| <a id="oq-34"></a>**OQ-34** | Thu hồi quyền nhận xét | Mọi điều phối của dự án đều có thể thu hồi nếu ghi căn cứ. Giữ dấu vết cấp và thu hồi. | 433–455 |
+| <a id="oq-34"></a>**OQ-34** | Thu hồi quyền nhận xét | Mọi điều phối của dự án đều có thể thu hồi nếu ghi căn cứ. Thu hồi có hiệu lực ngay từ lệnh kế tiếp. Giữ nguyên các quyết định và nhận xét đã ghi. Giữ dấu vết cấp và thu hồi. | 433–455 |
 | <a id="oq-35"></a>**OQ-35** | Xung đột vai trò | Trên đường trình của điều phối dự án, người trình không được bỏ phiếu cho đề xuất của mình. Loại ghế của họ khỏi danh sách biểu quyết đã chốt, kể cả khi họ giữ ghế BoM. Cần ít nhất một ghế BoM khác. Việc còn áp dụng sau chỉ đạo 18/12 chờ M01. | 456–494 |
-| <a id="oq-36"></a>**OQ-36** | Rút và hủy | Người trình tự rút phiếu của mình. Quản trị tài khoản có thao tác hủy riêng. Cả hai phải ghi lý do và tuân theo [OQ-48–52](#oq-48). | 495–512 |
+| <a id="oq-36"></a>**OQ-36** | Rút và hủy | Người trình tự rút phiếu của mình. Quản trị tài khoản hủy bằng lệnh riêng, không đổi phiên bản tài khoản và không ảnh hưởng đến phiên đăng nhập của thành viên. Cả hai phải ghi lý do và tuân theo [OQ-48–52](#oq-48). | 495–512 |
 | <a id="oq-37"></a>**OQ-37** | Người trình mất vai | Phiếu vẫn có thể được áp dụng. Hiển thị rõ việc thay đổi vai của người trình để người quyết định biết. | 513–529 |
 | <a id="oq-38"></a>**OQ-38** | Trình cho điều phối khác | Được trình cho điều phối khác trong cùng dự án. Phiếu phải báo rõ vai trò này cho người bỏ phiếu. Cấm tự trình cho mình. Vẫn cần một ghế BoM đồng ý và quản trị tài khoản áp quyền. Đối chiếu M01. | 530–553 |
 | <a id="oq-39"></a>**OQ-39** | Người chỉ định mất vai | Quyền nhận xét đã cấp tiếp tục có hiệu lực. Cảnh báo cho điều phối đang quản lý dự án. | 554–570 |
@@ -101,7 +101,7 @@ Quyết định về phiếu ngày 16/11 và về nháp ngày 18/11 bổ sung ch
 | <a id="oq-45"></a>**OQ-45** | Đọc nháp AI | Xét lại quyền trên nguồn mỗi lần đọc. Chỉ người có quyền xác nhận mới được xem nội dung tương ứng. Chặn ghi nháp khi miền chỉ cho phép tham chiếu. | 661–676 |
 | <a id="oq-46"></a>**OQ-46** | Đầu vào đã đổi | Giữ nháp để rà lại nếu tài liệu có bản mới hoặc luồng có tin hay bản sửa mới hơn mốc nháp đã dùng. Chặn xác nhận trong thời gian này. | 677–688 |
 | <a id="oq-47"></a>**OQ-47** | Thứ tự phiếu | Ưu tiên phiếu còn biểu quyết được, mới tạo trước. Phiếu đã đóng xếp theo giờ đóng, mới nhất trước. Nhóm triển khai dùng giờ hết hạn cho phiếu quá hạn chưa đóng. Lấy 30 phiếu sau khi xếp. | 689–719 |
-| <a id="oq-48"></a>**OQ-48** | Trình lại | Mỗi người trình tối đa 10 lần/giờ. Tự rút thì được trình lại ngay trong hạn mức. Khi quản trị hủy hoặc BoM từ chối, cùng cặp người trình và người được cấp phải chờ 24 giờ từ lúc đóng. Xem [cách phiên xử lý hết hạn và đổi tài khoản](#cho-trinh-lai). Đối chiếu M01. | 720–757 |
+| <a id="oq-48"></a>**OQ-48** | Trình lại | Mỗi người trình tối đa 10 lần/giờ. Tự rút thì được trình lại ngay trong hạn mức. Khi phiếu bị quản trị hủy hoặc đóng vì bị từ chối, kể cả khi Chairman từ chối theo S13, cùng cặp người trình và người được cấp phải chờ 24 giờ từ lúc đóng. Xem [cách phiên xử lý hết hạn và đổi tài khoản](#cho-trinh-lai). Đối chiếu M01. | 720–757 |
 | <a id="oq-49"></a>**OQ-49** | Phạm vi hủy | Thao tác hủy riêng của quản trị tài khoản chỉ áp dụng cho phiếu do điều phối trình theo quy trình này. | 758–777 |
 | <a id="oq-50"></a>**OQ-50** | Người trình đổi vai | Người trình còn là thành viên dự án có thể xem và rút phiếu đủ điều kiện. Khi họ đã rời dự án, chuyển việc hủy cho quản trị tài khoản. | 778–801 |
 | <a id="oq-51"></a>**OQ-51** | Đã có người đồng ý | Người trình chỉ được rút khi phiếu còn chờ và chưa có ghế BoM đồng ý. Quản trị tài khoản được hủy cả phiếu đang chờ lẫn phiếu đã đủ biểu quyết nhưng chưa áp quyền, trong phạm vi [OQ-49](#oq-49). Đối chiếu M01. | 802–822 |
@@ -121,13 +121,13 @@ Các hướng ngày 19–22/11 đặt điều kiện trước khi bật AI. Xem 
 
 | Mã | Vấn đề | Hướng xử lý và điều kiện | Dòng cũ |
 |---|---|---|---|
-| <a id="oq-53"></a>**OQ-53** | Mốc đối chiếu | Ghi mã băm hoặc số bản của từng tin được trích, so với bản mới nhất khi xác nhận. Dùng số thứ tự theo luồng do cơ sở dữ liệu cấp. Nếu nguồn đã có phiên bản mà nháp thiếu mốc, chặn xác nhận. Xem [§5, kiểm nguồn trước Z4](SO-YEU-CAU-THIET-KE.md#cau-mo). | 872–883 |
+| <a id="oq-53"></a>**OQ-53** | Mốc đối chiếu | Theo C1 đã được Chairman xác nhận, ghi số bản của từng tin được trích và so với bản mới nhất khi xác nhận. Trước khi bật Z4, phải đáp ứng N6. Mã xử lý tự lấy số bản từ ngữ cảnh đã cung cấp và ghi đè giá trị mô hình khai trước khi nộp nháp. Dùng số thứ tự theo luồng do cơ sở dữ liệu cấp. Nếu nguồn đã có phiên bản mà nháp thiếu mốc, chặn xác nhận. Xem [§5, kiểm nguồn trước Z4](SO-YEU-CAU-THIET-KE.md#cau-mo). | 872–883 |
 | <a id="oq-54"></a>**OQ-54** | Miền bị siết quyền | Khi dự án chuyển sang miền hạn chế, tạm giữ bản đã lưu, che nội dung và chặn xác nhận. Đã chọn bổ sung lệnh có kiểm soát để xóa trắng nội dung và câu hỏi của nháp, giữ định danh và mã băm. Cần migration điều chỉnh quy tắc bất biến, thực hiện cùng thiết kế danh tính AI. | 884–898 |
-| <a id="oq-55"></a>**OQ-55** | Tin thiếu dẫn nguồn | Tạm che và chặn xác nhận mọi nháp của dự án có nội dung tin không còn được phép hiện, tới khi có thiết kế luồng AI. Đích trước Z4 là che và giữ nháp ứng viên nếu bất kỳ phiên bản nào của tin trong luồng chứa nội dung đã lưu nhưng nay không được hiển thị, kể cả khi nháp không trích tin đó. Loại nội dung tin khỏi đầu vào soạn nháp tài liệu. | 899–913 |
+| <a id="oq-55"></a>**OQ-55** | Tin thiếu dẫn nguồn | Tạm che và chặn xác nhận mọi nháp của dự án có nội dung tin không còn được phép hiện, tới khi có thiết kế luồng AI. Đích trước Z4 là che và giữ nháp ứng viên nếu bất kỳ phiên bản nào của tin trong luồng chứa nội dung đã lưu nhưng nay không được hiển thị, kể cả khi nháp không trích tin đó. Loại nội dung tin khỏi đầu vào soạn nháp tài liệu. Trước khi bỏ cách chặn toàn dự án, còn phải chốt cách bảo vệ nháp ứng viên chứa nội dung đang bị che của luồng khác trong cùng dự án. | 899–913 |
 | <a id="oq-56"></a>**OQ-56** | Chưa xác định miền | Theo quy tắc tạm, việc thiếu ánh xạ chưa tự chặn nháp. Chỉ chặn theo miền khi đã có ánh xạ vào miền hạn chế. Đã chọn xử lý dự án chưa ánh xạ như miền chỉ lưu con trỏ đối với nháp AI. Từ chối ghi, che khi đọc và chặn xác nhận tới khi có ánh xạ cho phép. Thực hiện cùng thiết kế danh tính AI. | 914–923 |
 | <a id="oq-57"></a>**OQ-57** | Hồ sơ phát hành | Chỉ dùng nội dung bản chuẩn. Ghi thêm con trỏ tới bản mới nhất nếu khác. Bản mới hơn chưa duyệt cũng làm nháp cũ cần được xem lại. | 997–1033 |
 | <a id="oq-58"></a>**OQ-58** | Trả lời đến trước | Khi tin gốc chưa ghi xong, giữ luồng riêng đã xác lập lúc nhận câu trả lời. Kiểm lại thứ tự bằng dữ liệu từ hệ thống. | 1034–1045 |
-| <a id="oq-59"></a>**OQ-59** | Luồng thiếu số | Ngày 22/11 đã quyết cách đánh số, phục hồi bản sau 023 và xử lý nháp chưa quyết ở bản trước 023. Xem [ba trường hợp và điều kiện còn thiếu](#phuc-hoi-023). | 1072–1083 |
+| <a id="oq-59"></a>**OQ-59** | Luồng thiếu số | Ngày 22/11 đã quyết cách đánh số, phục hồi bản sau 023 và xử lý nháp ứng viên chưa quyết ở bản trước 023. Xem [ba trường hợp và điều kiện còn thiếu](#phuc-hoi-023). | 1072–1083 |
 
 <a id="phuc-hoi-023"></a>
 ### Ba trường hợp phục hồi theo OQ-59
@@ -136,7 +136,7 @@ Các hướng ngày 19–22/11 đặt điều kiện trước khi bật AI. Xem 
 |---|---|---|
 | (a) Luồng thiếu số | Khi Z4 chưa bật, người vận hành áp lại 023 trong cửa sổ bảo trì, mỗi lần phải được Chairman duyệt. Trước khi bật Z4 phải có kịch bản riêng chỉ đánh số bản còn thiếu dưới khóa dòng đếm. | Kịch bản còn thiếu, cần kiểm cơ sở dữ liệu và bảo mật. Từng lần chạy phải do vai trò được chỉ định duyệt. Vai trò chịu trách nhiệm và nơi ghi vết chưa chốt. |
 | (b) Bản lưu sau 023 | Phục hồi nguyên trạng, dịch vụ chạy và luồng vẫn bị giữ như ở nguồn. Gỡ theo (a). | PR #39 đã sửa mã N4 và hướng dẫn để đếm bản thiếu số theo dự án thay vì dừng dịch vụ. Cần kiểm phục hồi đầu cuối bảo toàn luồng bị giữ. |
-| (c) Bản lưu trước 023 còn nháp chưa quyết | Dừng áp 023. Quyết định nháp tại nguồn rồi sao lưu lại. Nếu mất nguồn, chỉ phục hồi vào lược đồ 022, giải quyết nháp xong mới áp 023. | Giữ điều kiện dừng hiện có. Không tự loại nháp khi nạp. |
+| (c) Bản lưu trước 023 còn nháp ứng viên chưa quyết | Dừng áp 023. Quyết định nháp tại nguồn rồi sao lưu lại. Nếu mất nguồn, chỉ phục hồi vào lược đồ 022, giải quyết nháp xong mới áp 023. | Giữ điều kiện dừng hiện có. Không tự loại nháp khi nạp. |
 
 Xem [§5, N6, N15 và OQ-59](SO-YEU-CAU-THIET-KE.md#cau-mo) trước khi bật Z4.
 
@@ -148,19 +148,19 @@ Xem [§5, N6, N15 và OQ-59](SO-YEU-CAU-THIET-KE.md#cau-mo) trước khi bật Z
 |---|---|---|---|
 | <a id="oq-60"></a>**OQ-60** | Giao việc lần đầu | Thành viên Team Tech được gửi yêu cầu và nhận việc ở mọi dự án, kể cả khi chưa có tư cách thành viên dự án hoặc vai `engineer`. Họ được đăng nhập, xem danh mục, xem yêu cầu của mình và thực hiện các thao tác trên việc được giao. Xem [quy tắc duyệt và giao việc](#duyet-giao-viec) và M01. | 1143–1173 |
 | <a id="oq-61"></a>**OQ-61** | Nhóm chung | B1–B5 đều chọn (1). Xem [quy tắc cho từng loại nhóm](#nhom-chung). Giữ tiếp nhận nhóm chung tắt theo M03. B6 chuyển sang đợt sau. Theo Q21, khi gỡ liên kết sai, chỉ gỡ đúng cặp, ghi lý do và giữ dấu vết cũ. | 1174–1189 |
-| <a id="oq-62"></a>**OQ-62** | Nhập hàng loạt | PM chọn bản nguồn khi xem trước, xác nhận rồi mới nhập. Chống lặp theo mã việc và tham chiếu nguồn. Để trống và gắn cờ ngày mơ hồ, không đoán. Giữ nguyên bảng nguồn. Xem [quy tắc nhập và bảo vệ dữ liệu](#nhap-lo). | 1190–1219 |
+| <a id="oq-62"></a>**OQ-62** | Nhập hàng loạt | PM chọn bản nguồn khi xem trước, xác nhận rồi mới nhập. Dùng lô đầu tiên để chốt xác nhận nguồn EV-10. Chống lặp theo mã việc và tham chiếu nguồn. Để trống và gắn cờ ngày mơ hồ, không đoán. Giữ nguyên bảng nguồn. Về quản trị Z1, giữ nguyên `AGENTS.md` và ghi vùng dữ liệu trong từng kế hoạch. Đề xuất sửa dòng Z1 được chuẩn bị trong PR nháp riêng, không merge. Xem [quy tắc nhập và bảo vệ dữ liệu](#nhap-lo). | 1190–1219 |
 
 <a id="duyet-giao-viec"></a>
 ### OQ-60 · Duyệt và giao việc
 
 - Duyệt lần đầu cần một ghế khác người tạo. Theo quyết định tháng 11, một trong ba thành viên BoM Tech có thể duyệt ở mọi dự án, kể cả dự án chưa có ghế. Duyệt trên web không cần ghép Telegram. Việc còn áp dụng sau chỉ đạo 18/12 chờ M01.
-- Khi duyệt riêng, người duyệt được điền chỗ trống và đổi người thực hiện đã đề xuất, kể cả giao cho thành viên BoM hoặc chính mình. Người thực hiện phải khác người nghiệm thu. Ghi người đề xuất, người chốt, người đổi và căn cứ giao việc.
+- Khi duyệt riêng, người duyệt được điền chỗ trống và đổi người thực hiện đã đề xuất, kể cả giao cho thành viên BoM. Không ai được tự mở quyền dự án. Người duyệt chỉ được tự nhận nếu đã là thành viên dự án. Nếu chưa, họ phải giao cho người khác đủ điều kiện. Người thực hiện phải khác người nghiệm thu. Ghi người đề xuất, người chốt, người đổi và căn cứ giao việc.
 - Cho phép duyệt nhiều yêu cầu hoặc cả lô một lượt. Ghi nguồn bất biến trỏ về yêu cầu kèm mã băm khi duyệt. Với việc cũ, 028 chỉ bổ sung nguồn còn thiếu. Chia lại việc vẫn theo quy tắc 3/3, chờ M01. Phạm vi đọc và cách điền lô còn chờ xác nhận.
 
 <a id="nhom-chung"></a>
 ### OQ-61 · Phạm vi tiếp nhận và liên kết
 
-1. **B1.** Chỉ đưa vào hàng phân loại tin gọi bot bằng lệnh, nhắc tên hoặc trả lời bot.
+1. **B1.** Chỉ đưa vào hàng phân loại tin gọi bot bằng lệnh, nhắc tên hoặc trả lời bot. Theo thiết kế nhóm chung, mọi thành viên Team Tech có thể gửi tin gọi bot. Mục vào hàng chờ chưa gán dự án, chỉ chọn dự án khi phân loại. Không lưu nội dung tin, tên tệp hay nhãn người gửi. Kênh này vẫn tắt theo M03.
 2. **B2.** Sau khi gán, mọi thành viên Tech thấy tên dự án của mục. Chỉ người có quyền tại dự án xem được nội dung yêu cầu, quyết định và công việc.
 3. **B3.** Tại nhóm gắn dự án, thành viên Team Tech hoặc điều phối của dự án đó được lập yêu cầu việc từ tin đã xác nhận.
 4. **B4.** Một tin nối được nhiều việc trong cùng dự án. Một mục của nhóm chung chỉ thuộc một dự án.
@@ -171,7 +171,7 @@ Giữ nhóm chung tắt theo M03. Trước khi xét lại, kiểm EV-12 và EV-1
 <a id="nhap-lo"></a>
 ### OQ-62 · Nhập lô và bảo vệ dữ liệu
 
-- Người triển khai bật tính năng khi triển khai. Thành viên Team Tech hoặc điều phối dự án đích được nhập. Xem trường hợp BoM ngoài danh sách tại Q-GV7-6. Dòng ngoài quyền tạo việc chuyển sang đối chiếu riêng. PM chọn nguồn ở bước xem trước. Lô ghi tên tệp, mã băm và thời điểm.
+- Người triển khai bật tính năng khi triển khai. Xét quyền theo từng dòng. Thành viên Team Tech hoặc điều phối dự án đích được nhập. BoM Tech ngoài danh sách Team Tech nếu là điều phối của ít nhất một dự án cũng được nhập dòng sang dự án khác thành yêu cầu chờ duyệt. Người duyệt phải khác người tạo. Xem Q-GV7-6. Dòng ngoài quyền tạo việc chuyển sang đối chiếu riêng. PM chọn nguồn ở bước xem trước. Lô ghi tên tệp, mã băm và thời điểm.
 - Giữ mã, tham chiếu, trạng thái, hạn và bằng chứng trong phạm vi cho phép. Gắn cờ ô trống. Kể cả dòng ghi hoàn thành hay tạm dừng vẫn vào hàng chờ duyệt theo quy tắc tháng 11, chờ M01. Trạng thái nguồn không thay cho nghiệm thu.
 - Trong cùng bảng và trang, dùng STT, mã việc và mã băm nội dung để chống lặp. Số dòng chỉ để tham chiếu. Khóa STT theo nguồn và trang, khóa mã và nội dung theo người nhập. Với dòng ngoài quyền đọc, chỉ báo STT đã nhập. Đổi STT giữa hai lượt nhập của hai người không đọc được dòng của nhau vẫn có thể tạo trùng.
 - Tách mã chính và mã tham chiếu. Tìm mã trong tiêu đề rồi mới xét ghi chú nếu được phép. Ở miền hạn chế chỉ đọc mã từ tiêu đề. Giữ tiêu đề, người phụ trách, người phối hợp, trạng thái và hạn. Không lưu ghi chú hay nội dung bằng chứng. Việc che ghi chú cũ ở Z2 được tách riêng.
@@ -183,22 +183,22 @@ Các mã dưới đây giữ những điểm cần đối chiếu sau khi triể
 | Mã | Phạm vi cần xác nhận | Dòng cũ |
 |---|---|---|
 | Q-GV7-1 | Đổi người được đề xuất khi duyệt lần đầu, kể cả giữa các thành viên BoM, có phải là chia lại việc cần 3/3? Tạm tính là giao lần đầu. Đối chiếu M01. | 1243–1249 |
-| Q-GV7-2 | Khi người nhận việc chưa có hoặc đã mất tư cách thành viên dự án, họ còn được đọc đến đâu trong thời gian giữ việc? | 1250–1259 |
+| Q-GV7-2 | Khi người nhận việc chưa có hoặc đã mất tư cách thành viên dự án, họ còn được đọc đến đâu trong thời gian giữ việc? Tạm thời, người thuộc Team Tech hoặc BoM Tech có quyền `viewer` trên cả dự án nếu còn là người thực hiện hoặc giữ một phần việc theo phiếu 3/3 đã áp gần nhất. Gỡ tư cách thành viên dự án không tự chấm dứt quyền này. Khi không còn giữ việc nào tại dự án hoặc không còn thuộc đội Tech lẫn BoM Tech, quyền theo việc chấm dứt, lịch sử cấp vẫn còn. Phạm vi này chờ xác nhận. | 1250–1259 |
 | Q-GV7-3 | Có giữ cách duyệt lô chỉ điền ô trống, muốn đổi người đã đề xuất thì duyệt riêng từng dòng? | 1260–1262 |
 | Q-GV7-4 | BoM Tech xem yêu cầu của mọi dự án. Quyền này có mở rộng sang việc của mọi dự án không? Hiện mỗi giao dịch duyệt chỉ mở dự án của yêu cầu. Đối chiếu M01. | 1263–1270 |
 | Q-GV7-5 | Kiểm nguồn đã có trước 028, dấu vết thay đổi danh sách BoM và kết quả từng dòng khi duyệt lại với cùng mã thao tác. | 1271–1275 |
-| Q-GV7-6 | Còn chờ xác nhận có cho BoM Tech ngoài danh sách Team Tech phân loại tin và nhập bảng không. Hiện quyền gửi yêu cầu chưa đủ để phân loại, vẫn cần có tên trong danh sách. Người ngoài danh sách chỉ mở được màn hình nhập nếu là điều phối của ít nhất một dự án. | 1276–1286 |
+| Q-GV7-6 | Tạm thời, BoM Tech ngoài danh sách Team Tech được gửi yêu cầu nhưng phải có tên trong danh sách mới được phân loại tin. Người ngoài danh sách chỉ mở được màn hình nhập nếu là điều phối của ít nhất một dự án. Quyền ghi từng dòng theo OQ-62. Còn chờ xác nhận có mở cho BoM Tech ngoài danh sách phân loại tin và nhập bảng khi không giữ vai điều phối nào hay không. | 1276–1286 |
 | Q-GV5D-1 | Có trả lời trong nhóm khi tin gọi bot bị từ chối lúc tiếp nhận? Tạm thời không trả lời trong nhóm. | 1287–1294 |
 | Q-GV5D-2 | Có giữ cách che ghi chú hạn chế cũ ở Z2, chỉ người vận hành đọc được và đổi miền không tự hiện lại? | 1295–1298 |
 | Q-GV5E-1 | Có giữ quyền gỡ cho người tạo liên kết hoặc một ghế BoM dự án? Phải đọc được liên kết, chọn lý do có sẵn và ở nhóm chung còn phải thuộc Team Tech. Đối chiếu M01. | 1299–1301 |
 | Q-GV5E-2 | Có cho nối lại đúng cặp đã gỡ? Hiện khóa duy nhất chặn nối lại. Một lần gỡ thành công chưa đủ để chốt cả hai câu hỏi. | 1302–1304 |
-| Q-GV5F-1 | Chọn vai trò nào để tạo báo cáo GO LIVE và có cho chạy theo lịch không? | 1305–1312 |
+| Q-GV5F-1 | Bộ chiếu GO LIVE theo lịch dùng quyền vận hành, được bàn giao ở trạng thái tắt và chờ Chairman duyệt mới bật. Chạy tay trước khung nhắc buổi sáng hoặc tách quyền cho tác nhân riêng là các lựa chọn còn chờ quyết định. | 1305–1312 |
 | Q-GV5F-2 | Có cho dời buổi họp sang ngày khác? Trên web hiện chỉ đổi giờ. | 1313–1314 |
 | Q-GV5F-3 | Có bỏ qua ngày nghỉ lễ? Lịch hiện tính cả ngày lễ từ thứ Hai tới thứ Sáu. | 1315–1316 |
-| Q-GV5F-4 | Có giữ cách tính đã gửi nếu từng có yêu cầu trong dự án, thiếu bằng chứng nếu việc mở được giao chưa có bằng chứng ở bản hiện tại? Không thiếu thì không gửi. | 1317–1321 |
-| Q-GV5F-5 | Kiểm khung giờ xếp hàng và điều kiện loại tin quá hạn, trạng thái cũ hoặc lời nhắc khi buổi họp đã bắt đầu. | 1322–1325 |
-| Q-GV5F-6 | Có cho nhóm chung nhận nhắc việc? Hiện chỉ gửi tới nhóm phục vụ đúng một dự án của đích. Theo M04, tách lịch nhóm khỏi lịch nhắc riêng và kiểm biên nhận từng lượt. | 1326–1328 |
-| Q-GV5F-7 | Những ai thuộc danh sách GO LIVE của từng dự án? Tạm tính toàn bộ thành viên Team Tech. Còn chờ chọn giữa cách này, chỉ người thuộc dự án hoặc được giao việc, và danh sách riêng cho mỗi đích. | 1329–1334 |
+| Q-GV5F-4 | Có giữ cách tính tạm theo từng người trong từng dự án? Đã gửi khi người đó từng gửi ít nhất một yêu cầu việc trong dự án, bất kể thời điểm và kết quả. Thiếu bằng chứng khi việc đang mở được giao cho người đó chưa có bằng chứng ở bản sửa hiện tại. Không ai thiếu thì không gửi. | 1317–1321 |
+| Q-GV5F-5 | Tạm bỏ tin chưa gửi được sau 6 giờ. Chỉ xếp tin GO LIVE trong 3 giờ kể từ giờ nhắc của đích, bỏ nếu trạng thái khác ngày hoặc tin đã chờ quá 60 phút. Tin họp chỉ xếp và gửi trong khung 07:00–21:00. Bỏ tin đến lượt gửi ngoài khung, khi họp đã bắt đầu, giờ họp đã đổi, lịch đang chờ trả lời hoặc câu hỏi đã được trả lời. Nếu tin đã bỏ vẫn còn đến hạn, lượt chạy sau xếp lại, tối đa ba lần. Các mốc này còn chờ chốt. | 1322–1325 |
+| Q-GV5F-6 | Có cho nhóm chung nhận nhắc việc? Tạm từ chối nhóm chung vì tin nêu tên dự án và tên người. Chỉ nhóm phục vụ duy nhất dự án của đích mới đủ điều kiện nhận. Theo M04, tách lịch nhóm khỏi lịch nhắc riêng và kiểm biên nhận từng lượt. | 1326–1328 |
+| Q-GV5F-7 | Những ai thuộc danh sách GO LIVE của từng dự án? Tạm xét mọi thành viên Team Tech, kể cả người không làm dự án đó, nhưng chỉ đếm việc trong chính dự án. Danh sách được xét không xác nhận lịch đã bật. Còn chờ chọn giữa cách này, chỉ người thuộc dự án hoặc được giao việc, và danh sách riêng cho mỗi đích. | 1329–1334 |
 
 ## Cài đặt, quan sát và sao lưu
 
@@ -206,15 +206,15 @@ Các mục từ 28/11 đến 18/12 ghi tiêu chí cần kiểm ở từng môi t
 
 | Mã | Vấn đề | Hướng xử lý và điều kiện | Dòng cũ |
 |---|---|---|---|
-| <a id="oq-63"></a>**OQ-63** | Thứ tự nạp | Kiểm phạm vi tìm plugin, quyền đọc thực tế và bản được chọn khi trùng. Dừng khi không xác định được phạm vi. | 1339–1342 |
+| <a id="oq-63"></a>**OQ-63** | Thứ tự nạp | Kiểm phạm vi tìm plugin, quyền đọc thực tế và bản được chọn khi trùng. Dừng nếu không xác định được phạm vi quét hoặc tên plugin. Nếu các bản trùng khiến không xác định được bản sẽ nạp thì dừng. Còn phải đối chiếu phạm vi quét với phiên bản thực chạy. | 1339–1342 |
 | <a id="oq-64"></a>**OQ-64** | Thông tin bản phát hành | Chốt nguồn, định dạng và vị trí siêu dữ liệu. Đối chiếu phiên bản và mã băm với gói đã duyệt. | 1343–1346 |
-| <a id="oq-65"></a>**OQ-65** | Danh tính thực thi | Xác minh người chạy và loại dịch vụ trước khi cài. Kiểm quyền bằng đúng danh tính thực thi. | 1347–1353 |
-| <a id="oq-66"></a>**OQ-66** | Xem trạng thái | Đối chiếu cùng một quy tắc quyền trên giao diện và API. Chờ xác nhận vai được phép xem sau thay đổi ở M01. | 1358–1361 |
-| <a id="oq-67"></a>**OQ-67** | Kết nối gateway | Kiểm riêng từng gateway và từng tập hồ sơ trước, sau thay đổi và khi quay lui. Chỉ báo đủ khi từng tập đều đủ. | 1362–1365 |
-| <a id="oq-68"></a>**OQ-68** | Phiên bản đang nạp | Đối chiếu bằng chứng của tiến trình đang chạy với lần khởi động hiện tại. Khi bản trên đĩa đổi, kiểm riêng bản đang nạp và loại biên nhận của tiến trình cũ. | 1366–1369 |
+| <a id="oq-65"></a>**OQ-65** | Danh tính thực thi | Xác minh người chạy và loại dịch vụ trước khi cài. Kiểm quyền bằng đúng danh tính thực thi. Dừng nếu không xác minh được danh tính hoặc phạm vi dịch vụ. Tạm chặn dịch vụ hệ thống thiếu người chạy hoặc chạy với quyền cao nhất, dịch vụ người dùng tự khai người hay nhóm chạy và dịch vụ trùng tên ở cả hai phạm vi. Cần xác nhận phạm vi thực tế. | 1347–1353 |
+| <a id="oq-66"></a>**OQ-66** | Xem trạng thái | Thiết kế V2 tạm chỉ cho quản trị tài khoản hoặc BoM Tech xem trạng thái, áp dụng cùng quy tắc trên giao diện và API. Các vai khác bị từ chối. Chờ xác nhận vai được phép xem sau thay đổi ở M01. | 1358–1361 |
+| <a id="oq-67"></a>**OQ-67** | Kết nối gateway | Kiểm riêng từng gateway và từng tập hồ sơ trước, sau thay đổi và khi quay lui. Chỉ báo đủ khi từng tập đều đủ. Thiết kế V2 yêu cầu bằng chứng về số hồ sơ kết nối có tuổi dưới 15 phút. Thiếu bằng chứng đủ mới thì hiện “chưa đo”, kể cả khi tiến trình đang chạy. | 1362–1365 |
+| <a id="oq-68"></a>**OQ-68** | Phiên bản đang nạp | Đối chiếu bằng chứng của tiến trình đang chạy với lần khởi động hiện tại. Khi bản trên đĩa đổi, kiểm riêng bản đang nạp và loại biên nhận của tiến trình cũ. Thiết kế V2 yêu cầu bằng chứng của từng hồ sơ do tiến trình tạo, có tuổi dưới 15 phút tính từ lúc quan sát. Chỉ có bản trên đĩa, thiếu bản kỳ vọng hoặc thiếu bằng chứng đủ mới thì hiện “chưa đo”. Bản nạp khác bản kỳ vọng phải báo lệch dù bản trên đĩa khớp. | 1366–1369 |
 | <a id="oq-69"></a>**OQ-69** | Bản sao lược đồ cũ | Tạm phục hồi theo lược đồ tương ứng rồi kiểm nâng cấp trên bản sao. Cần xác minh đủ bảng và cơ chế kiểm soát sau chuyển đổi. | 1370–1372 |
-| <a id="oq-70"></a>**OQ-70** | Quyền quan sát | Kiểm phạm vi tổ chức và quyền tối thiểu ở cơ sở dữ liệu. Cần bằng chứng cả trường hợp được phép và bị từ chối. | 1373–1378 |
-| <a id="oq-71"></a>**OQ-71** | Độ mới của số đo | Khi môi trường đổi, kiểm lại cách ghi thời điểm khởi động, chế độ chạy plugin và thứ tự nâng cấp. Đánh dấu chưa xác minh nếu thiếu số đo. | 1383–1391 |
+| <a id="oq-70"></a>**OQ-70** | Quyền quan sát | Kiểm phạm vi tổ chức và quyền tối thiểu ở cơ sở dữ liệu. Cách áp dụng tạm giả định cụm chỉ phục vụ một tenant. Kiểm tra hiện tại chưa loại trừ mọi quyền kế thừa ngoài phạm vi ứng dụng trên cụm dùng chung. Việc ràng buộc danh tính với tenant và kiểm các vai ngoài phạm vi còn chờ xử lý. Cần bằng chứng cả trường hợp được phép và bị từ chối. | 1373–1378 |
+| <a id="oq-71"></a>**OQ-71** | Độ mới của số đo | Khi môi trường đổi, kiểm lại cách ghi thời điểm khởi động, chế độ chạy plugin và thứ tự nâng cấp. Theo V3, phải khớp mã tiến trình và có ít nhất một căn cứ về lần khởi động. Dấu nhận diện lần khởi động phải khớp nếu có, thời điểm quan sát không được sớm hơn lúc dịch vụ bắt đầu nếu có mốc này. Thiếu cả hai căn cứ, mã tiến trình hay bất kỳ căn cứ nào lệch, chưa đối chiếu được tiến trình con hoặc số đo quá ngưỡng của phiên bản và quy trình đang áp dụng thì hiện “chưa đo”. Với cầu nối 0.3.7, nâng web lên 0.9.8 trước để nhận số đếm hàng gửi. Thiếu số đếm thì không ghi kết quả, không suy thành 0. Chưa có bản sao lưu kèm SHA-256 thì mục sao lưu vẫn là “chưa đo”. | 1383–1391 |
 | <a id="oq-72"></a>**OQ-72** | Sao lưu ngoài máy (off-host) | **Tạm dừng, chưa bật.** Giữ sao lưu cục bộ theo V4. Theo Q35, bỏ lớp mã hóa age cho bản V4 ngoài máy. Xem VH-07. Chỉ áp dụng cho đích và phạm vi kiểm soát đã được phê chuẩn, đủ điều kiện bảo vệ kho. Thay đổi đích hoặc phạm vi phải trình duyệt lại. Chỉ xem xét bật riêng sau khi sửa VH-06, kiểm độc lập và được phê duyệt. | 1396–1400 |
 
 ### Điều kiện nghiệm thu ngoài máy
@@ -227,8 +227,8 @@ Dòng 1–39 tóm tắt 21 câu hỏi đầu. Những phần bổ sung có thể
 
 | Dòng cũ | Nội dung cần đọc cùng |
 |---|---|
-| 841–852 | [Phiếu đổi quyền](#oq-29), quy tắc S13 và Q10. |
-| 853–871 | [Quyền đọc nháp](#oq-45) và [mốc đầu vào](#oq-46). |
+| 841–854 | [Phiếu đổi quyền](#oq-29), quy tắc S13 và Q10. |
+| 855–871 | [Quyền đọc nháp](#oq-45) và [mốc đầu vào](#oq-46). |
 | 924–996 | [Phiên bản nguồn](#oq-53) đến [miền chưa xác định](#oq-56). |
 | 1046–1071 | [Thứ tự tin](#oq-58) và điều kiện kiểm trước khi bật AI. |
 | 1084–1109 | [Phục hồi luồng](#oq-59), N2 cần biên nhận thử lại hoặc mất tin khi gặp lỗi khóa. Đo từ lúc lấy tới lúc thả khóa 023 để kiểm ngưỡng dưới 500 ms, tách khỏi thời gian toàn lệnh. Xem [§5, N2 và khóa 023](SO-YEU-CAU-THIET-KE.md#cau-mo). |
