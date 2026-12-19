@@ -22,6 +22,14 @@ Bản P2 `7ce317c` đang chạy chưa có trên nhánh `libetech-ai-os` tại `1
 
 Yêu cầu Tech đi qua bot. Biên nhận IN cho biết hệ thống đã ghi nhận. Muốn kiểm việc đã tạo, tra tiếp quyết định, mã việc và người thực hiện. Tiến độ nội bộ cập nhật trên bảng AI Together. Việc do BU giao và nghiệm thu cập nhật ở thẻ LBROS, giữ liên kết để tránh nhập hai lần.
 
+## Giới hạn cần biết
+
+- **Nhập lô (CV-02).** Đã có hai lô khác nhau trên hệ thống thật. Ca nhập lại cùng nguồn để kiểm chống trùng mới có bằng chứng trên CSDL thử.
+- **Tài liệu (OQ-07).** Trước khi thí điểm bản chuẩn, phải chốt quyền nguồn, chính sách lưu giữ và thử khôi phục thành công chính kho tài liệu.
+- **Nháp AI (OQ-14).** Z4 chưa bật. Cần thiết kế và migration riêng cho danh tính chạy AI. Chairman duyệt bảng phân loại dữ liệu theo mô hình và duyệt riêng việc bật Z4.
+
+Xem [điều kiện và nguồn đối chiếu](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
+
 ## Chạy thử cục bộ
 
 Dùng dữ liệu mẫu PGlite và cấu hình demo tách biệt. Không kết nối demo với cơ sở dữ liệu thật.
