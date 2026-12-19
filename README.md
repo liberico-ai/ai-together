@@ -2,7 +2,7 @@
 
 **AI Together gồm web LibeTech AI OS, bot `libetech` và bảng việc Team Tech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. Phát triển trên `libetech-ai-os`. Nhánh `main` giữ ứng dụng lab cũ.
 
-- [Sổ yêu cầu và thiết kế](docs/SO-YEU-CAU-THIET-KE.md) — tìm yêu cầu theo mã, kênh nhận việc, nguồn quyết định, quyền và câu mở.
+- [Sổ yêu cầu và thiết kế](docs/SO-YEU-CAU-THIET-KE.md) — tìm yêu cầu theo mã, kênh nhận việc, nguồn quyết định, quyền và câu mở. [Nhật ký quyết định](docs/SO-YEU-CAU-THIET-KE.md#quyet-dinh) phân biệt PR ghi quyết định, PR thực hiện và hồ sơ sau merge.
 - [Lộ trình](docs/IMPLEMENTATION-ROADMAP.md) — xem từng giai đoạn, bằng chứng còn thiếu và thứ tự làm tiếp.
 - [Cách nhận và theo dõi yêu cầu](docs/SO-YEU-CAU-THIET-KE.md#bot) · [Các câu hỏi còn mở](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
 
