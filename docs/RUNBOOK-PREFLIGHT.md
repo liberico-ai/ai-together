@@ -96,3 +96,7 @@ Sau **mỗi lần nâng plugin và khởi động lại gateway** (ngoài giờ,
 1. **Chạy lại kiểm plugin** (xác nhận không còn bản trùng tên hay tệp sao lưu sót trong đường quét Hermes).
 2. **Kiểm tra gateway đủ hồ sơ kết nối** (`20/20` bot, không có traceback mới của plugin).
 3. **Thử tối thiểu một lệnh Telegram thật** bằng tài khoản đã liên kết trong phạm vi được duyệt (ví dụ `/libetech_check` ở tin riêng hoặc nhóm thử được phép; không gửi vào nhóm sản xuất ngoài phạm vi duyệt), ghi lại thời điểm, hành vi/mẫu trả lời đặc trưng của phiên bản mới (để phân biệt được với bản cũ) và đối chiếu dấu vết tương ứng phía AI OS. Chỉ khi lệnh Telegram thật xác nhận đúng hành vi phiên bản mới mới được ghi đã kiểm sau nâng plugin.
+
+### Tra cứu quyết định · 20/12/2026
+
+Về căn cứ lập và kiểm thông tin bản phát hành ở mục 2, xem [OQ-64](OPEN-QUESTIONS.md#oq-64). Việc chốt nguồn và định dạng còn [chờ xác nhận](SO-YEU-CAU-THIET-KE.md#cau-mo).

@@ -2,7 +2,7 @@
 
 Version 0.3 · 22/11/2026 (0.2: 20/11/2026) · N4 của `docs/DELIVERY-016-oq-53-subject-order-and-revisions-20261119.md` (N12 một nửa, N15 phần quy tắc). Biên nhận: `docs/DELIVERY-017-n4-restore-after-023-20261120.md`; bản 0.3 (OQ-59 (b) (1)): `docs/DELIVERY-021-n4-oq59-b1-held-threads-20261122.md`. Kế hoạch: `docs/plans/n4-restore-after-023.md`.
 
-**Trạng thái: đã có mã và đã thử phục hồi trên CSDL thử (PostgreSQL 16.15, `pg_dump` / `pg_restore` / `psql` thật). Chưa chạy trên máy chủ nào; d1-ai1 không bị chạm. Z4 chưa bật; 022 và 023 chưa áp lên dữ liệu thật. Từ 0.3, theo câu trả lời «(b) (1)» của Chairman ngày 22/11/2026 (phương án ghi ở `docs/OPEN-QUESTIONS.md`, mục OQ-59: phục hồi nguyên trạng, dịch vụ chạy, luồng vẫn bị giữ như ở nguồn): bản lưu **sau 023** mà nguồn có luồng bị giữ được phục hồi nguyên trạng, không dừng (mục 7). Số đo của 0.3: `docs/reviews/n4-oq59-evidence-20261122/`.**
+**Trạng thái ghi nhận ở bản 0.3 ngày 22/11/2026: đã có mã và đã thử phục hồi trên CSDL thử (PostgreSQL 16.15, `pg_dump` / `pg_restore` / `psql` thật). Tại mốc này chưa chạy trên máy chủ nào. Z4 chưa bật; 022 và 023 chưa áp lên dữ liệu thật. Từ 0.3, theo câu trả lời «(b) (1)» của Chairman ngày 22/11/2026 (phương án ghi ở [OQ-59](OPEN-QUESTIONS.md#phuc-hoi-023): phục hồi nguyên trạng, dịch vụ chạy, luồng vẫn bị giữ như ở nguồn): bản lưu **sau 023** mà nguồn có luồng bị giữ được phục hồi nguyên trạng, không dừng (mục 7). Số đo của 0.3: `docs/reviews/n4-oq59-evidence-20261122/`.**
 
 ## 1 · Khi nào dùng, và khi nào không
 
@@ -139,7 +139,7 @@ Muốn biết **luồng nào** thì cần `chat_id` và `thread_key`: chạy m�
 
 **Phục hồi một bản lưu mà nguồn có luồng bị giữ** (OQ-59 (b) (1): Chairman trả lời «(b) (1)» ngày 22/11/2026; phương án ở `docs/OPEN-QUESTIONS.md` đọc «phục hồi nguyên trạng: dịch vụ chạy, luồng vẫn bị giữ như ở nguồn, và gỡ theo câu (a)»): bước 7 đạt và báo số đếm, bộ cài bật dịch vụ. Luồng bị giữ **vì luật 4 của dịch vụ và trigger xác nhận của 023** (một bản không có số ⇒ nháp của luồng bị coi là đã đổi, và xác nhận nháp ứng viên của luồng đó bị từ chối `LTZ03`), không phải vì bước phục hồi dừng. Tin mới đến luồng ấy vẫn được nhận và đánh số tiếp sau dòng đếm của luồng; luồng vẫn bị giữ cho tới khi bản không số được đánh số. Không bước nào của phục hồi đánh số. (Với bản lưu **trước 023**, bản không số sau bước 6 không phải luồng bị giữ mà là bước 6 hỏng: tệp dừng ở `POST-RESTORE-05`.)
 
-**Gỡ** một luồng bị giữ (lời Chairman 22/11/2026: «(a) (1) tới khi bật Z4, (2) trước khi bật Z4»; cách hiểu của phiên điều phối ở khối cuối `docs/OPEN-QUESTIONS.md`, điểm 4, chưa được xác nhận): (1) **tới khi bật Z4**, người vận hành áp lại `migrations/023_thread_order.sql` (bước đánh số của nó) trong một cửa sổ bảo trì, mỗi lần có Chairman duyệt, không viết thêm mã; 023 có thể từ chối (mục 3, bước 6). (2) **trước khi bật Z4**, một kịch bản riêng chỉ đánh số các bản thiếu số, có một vai trò được nêu tên duyệt từng lần chạy: **chưa có**, và vai trò chịu trách nhiệm cùng nơi ghi vết cũng chưa có lời. Đừng tự đánh số bằng `INSERT` vào `source_revision_positions`: bảng đó chỉ có hàm của trigger ghi, và dòng đếm phải khớp.
+**Gỡ** một luồng bị giữ (lời Chairman 22/11/2026: «(a) (1) tới khi bật Z4, (2) trước khi bật Z4»; cách hiểu của phiên điều phối tại điểm 4 của hồ sơ ngày 22/11/2026, chưa được xác nhận): (1) **tới khi bật Z4**, người vận hành áp lại `migrations/023_thread_order.sql` (bước đánh số của nó) trong một cửa sổ bảo trì, mỗi lần có Chairman duyệt, không viết thêm mã; 023 có thể từ chối (mục 3, bước 6). (2) **trước khi bật Z4**, một kịch bản riêng chỉ đánh số các bản thiếu số, có một vai trò được nêu tên duyệt từng lần chạy: **chưa có**, và vai trò chịu trách nhiệm cùng nơi ghi vết cũng chưa có lời. Đừng tự đánh số bằng `INSERT` vào `source_revision_positions`: bảng đó chỉ có hàm của trigger ghi, và dòng đếm phải khớp.
 
 ## 8 · Lệnh kiểm triển khai N12
 
@@ -150,3 +150,7 @@ SELECT c.relname, t.tgname, t.tgenabled FROM pg_catalog.pg_trigger t JOIN pg_cat
 ```
 
 `deploy/post-restore.sql` kiểm nhiều hơn (số, khoá ngoại, ghi thử) và là lệnh của lúc **phục hồi**, khi dịch vụ dừng. Chạy nó trên CSDL đang phục vụ thì phép 09 và `ANALYZE` quét toàn bảng và phép ghi thử ghi rồi hoàn tác: chạy ngoài giờ cao điểm, và không coi nó là phép kiểm hằng ngày. Một trigger bị **gỡ** (ngoài hai trigger của 023) hay một mặc định `session_replication_role` đặt sau này không bị câu trên bắt; phép kiểm lúc khởi động của dịch vụ (nửa sau của N12) vẫn mở. Nếu chạy nó ở đó thì nêu loại `post-023` (cơ sở phục vụ đã có 023; từ `pre-023` là của bản lưu chưa đánh số).
+
+### Tra cứu quyết định · 20/12/2026
+
+Mục 7 trích phương án (b) (1) và lời Chairman từ hồ sơ ngày 22/11/2026 trong `docs/OPEN-QUESTIONS.md` tại commit `32ac963b`. Hồ sơ ghi nhận quyết định theo lời người dùng chuyển. Xem [OQ-59, các trường hợp (a), (b), (c)](OPEN-QUESTIONS.md#phuc-hoi-023) và [điều kiện N15](SO-YEU-CAU-THIET-KE.md#cau-mo). Cách hiểu của phiên điều phối về việc gỡ luồng vẫn chờ xác nhận.
