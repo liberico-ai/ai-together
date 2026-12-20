@@ -153,4 +153,4 @@ SELECT c.relname, t.tgname, t.tgenabled FROM pg_catalog.pg_trigger t JOIN pg_cat
 
 ### Tra cứu quyết định · 20/12/2026
 
-Mục 7 trích phương án (b) (1) và lời Chairman từ hồ sơ ngày 22/11/2026 trong `docs/OPEN-QUESTIONS.md` tại commit `32ac963b`. Hồ sơ ghi nhận quyết định theo lời người dùng chuyển. Xem [OQ-59, các trường hợp (a), (b), (c)](OPEN-QUESTIONS.md#phuc-hoi-023) và [điều kiện N15](SO-YEU-CAU-THIET-KE.md#cau-mo). Cách hiểu của phiên điều phối về việc gỡ luồng vẫn chờ xác nhận.
+Dòng trạng thái và mục 7 trích phương án (b) (1) và lời Chairman từ hồ sơ ngày 22/11/2026 trong `docs/OPEN-QUESTIONS.md` tại commit `32ac963b`. Hồ sơ ghi nhận quyết định theo lời người dùng chuyển. Xem [OQ-59, các trường hợp (a), (b), (c)](OPEN-QUESTIONS.md#phuc-hoi-023) và [điều kiện N15](SO-YEU-CAU-THIET-KE.md#cau-mo). Cách hiểu của phiên điều phối về việc gỡ luồng vẫn chờ xác nhận.
