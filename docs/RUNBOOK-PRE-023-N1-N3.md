@@ -100,3 +100,7 @@ Câu trả lời cũng cho `statement_timeout`, `lock_timeout` và `idle_in_tran
 ## 4 · Điều kiện của đợt 022 + 023 còn lại sau tài liệu này
 
 N1 (mã xong, hiệu lực khi triển khai mã mới), N2 (chưa chạy), N3 (script xong; số đo chưa có), N4 (có mã, đã thử trên CSDL thử; **điều kiện chưa đóng** theo DELIVERY-017: bộ cài cần đóng gói và diễn tập trọn bộ), **N5** (xem DELIVERY-016), và kế hoạch của đợt: bản sao lưu đã thử phục hồi, cách rollback, danh sách bot bị ảnh hưởng, tránh 08:30 ngày làm việc và 16:00 thứ Sáu. N6 và N15 là điều kiện **trước khi bật Z4**, không phải trước khi áp 023.
+
+### Tra cứu quyết định · 20/12/2026
+
+Đối chiếu trích dẫn sau PR #24 ngày 19/11 với [điều kiện N6 và N15](SO-YEU-CAU-THIET-KE.md#cau-mo). Về phục hồi, xem [OQ-59, ba trường hợp](OPEN-QUESTIONS.md#phuc-hoi-023) theo hồ sơ ngày 22/11. Phần mở đầu ghi tình trạng tại ngày lập hướng dẫn.
