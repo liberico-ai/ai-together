@@ -103,4 +103,4 @@ N1 (mã xong, hiệu lực khi triển khai mã mới), N2 (chưa chạy), N3 (s
 
 ### Tra cứu quyết định · 20/12/2026
 
-Đối chiếu trích dẫn sau PR #24 ngày 19/11 với [điều kiện N6 và N15](SO-YEU-CAU-THIET-KE.md#cau-mo). Về phục hồi, xem [OQ-59, ba trường hợp](OPEN-QUESTIONS.md#phuc-hoi-023) theo hồ sơ ngày 22/11. Phần mở đầu ghi tình trạng tại ngày lập hướng dẫn.
+Nguyên văn câu trích ở đầu hướng dẫn nằm trong khối ngày 19/11/2026 sau PR #24 của `docs/OPEN-QUESTIONS.md` tại commit `32ac963b`. Đối chiếu với [điều kiện N6 và N15](SO-YEU-CAU-THIET-KE.md#cau-mo). Về phục hồi, xem [OQ-59, ba trường hợp](OPEN-QUESTIONS.md#phuc-hoi-023) theo hồ sơ ngày 22/11. Phần mở đầu ghi tình trạng tại ngày lập hướng dẫn.

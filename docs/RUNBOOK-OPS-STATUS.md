@@ -74,7 +74,7 @@ OPS_BACKUP_VERIFY_RECEIPT=/home/iptech/.local/share/libetech-ai-os/backups/lates
 >   - `disabled` (cấu hình hiện tại trên `d1-ai1`, không bật lịch nhắc `031`): chỉ coi là «Đang tắt (đúng cấu hình)» khi `LoadState=not-found` **hoặc** timer có đồng thời `ActiveState=inactive` và `UnitFileState` thuộc `{disabled, masked, static, indirect}`. Trạng thái chuyển tiếp (`activating`, `deactivating`, `reloading`), không rõ, hoặc unit `loaded + inactive` nhưng trống `UnitFileState` đều trả **«chưa đo»** (không xanh). Nếu timer đang bật → cảnh báo.
 >   - `enabled`: chỉ xanh khi unit đã cài, timer đang bật, lần chạy gần nhất còn hạn (< 30 phút) và thoát `0`.
 > - **Sao lưu:** bộ thu thập bắt buộc tự băm SHA-256 theo luồng nội dung hiện tại của bản sao lưu (trần mặc định 512 MiB, nâng qua `OPS_BACKUP_MAX_HASH_BYTES`) để đối chiếu với tệp `.sha256` đi kèm và từ chối tệp `0` byte hoặc lệch SHA. Tệp vượt trần băm hoặc chưa có bản lưu luôn báo **«chưa đo»**.
-> - Xem [OQ-67](OPEN-QUESTIONS.md#oq-67), [OQ-68](OPEN-QUESTIONS.md#oq-68) và [OQ-71](OPEN-QUESTIONS.md#oq-71) để đối chiếu nguồn số đo và giới hạn xác minh. Với Hermes `bf0203a7`, kiểm `start_time` kiểu tick, chế độ `plugins.isolation: host` và yêu cầu web 0.9.8 trả `counts`.
+> - Tra cứu ngày 20/12/2026. Xem [OQ-67](OPEN-QUESTIONS.md#oq-67), [OQ-68](OPEN-QUESTIONS.md#oq-68) và [OQ-71](OPEN-QUESTIONS.md#oq-71) về sai khác nguồn Hermes `bf0203a7` (`start_time` kiểu tick, `plugins.isolation: host`, phụ thuộc `counts` của web 0.9.8).
 
 ## 3 · Thứ tự bật nguồn số đo V3 (chỉ khi có phê duyệt triển khai)
 

@@ -30,7 +30,7 @@ Ví dụ, ở Task 7c, đoạn “Tự rút thì trình lại ngay” thuộc [O
 |---|---|
 | [Nháp AI](oq-45-46-ai-drafts.md) · khối ngày 18/11 và các ghi chú về che nội dung, lý do giữ | [OQ-45 · quyền đọc](../OPEN-QUESTIONS.md#oq-45) và [OQ-46 · mốc nháp](../OPEN-QUESTIONS.md#oq-46) |
 | Bản sửa của tin, thứ tự ghi và phương án tạm ở điểm 3 | [OQ-53](../OPEN-QUESTIONS.md#oq-53). Phân biệt phạm vi của PR ngày 18/11 với [kế hoạch kiểm nguồn](oq-53-subject-verification.md) ngày 19/11. |
-| Miền đổi quyền, tin chưa nêu nguồn và dự án chưa có ánh xạ | [OQ-54](../OPEN-QUESTIONS.md#oq-54), [OQ-55](../OPEN-QUESTIONS.md#oq-55), [OQ-56](../OPEN-QUESTIONS.md#oq-56) |
+| Miền đổi quyền, nháp dùng nội dung tin nhưng không nêu mã tin và dự án chưa có ánh xạ | [OQ-54](../OPEN-QUESTIONS.md#oq-54), [OQ-55](../OPEN-QUESTIONS.md#oq-55), [OQ-56](../OPEN-QUESTIONS.md#oq-56) |
 | R10-g trong lát 3 và ghi chú ngày 19/11 về bản mới nhất | [OQ-57](../OPEN-QUESTIONS.md#oq-57). Phân biệt nội dung bản chuẩn với con trỏ tới bản chưa duyệt. |
 | Trả lời đến trước tin gốc, điều kiện trước khi bật AI | [OQ-58](../OPEN-QUESTIONS.md#oq-58) và [điều kiện N6, N15](../SO-YEU-CAU-THIET-KE.md#cau-mo) |
 
@@ -38,5 +38,5 @@ Ví dụ, ở Task 7c, đoạn “Tự rút thì trình lại ngay” thuộc [O
 
 - [Kế hoạch N4](n4-restore-after-023.md) ghi phương án tạm. Khi dùng [hướng dẫn phục hồi](../RUNBOOK-RESTORE-AFTER-023.md), đối chiếu [OQ-59 ngày 22/11, các trường hợp (a), (b), (c)](../OPEN-QUESTIONS.md#phuc-hoi-023).
 - [Kế hoạch tạo việc ngày 25/11](gv5-a-tech-create-approval.md) và [đợt mở rộng](gv7-unlock-092.md) dẫn tới [OQ-60 · giao việc](../OPEN-QUESTIONS.md#duyet-giao-viec), [OQ-61 · nhận tin và liên kết](../OPEN-QUESTIONS.md#nhom-chung) và [OQ-62 · nhập bảng](../OPEN-QUESTIONS.md#nhap-lo).
-- [Trả lời](gv5-d-bot-replies.md), [gỡ liên kết](gv5-e-files-and-link-revoke.md), [nhắc việc](gv5-f-reminders.md) và quyền nhập bảng được tra lần lượt theo Q-GV5D, Q-GV5E, Q-GV5F và Q-GV7 ở [bảng câu hỏi kèm theo](../OPEN-QUESTIONS.md#các-câu-hỏi-kèm-theo).
-- Trước khi áp dụng quy tắc tháng 11, đọc [M01 và M03](../SO-YEU-CAU-THIET-KE.md#cau-mo). Thẩm quyền mới còn chờ xác nhận. Tiếp nhận nhóm chung vẫn tắt.
+- [Trả lời](gv5-d-bot-replies.md), [gỡ liên kết](gv5-e-files-and-link-revoke.md), [nhắc việc](gv5-f-reminders.md) và quyền nhập bảng được tra lần lượt theo Q-GV5D, Q-GV5E, Q-GV5F và Q-GV7 trong bảng “Các câu hỏi kèm theo” ngay sau [mục nhập lô](../OPEN-QUESTIONS.md#nhap-lo).
+- Trước khi áp dụng quy tắc tháng 11, đọc [M01 và M03](../SO-YEU-CAU-THIET-KE.md#cau-mo). Thẩm quyền mới còn chờ xác nhận. Theo M03, giữ tiếp nhận nhóm chung ở trạng thái tắt.
