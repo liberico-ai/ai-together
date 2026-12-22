@@ -506,6 +506,8 @@ PY
 docker --host "unix://$HOME/.docker/run/docker.sock" ps -a --filter name=oq72-drill- --format '{{.Names}}'
 ```
 
+**Biên bản độc lập bên gửi.** Sau mỗi lần diễn tập, kể cả lần trượt hoặc chưa nhận được ACK, ghi thêm một dòng vào nhật ký lưu tại bên gửi, độc lập với kho biên nhận trên máy chủ. Ghi ID (`runId`), giờ diễn tập UTC (`verifiedAt`), kết quả (`passed`), số bảng khớp (`matchedTables`) và SHA-256 của bản sao (`sha256`). Giữ các dòng cũ để đối chiếu khi gửi lại. Nếu thiếu chứng cứ, ghi rõ phần thiếu và dừng nghiệm thu.
+
 5. **Máy chủ và trình duyệt vận hành.** Đối chiếu ID, giờ diễn tập, SHA và số bảng. Cần 81 bảng ở phiên bản này, 0 CSDL tạm trong container và ACK diễn tập khớp. Số bảng dùng chung nằm trong `deploy/offhost-policy.json`, đối chiếu lại bằng biên nhận V4 của đúng schema khi có migration. Dừng nếu lệch.
 
 ```bash
@@ -556,7 +558,7 @@ Mac dọn các thư mục `.incoming-*` hoặc `.deleting-*` dở khi giữ khó
 | `OFFHOST_TIME_MACHINE` | Dừng. Kiểm lại từng loại trừ ở §9, kể cả thư mục cô lập. |
 | `OFFHOST_SYNC_SCOPE` | Dừng. Đối chiếu đường dẫn, inode, cấu hình đồng bộ và biên bản trước khi xác nhận lại. |
 | `OFFHOST_ACK_RECOVERED` | Kiểm con trỏ với biên nhận tải hợp lệ mới nhất và giờ nhận gốc. |
-| `OFFHOST_DRILL_RECOVERED` | Kiểm biên nhận diễn tập mới nhất theo giờ thực hiện, kể cả lần thất bại. So ID, SHA, giờ thực hiện và giờ nhận đầu tiên. |
+| `OFFHOST_DRILL_RECOVERED` | Kiểm biên nhận diễn tập mới nhất theo giờ thực hiện, kể cả lần thất bại. So ID, SHA và giờ thực hiện với nhật ký bên gửi. Kiểm giờ nhận theo bước 4 hoặc 5 dưới đây. |
 | `OFFHOST_DUMP_MISSING` | Giữ con trỏ hợp lệ mới hơn. Tìm nguyên nhân mất dump. ACK cũ không chứng minh kho hiện đủ. |
 | `OFFHOST_V4_TIMESTAMP_SKIPPED` | Kiểm tên tệp và giờ máy chủ trong nhật ký bộ xuất. Bộ xuất vẫn yêu cầu một cặp V4 hợp lệ trong hạn. |
 | `OFFHOST_DUMP_REVERIFIED` | Kiểm lý do đổi danh tính tệp. Chỉ bộ xuất được ghim lại sau khi băm toàn bộ, khớp metadata, tệp SHA và ACK riêng nếu có. |
@@ -567,12 +569,17 @@ Giữ các tệp `invalid-ack-*.bin` và `invalid-drill-*.bin` ở quyền 0600.
 
 Máy chủ trả `OFFHOST_DRILL_RECEIPT` khi không xác minh được chứng cứ. Máy gửi có thể báo `OFFHOST_DRILL_ACK`. Con trỏ cụt dù còn ID và bản riêng nguyên vẹn, bản riêng đang được trỏ tới có quyền 0644 hoặc bất kỳ tệp `invalid-drill-*` nào chưa đối soát đều chặn cả lần gửi lại lẫn lần mới.
 
-1. Dừng gửi lại. Giữ nguyên chứng cứ, ghi nhận loại tệp, chủ sở hữu, quyền và SHA-256 của từng bản đọc được an toàn. Không đi theo liên kết. Giữ bản sao nguyên byte trong kho hạn chế truy cập trước khi xử lý.
-2. Đối chiếu nhật ký diễn tập bên gửi, ACK tải và các bản riêng theo ID, SHA-256, thời điểm diễn tập, giờ nhận đầu tiên, số bảng và kết quả. Xác định lần mới nhất theo giờ thực hiện, kể cả lần trượt. Nếu thiếu căn cứ, trùng giờ hoặc kết quả mâu thuẫn, giữ thẻ đỏ và chuyển người phụ trách xác minh.
-3. Sau khi xác minh và được duyệt, chỉ sửa quyền bản riêng về 0600 nếu đúng chủ, là tệp thường một liên kết và nội dung khớp. Với con trỏ hỏng, phục hồi nguyên bản từ biên nhận riêng mới nhất đã đối soát bằng thay thế nguyên tử. Chuyển từng chứng cứ đã đối soát sang kho lưu riêng kèm biên bản. Không xóa hoặc đổi tên hàng loạt để bỏ cảnh báo.
-4. Nếu **chỉ mất con trỏ**, lần gửi lại hợp lệ tự khôi phục bản riêng mới nhất và báo `OFFHOST_DRILL_RECOVERED`. Kiểm lại ID, SHA-256 và giờ nhận gốc. Lần trượt phải hiện “Diễn tập chưa đạt”. Chỉ nghiệm thu khi diễn tập mới nhất thực sự đạt và thẻ khớp với chứng cứ.
+**Đối chiếu với nhật ký bên gửi ngay cả khi thẻ xanh.** Nếu mất cả con trỏ lẫn bản riêng mới nhất, máy chủ có thể chỉ còn dấu vết của lần đạt cũ. Thẻ cũng có thể xanh sai nếu con trỏ bị thay bằng bản cũ hoặc nếu tệp `invalid-drill-*` bị xóa hay đổi tên trước khi đối soát.
 
-Khi chỉ mất ACK kéo, chờ lần tự kéo kiểm lại. Nếu `OFFHOST_DRILL_ACK`, dùng **đúng ID đã lưu** sau khi Codex đối chiếu biên nhận riêng. Phải thấy `RETRY_OK` và giữ nguyên thời điểm diễn tập trên máy chủ.
+1. Dừng gửi lại. Không xóa, đổi tên hoặc di chuyển bất kỳ tệp nào trong thư mục biên nhận ngoài quy trình này. Giữ nguyên cả `invalid-drill-*`. Ghi nhận loại tệp, chủ sở hữu, quyền và SHA-256 của từng bản đọc được an toàn. Không đi theo liên kết. Giữ bản sao nguyên byte trong kho hạn chế truy cập trước khi xử lý.
+2. Xác định lần mới nhất theo giờ diễn tập trong nhật ký bên gửi, kể cả lần trượt. Đối chiếu với bản riêng bên gửi, ACK tải và chứng cứ còn lại trên máy chủ theo ID, SHA-256, giờ diễn tập, số bảng và kết quả. Ghi lại giờ nhận đầu tiên nếu còn bằng chứng. Nếu thiếu căn cứ, trùng giờ, thiếu bản riêng bên gửi hoặc có mâu thuẫn, **không gửi lại, không nghiệm thu**. Chuyển người phụ trách xác minh.
+3. Sau khi xác minh và được duyệt, chỉ sửa quyền bản riêng về 0600 nếu đúng chủ, là tệp thường một liên kết và nội dung khớp. Chỉ chuyển từng chứng cứ đã đối soát sang kho lưu riêng kèm biên bản. Xử lý con trỏ theo tình trạng bản riêng mới nhất trên máy chủ ở bước 4 hoặc 5.
+4. **Bản riêng mới nhất còn nguyên.** Nếu con trỏ hỏng hoặc trỏ về lần cũ, dùng bản riêng mới nhất đã đối soát để thay thế con trỏ bằng thao tác nguyên tử. Nếu chỉ mất con trỏ, gửi lại đúng ID mới nhất để dựng lại con trỏ và kiểm `OFFHOST_DRILL_RECOVERED`. Giờ nhận gốc (`drillReceivedAt`) phải giữ nguyên.
+5. **Mất bản riêng mới nhất trên máy chủ.** Nếu còn con trỏ hỏng hoặc trỏ tới bản riêng đã mất, chuyển con trỏ sang kho lưu riêng theo bước 3. Chỉ gửi lại bản riêng đã xác minh có **đúng ID mới nhất trong nhật ký bên gửi**. Tuyệt đối không gửi lại ID cũ hơn vì kết quả đạt cũ có thể che mất lần trượt mới nhất. Máy chủ tạo lại bản riêng với `drillReceivedAt` là giờ nhận mới. Ghi riêng mốc này vào biên bản, giữ nguyên giờ diễn tập `verifiedAt` và mọi ghi nhận trước đó.
+
+Khi chỉ mất ACK kéo, chờ lần tự kéo kiểm lại. Khi cần gửi lại biên nhận diễn tập, kể cả khi gặp `OFFHOST_DRILL_ACK`, chỉ chạy lệnh dưới đây sau khi đối soát. Lệnh nhận ID do người vận hành nhập và không tự kiểm tra đó có phải lần mới nhất hay không. **Chỉ nhập ID mới nhất đã xác minh.**
+
+`RETRY_OK` chỉ xác nhận máy chủ đã nhận lại biên nhận. Kiểm lại con trỏ và bản riêng với nhật ký bên gửi. Lần trượt phải hiện “Diễn tập chưa đạt”. Chỉ nghiệm thu khi lần mới nhất thực sự đạt và thẻ khớp với chứng cứ.
 
 ```bash
 {
