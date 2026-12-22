@@ -238,6 +238,8 @@ install -d -m 700 "$R" "$R/archives" "$R/logs"
 cp -R "$HOME/oq72-release" "$R/release"
 test -f "$R/release/deploy/offhost-policy.json"
 test -f "$R/release/deploy/macos/offhost-drill.sh"
+test -f "$R/release/deploy/macos/offhost_sender.py"
+test -f "$R/release/deploy/macos/offhost_mac.py"
 }
 ```
 
@@ -491,132 +493,51 @@ PY
 
 4. **Codex trên Mac mini.** Diễn tập bản ngày 1 hằng tháng, cách nhau tối đa 35 ngày. Nếu dùng bản khác, đối chiếu ACK riêng theo 11.3. Chạy với tên dump vừa kiểm. Luồng vào Docker PG16 cục bộ phải khớp SHA gốc trước khi nạp. Container tắt mạng, ghi vào tmpfs, chạy V4, kiểm 81 bảng và 0 CSDL tạm trước khi trả thành công. Cần `DRILL_OK`, khớp biên nhận hai phía và không còn container cùng lượt.
 
-**Nhật ký bên gửi.** Sau khi được duyệt và đối chiếu `NAME`, `EXPECTED` ở bước 3, chạy nguyên khối dưới đây trên Mac mini. Khối lệnh giữ khóa từ trước khi diễn tập đến khi kiểm Docker và ghi xong một dòng vào `$HOME/.libetech-pull/logs/drill-sender.jsonl` (0600, thư mục `logs` 0700 theo §9). Không gọi riêng lệnh diễn tập. Giữ nhật ký độc lập với máy chủ và ngoài thư mục dọn bản sao. Không chép nội dung lỗi thô vào nhật ký.
+**Nhật ký bên gửi.** Sau khi được duyệt và đối chiếu `NAME`, `EXPECTED` ở bước 3, chạy lệnh sau trên Mac mini. Dùng cùng phiên bản `offhost_sender.py`, `offhost_mac.py` và `offhost-drill.sh`. Không gọi riêng lệnh diễn tập. Giữ tệp `$R/logs/drill-sender.jsonl` (0600) trong thư mục `logs` (0700 theo §9), ngoài vùng dọn bản sao và độc lập với máy chủ.
 
 ```bash
-{
-python3 -IB - "$R" "$NAME" "$EXPECTED" <<'PY'
-import datetime as dt, fcntl, json, os, re, runpy, stat, subprocess, sys, time
-from pathlib import Path
-r, name, sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-assert r == Path.home()/'.libetech-pull'
-mac = r/'release/deploy/macos'
-m = runpy.run_path(str(mac/'offhost_mac.py'))
-logs, folder = r/'logs', r/'drills'
-m['local_name'](name)
-assert m['SHA'].fullmatch(sha)
-try:
-    m['private'](r)
-    m['private'](logs)
-    fd = os.open(logs/'drill-sender.jsonl', os.O_RDWR | os.O_CREAT | os.O_APPEND |
-                 os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    s = os.fstat(fd)
-    if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or
-            s.st_nlink != 1 or stat.S_IMODE(s.st_mode) != 0o600):
-        sys.exit('DRILL_LOG_UNSAFE')
-except BlockingIOError:
-    sys.exit('DRILL_LOG_BUSY')
-except (OSError, ValueError):
-    sys.exit('DRILL_LOG_UNSAFE')
-
-# Giữ nguyên các dòng cũ, kể cả dòng chưa có kết quả kiểm Docker.
-fields = {'startedUs','name','expectedSha256','exitCode','runId','verifiedAt',
-          'passed','matchedTables','sha256','evidence'}
-try:
-    with os.fdopen(fd, 'rb', closefd=False) as history:
-        history.seek(0)
-        for line in history:
-            row = json.loads(line)
-            if not line.endswith(b'\n') or not isinstance(row, dict) or not fields <= row.keys():
-                sys.exit('DRILL_LOG_DAMAGED')
-except (ValueError, RecursionError):
-    sys.exit('DRILL_LOG_DAMAGED')
-except OSError:
-    sys.exit('DRILL_LOG_IO')
-
-def receipts():
-    try:
-        folder.lstat()
-    except FileNotFoundError:
-        return set()
-    m['private'](folder)
-    return set(folder.iterdir())
-
-before = receipts()
-start = time.time_ns() // 1000
-result = subprocess.run(['/bin/bash', mac/'offhost-drill.sh', name], stdout=subprocess.PIPE)
-end = time.time_ns() // 1000
-entry = dict(startedUs=start, name=name, expectedSha256=sha, exitCode=result.returncode,
-             runId=None, verifiedAt=None, passed=None, matchedTables=None, sha256=None,
-             evidence='INCOMPLETE')
-try:
-    # Chỉ nhận đúng một bản riêng mới của lượt này, dù con trỏ cũ vẫn báo đạt.
-    path, = receipts() - before
-    raw = m['read'](path, 2048)
-    row = json.loads(raw)
-    run = row['runId']
-    assert re.fullmatch(r'[1-9][0-9]{15}-[a-f0-9]{16}', run) and path.name == run+'.json'
-    us = int(run[:16])
-    assert start <= us <= end and row['name'] == name and row['sha256'] == sha
-    when = dt.datetime.fromtimestamp(us/1e6, dt.timezone.utc)
-    assert row['verifiedAt'] == when.isoformat(timespec='milliseconds').replace('+00:00','Z')
-    assert type(row['passed']) is bool and type(row['matchedTables']) is int
-    assert row['matchedTables'] == (m['table_count']() if row['passed'] else 0)
-    entry.update({k: row[k] for k in ('runId','verifiedAt','passed','matchedTables','sha256')})
-    if m['read'](r/'offhost-drill.json', 2048) == raw:
-        entry['evidence'] = 'MATCH'
-except (AssertionError, KeyError, OSError, TypeError, ValueError, RecursionError):
-    print('DRILL_EVIDENCE_INCOMPLETE', file=sys.stderr)
-
-try:
-    check = subprocess.run(['docker', '--host', 'unix://'+str(Path.home()/'.docker/run/docker.sock'),
-                            'ps', '-a', '--filter', 'name=oq72-drill-', '--format', '{{.Names}}'],
-                           check=True, capture_output=True, timeout=30)
-    containers = 'LEFTOVER' if check.stdout else 'CLEAR'
-except (OSError, subprocess.SubprocessError):
-    containers = 'DOCKER_ERROR'
-ready = (result.returncode == 0 and result.stdout == b'DRILL_OK\n' and
-         entry['passed'] is True and entry['evidence'] == 'MATCH' and containers == 'CLEAR')
-entry = dict(outcome='READY_FOR_STEP_5' if ready else 'STOP', containerCheck=containers, **entry)
-line = (json.dumps(entry)+'\n').encode()
-try:
-    if os.write(fd, line) != len(line):
-        sys.exit('DRILL_LOG_IO')
-    os.fsync(fd)
-    m['sync'](logs)
-    os.close(fd)
-except OSError:
-    sys.exit('DRILL_LOG_IO')
-print('DRILL_LOGGED', line.decode().strip())
-if not ready:
-    sys.exit('DRILL_STOP')
-print('DRILL_OK')
-PY
-}
+python3 -IB "$R/release/deploy/macos/offhost_sender.py" drill "$NAME" "$EXPECTED"
 ```
 
-- **Đọc `outcome` trước.** Chỉ sang bước 5 khi có `DRILL_LOGGED`, `outcome=READY_FOR_STEP_5`, `containerCheck=CLEAR` và `DRILL_OK`. Bước 5 vẫn phải đối chiếu máy chủ. Với `STOP` hoặc dòng cũ thiếu `outcome`, dừng nghiệm thu. `passed` phản ánh phục hồi cục bộ, `MATCH` chỉ xác nhận bản riêng khớp con trỏ. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng.
-- **Kiểm container.** `LEFTOVER` là còn container. `DOCKER_ERROR` là không kiểm được danh sách. Cả hai ghi `STOP` dù phục hồi đạt. Giữ dòng đó và xử lý theo §12 bước 3.
-- **Trượt hoặc thiếu ACK.** Khi `passed=false`, máy gửi ghi `matchedTables=0` theo quy ước. Nếu kiểm cục bộ đạt nhưng gửi ACK lỗi, giữ `passed=true` và mã thoát khác 0. Cả hai trường hợp đều dừng nghiệm thu. Giữ dòng vừa ghi, đối soát theo §12 trước khi gửi lại.
-- **Thiếu chứng cứ.** Với `INCOMPLETE`, trường chưa xác minh là `null`. `expectedSha256` chỉ là SHA dự kiến. Nếu thiếu `DRILL_LOGGED`, kể cả khi phiên bị ngắt hoặc đĩa đầy, kiểm tệp và ghi nhận khoảng trống trong biên bản sự cố. Dừng, giữ nguyên bằng chứng và báo người vận hành. Không lấy lần đạt cũ thay thế, không chạy lại để bù dòng thiếu.
+Lệnh khóa nhật ký, đồng bộ dấu chờ `$R/drill-sender.pending` trước khi chạy và chỉ ghi nối một dòng sau khi kiểm Docker. Mã `attempt` là SHA-256 của dấu chờ. Sau khi đồng bộ cả tệp lẫn thư mục, lệnh đổi tên dấu chờ thành `$R/drill-sender.<attempt>.committed`. Nếu mất điện làm tên cũ xuất hiện lại, xử lý như sự cố. Giữ nguyên các tệp đối chiếu này.
+
+- **Chỉ sang bước 5** khi lệnh thoát 0, có đủ `DRILL_LOGGED`, `READY_FOR_STEP_5 <attempt>`, `DRILL_OK`, không còn dấu chờ và SHA-256 của tệp `.committed` khớp `attempt` của dòng mới. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng. `CHECK_COMMIT` trên dòng nhật ký cần đủ các xác nhận trên. Không dùng dòng cũ làm biên nhận cho lượt mới.
+- **Dừng** khi thấy `STOP`, thiếu dấu xác nhận hoặc có bất kỳ mã lỗi nào. `passed` phản ánh phục hồi cục bộ, `MATCH` chỉ cho biết bản riêng khớp con trỏ. Tệp `.committed` cũng có thể đi kèm kết quả trượt. `LEFTOVER` hoặc `DOCKER_ERROR` buộc dừng theo §12 bước 3.
+- **Trượt hoặc thiếu ACK.** Khi `passed=false`, máy gửi ghi `matchedTables=0`. Kiểm cục bộ đạt nhưng gửi ACK lỗi vẫn giữ `passed=true` và mã thoát khác 0. Đối soát theo §12 trước khi gửi lại.
+- **Thiếu chứng cứ.** Với `INCOMPLETE`, trường chưa xác minh là `null`, `expectedSha256` chỉ là SHA dự kiến. Ghi nhận khoảng trống, giữ nguyên bằng chứng và báo người vận hành. Không chạy bù.
 
 **Khôi phục khả năng ghi nhật ký trên Mac mini**
 
 | Mã dừng | Xử lý |
 |---|---|
 | `DRILL_LOG_BUSY` | Lượt khác đang giữ khóa. Lượt đến sau chưa diễn tập và không ghi thêm dòng. Đợi lượt đầu kết thúc, kiểm biên nhận của nó. Không xóa tệp để lấy khóa hoặc tự chạy bù. |
+| `DRILL_LOG_PENDING` | Lượt trước chưa được xác nhận. Lệnh mới dừng trước diễn tập. Cấm gửi lại, xóa hoặc đổi tên dấu chờ bằng tay. |
+| `DRILL_LOG_MISMATCH` | Mã băm hoặc phần lịch sử không khớp, thiếu hay trùng tệp xác nhận lượt trước. Dừng và kiểm lại đúng hồ sơ đã duyệt. |
 | `DRILL_LOG_UNSAFE` | Không mở hoặc không xác minh được đường dẫn, chủ sở hữu, loại tệp hay quyền. Kiểm từng thành phần theo §9. Nếu có liên kết, sai chủ hoặc nhiều tên cùng trỏ tới tệp, dừng và chuyển vận hành, không đi theo liên kết. |
 | `DRILL_LOG_DAMAGED` | Dòng bị cụt, lỗi JSON hoặc thiếu trường. Giữ nguyên cả phần hỏng. Không cắt dòng, xóa tệp hoặc tạo nhật ký trắng. |
-| `DRILL_LOG_IO` | Lỗi đọc, ghi hoặc đồng bộ đĩa. Có thể đã ghi một phần hoặc cả dòng. Dừng cả khi thấy `READY_FOR_STEP_5` trong tệp. Kiểm dung lượng, tình trạng đĩa và dấu vết lượt vừa chạy trước khi xử lý. |
+| `DRILL_LOG_IO` | Lỗi đọc, ghi hoặc đồng bộ đĩa. Có thể đã ghi một phần hoặc cả dòng. Giữ nguyên dấu chờ dù dòng cuối có vẻ đầy đủ. Kiểm dung lượng, tình trạng đĩa và dấu vết lượt vừa chạy trước khi xử lý. |
 
-Với ba mã cuối, dừng mọi lượt mới và xác minh không còn tiến trình giữ khóa. Người vận hành ghi biên bản, giữ bản sao nguyên byte trong kho hạn chế truy cập và đối chiếu SHA-256 trước khi sửa. Chỉ xử lý sau khi được duyệt.
+Với các lỗi ngoài trường hợp bận, dừng mọi lượt mới và xác minh không còn tiến trình giữ khóa. Người vận hành ghi biên bản, giữ bản sao nguyên byte của nhật ký, dấu chờ và bằng chứng liên quan trong kho hạn chế truy cập. Kiểm đúng chủ, quyền và loại tệp, không theo liên kết. Đối chiếu SHA-256 trước khi sửa. Chỉ xử lý sau khi được duyệt.
 
 - **Chỉ sai quyền.** Xác minh đúng chủ, đường dẫn thật, tệp thường một liên kết rồi khôi phục thư mục 0700 và tệp 0600. Kiểm lại SHA-256 không đổi.
 - **Hỏng nội dung.** Chuẩn bị tệp mới 0600 cùng thư mục từ bản sao tốt đã xác minh. Giữ nguyên byte và thứ tự mọi dòng hợp lệ, đối chiếu từng lượt với bản riêng và ACK theo §12. Ghi phần thiếu vào biên bản. Không suy diễn kết quả từ lần đạt cũ. Nếu chưa đối chiếu đủ, dừng và báo người phụ trách. Chỉ thay tệp hỏng bằng thao tác đổi tên nguyên tử sau khi kiểm từng dòng JSON, dấu xuống dòng cuối, quyền và số lượt. Giữ bản gốc và mã băm trong hồ sơ sự cố.
 - **Lỗi đĩa.** Kiểm lại khả năng ghi và đồng bộ bằng tệp thử riêng. Nếu có dòng hỏng, áp dụng bước trên. Chỉ tiếp tục ở lượt được duyệt tiếp theo.
 
-**Kiểm hồi quy trong bản sao repo.** Chạy `python3 -IB tests/test_offhost_runbook.py -v` với dữ liệu giả. Khi lượt đầu đang kiểm Docker, lượt thứ hai phải dừng với `DRILL_LOG_BUSY`, không tạo biên nhận hoặc thêm dòng. Sau khi lượt đầu hoàn tất, lượt tiếp theo phải lấy được khóa. Không chạy thử đồng thời trên kho thật.
+**Đối soát để mở chặn.** Chỉ thực hiện khi có dấu chờ. Sau khi xử lý lỗi đĩa, so `priorBytes` và `priorSha256` trong dấu chờ với phần đầu nhật ký. Đối chiếu phần còn lại với bản riêng, con trỏ và ACK theo §12. Ghi cả phần thiếu nếu bị ngắt trước khi tạo biên nhận. Nếu dòng cuối bị cụt, giữ nguyên bản gốc ở kho sự cố, chỉ phục hồi phần lịch sử hoàn chỉnh đã xác minh như trên. Không tự tạo dòng đạt.
+
+Sau khi người phụ trách duyệt đúng hai SHA-256 trong biên bản (dấu chờ và nhật ký đã kiểm), nhập lại hai giá trị đó. Không lấy tự động từ tệp đang lỗi. Lệnh chỉ đối soát cục bộ, giữ lịch sử và không gửi ACK.
+
+```bash
+{
+read -rp 'SHA-256 dấu chờ đã duyệt? ' INTENT_SHA </dev/tty
+read -rp 'SHA-256 nhật ký đã đối chiếu? ' LOG_SHA </dev/tty
+python3 -IB "$R/release/deploy/macos/offhost_sender.py" reconcile "$INTENT_SHA" "$LOG_SHA"
+}
+```
+
+Chỉ khi có `DRILL_LOG_RECONCILED` kèm hai SHA khớp, giữ tệp `$R/drill-sender.<attempt>.reconciled` cùng biên bản. Lượt cũ vẫn chưa đạt nghiệm thu, không được sang bước 5 hoặc dùng lại ID đó. Lượt mới phải được duyệt riêng. Nếu không đọc đủ lịch sử hoặc lệnh lỗi, tiếp tục dừng và chuyển người phụ trách.
+
+**Kiểm hồi quy trong bản sao repo.** Chạy `python3 -IB tests/test_offhost_runbook.py -v` với dữ liệu giả. Khi lượt đầu đang kiểm Docker, cả lệnh diễn tập thứ hai và lệnh đối soát phải dừng với `DRILL_LOG_BUSY`. Sau lỗi ghi hoặc đồng bộ, tiến trình mới phải dừng trước khi tạo biên nhận và giữ nguyên nhật ký. Sau đối soát, chỉ lượt mới được ghi thêm một dòng. Không chạy thử đồng thời trên kho thật.
 
 5. **Máy chủ và trình duyệt vận hành.** Đối chiếu ID, giờ diễn tập, SHA và số bảng. Cần 81 bảng ở phiên bản này, 0 CSDL tạm trong container và ACK diễn tập khớp. Số bảng dùng chung nằm trong `deploy/offhost-policy.json`, đối chiếu lại bằng biên nhận V4 của đúng schema khi có migration. Dừng nếu lệch.
 
@@ -676,6 +597,8 @@ Mac dọn các thư mục `.incoming-*` hoặc `.deleting-*` dở khi giữ khó
 Giữ các tệp `invalid-ack-*.bin` và `invalid-drill-*.bin` ở quyền 0600. Tệp có phần `-link-` chứa nguyên byte liên kết. Chỉ cho thu hẹp quyền con trỏ do chính tài khoản dịch vụ sở hữu, một liên kết và quyền 0604, 0640 hoặc 0644. Với diễn tập, con trỏ phải khớp trọn vẹn với bản riêng trước khi sửa quyền.
 
 **Đối soát diễn tập khi thẻ báo “Lỗi biên nhận”**
+
+Nếu có `drill-sender.pending`, cả lệnh diễn tập trực tiếp và lệnh gửi lại đều dừng với `OFFHOST_DRILL_LOG_PENDING`. Đối soát theo §11 bước 4 trước. Chỉ gửi lại ID đã có kết quả ghi nhật ký được xác nhận. Không dùng ID của lượt đã đóng sự cố bằng `reconcile` để xác nhận đạt.
 
 Máy chủ trả `OFFHOST_DRILL_RECEIPT` khi không xác minh được chứng cứ. Máy gửi có thể báo `OFFHOST_DRILL_ACK`. Con trỏ cụt dù còn ID và bản riêng nguyên vẹn, bản riêng đang được trỏ tới có quyền 0644 hoặc bất kỳ tệp `invalid-drill-*` nào chưa đối soát đều chặn cả lần gửi lại lẫn lần mới.
 
