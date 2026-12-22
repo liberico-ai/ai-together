@@ -491,12 +491,11 @@ PY
 
 4. **Codex trên Mac mini.** Diễn tập bản ngày 1 hằng tháng, cách nhau tối đa 35 ngày. Nếu dùng bản khác, đối chiếu ACK riêng theo 11.3. Chạy với tên dump vừa kiểm. Luồng vào Docker PG16 cục bộ phải khớp SHA gốc trước khi nạp. Container tắt mạng, ghi vào tmpfs, chạy V4, kiểm 81 bảng và 0 CSDL tạm trước khi trả thành công. Cần `DRILL_OK`, khớp biên nhận hai phía và không còn container cùng lượt.
 
-**Nhật ký bên gửi.** Dùng nguyên khối dưới đây thay cho việc gọi riêng lệnh diễn tập. Chạy một lượt tại một thời điểm, sau khi được duyệt và đã đối chiếu `NAME`, `EXPECTED` ở bước 3. Trên Mac mini, mỗi lượt ghi thêm một dòng vào `$HOME/.libetech-pull/logs/drill-sender.jsonl` (0600, thư mục `logs` 0700 theo §9). Giữ nhật ký độc lập với máy chủ và ngoài thư mục dọn bản sao. Không chép nội dung lỗi thô vào nhật ký.
+**Nhật ký bên gửi.** Sau khi được duyệt và đối chiếu `NAME`, `EXPECTED` ở bước 3, chạy nguyên khối dưới đây trên Mac mini. Khối lệnh giữ khóa từ trước khi diễn tập đến khi kiểm Docker và ghi xong một dòng vào `$HOME/.libetech-pull/logs/drill-sender.jsonl` (0600, thư mục `logs` 0700 theo §9). Không gọi riêng lệnh diễn tập. Giữ nhật ký độc lập với máy chủ và ngoài thư mục dọn bản sao. Không chép nội dung lỗi thô vào nhật ký.
 
 ```bash
 {
-drill_rc=0
-python3 -IB - "$R" "$NAME" "$EXPECTED" <<'PY' || drill_rc=$?
+python3 -IB - "$R" "$NAME" "$EXPECTED" <<'PY'
 import datetime as dt, fcntl, json, os, re, runpy, stat, subprocess, sys, time
 from pathlib import Path
 r, name, sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -504,17 +503,37 @@ assert r == Path.home()/'.libetech-pull'
 mac = r/'release/deploy/macos'
 m = runpy.run_path(str(mac/'offhost_mac.py'))
 logs, folder = r/'logs', r/'drills'
-m['private'](r)
-m['private'](logs)
 m['local_name'](name)
 assert m['SHA'].fullmatch(sha)
-fd = os.open(logs/'drill-sender.jsonl', os.O_RDWR | os.O_CREAT | os.O_APPEND |
-             os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-s = os.fstat(fd)
-assert stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1
-assert stat.S_IMODE(s.st_mode) == 0o600
-assert not s.st_size or os.pread(fd, 1, s.st_size-1) == b'\n'
+try:
+    m['private'](r)
+    m['private'](logs)
+    fd = os.open(logs/'drill-sender.jsonl', os.O_RDWR | os.O_CREAT | os.O_APPEND |
+                 os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    s = os.fstat(fd)
+    if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or
+            s.st_nlink != 1 or stat.S_IMODE(s.st_mode) != 0o600):
+        sys.exit('DRILL_LOG_UNSAFE')
+except BlockingIOError:
+    sys.exit('DRILL_LOG_BUSY')
+except (OSError, ValueError):
+    sys.exit('DRILL_LOG_UNSAFE')
+
+# Giữ nguyên các dòng cũ, kể cả dòng chưa có kết quả kiểm Docker.
+fields = {'startedUs','name','expectedSha256','exitCode','runId','verifiedAt',
+          'passed','matchedTables','sha256','evidence'}
+try:
+    with os.fdopen(fd, 'rb', closefd=False) as history:
+        history.seek(0)
+        for line in history:
+            row = json.loads(line)
+            if not line.endswith(b'\n') or not isinstance(row, dict) or not fields <= row.keys():
+                sys.exit('DRILL_LOG_DAMAGED')
+except (ValueError, RecursionError):
+    sys.exit('DRILL_LOG_DAMAGED')
+except OSError:
+    sys.exit('DRILL_LOG_IO')
 
 def receipts():
     try:
@@ -550,28 +569,54 @@ try:
 except (AssertionError, KeyError, OSError, TypeError, ValueError, RecursionError):
     print('DRILL_EVIDENCE_INCOMPLETE', file=sys.stderr)
 
+try:
+    check = subprocess.run(['docker', '--host', 'unix://'+str(Path.home()/'.docker/run/docker.sock'),
+                            'ps', '-a', '--filter', 'name=oq72-drill-', '--format', '{{.Names}}'],
+                           check=True, capture_output=True, timeout=30)
+    containers = 'LEFTOVER' if check.stdout else 'CLEAR'
+except (OSError, subprocess.SubprocessError):
+    containers = 'DOCKER_ERROR'
+ready = (result.returncode == 0 and result.stdout == b'DRILL_OK\n' and
+         entry['passed'] is True and entry['evidence'] == 'MATCH' and containers == 'CLEAR')
+entry = dict(outcome='READY_FOR_STEP_5' if ready else 'STOP', containerCheck=containers, **entry)
 line = (json.dumps(entry)+'\n').encode()
-if os.write(fd, line) != len(line):
-    sys.exit('DRILL_LOG_INCOMPLETE')
-os.fsync(fd)
-m['sync'](logs)
-os.close(fd)
+try:
+    if os.write(fd, line) != len(line):
+        sys.exit('DRILL_LOG_IO')
+    os.fsync(fd)
+    m['sync'](logs)
+    os.close(fd)
+except OSError:
+    sys.exit('DRILL_LOG_IO')
 print('DRILL_LOGGED', line.decode().strip())
-if result.returncode or result.stdout != b'DRILL_OK\n' or not entry['passed'] or entry['evidence'] != 'MATCH':
+if not ready:
     sys.exit('DRILL_STOP')
+print('DRILL_OK')
 PY
-remaining=$(docker --host "unix://$HOME/.docker/run/docker.sock" ps -a --filter name=oq72-drill- --format '{{.Names}}') || drill_rc=1
-if [ "$drill_rc" -ne 0 ] || [ -n "$remaining" ]; then
-  printf 'Dừng nghiệm thu. Container còn lại (nếu có) %s\n' "$remaining" >&2
-  exit 1
-fi
-echo DRILL_OK
 }
 ```
 
-- `DRILL_LOGGED` xác nhận đã ghi dòng mới. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng. Chỉ sang bước 5 khi có thêm `DRILL_OK` và danh sách container trống.
+- **Đọc `outcome` trước.** Chỉ sang bước 5 khi có `DRILL_LOGGED`, `outcome=READY_FOR_STEP_5`, `containerCheck=CLEAR` và `DRILL_OK`. Bước 5 vẫn phải đối chiếu máy chủ. Với `STOP` hoặc dòng cũ thiếu `outcome`, dừng nghiệm thu. `passed` phản ánh phục hồi cục bộ, `MATCH` chỉ xác nhận bản riêng khớp con trỏ. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng.
+- **Kiểm container.** `LEFTOVER` là còn container. `DOCKER_ERROR` là không kiểm được danh sách. Cả hai ghi `STOP` dù phục hồi đạt. Giữ dòng đó và xử lý theo §12 bước 3.
 - **Trượt hoặc thiếu ACK.** Khi `passed=false`, máy gửi ghi `matchedTables=0` theo quy ước. Nếu kiểm cục bộ đạt nhưng gửi ACK lỗi, giữ `passed=true` và mã thoát khác 0. Cả hai trường hợp đều dừng nghiệm thu. Giữ dòng vừa ghi, đối soát theo §12 trước khi gửi lại.
 - **Thiếu chứng cứ.** Với `INCOMPLETE`, trường chưa xác minh là `null`. `expectedSha256` chỉ là SHA dự kiến. Nếu thiếu `DRILL_LOGGED`, kể cả khi phiên bị ngắt hoặc đĩa đầy, kiểm tệp và ghi nhận khoảng trống trong biên bản sự cố. Dừng, giữ nguyên bằng chứng và báo người vận hành. Không lấy lần đạt cũ thay thế, không chạy lại để bù dòng thiếu.
+
+**Khôi phục khả năng ghi nhật ký trên Mac mini**
+
+| Mã dừng | Xử lý |
+|---|---|
+| `DRILL_LOG_BUSY` | Lượt khác đang giữ khóa. Lượt đến sau chưa diễn tập và không ghi thêm dòng. Đợi lượt đầu kết thúc, kiểm biên nhận của nó. Không xóa tệp để lấy khóa hoặc tự chạy bù. |
+| `DRILL_LOG_UNSAFE` | Không mở hoặc không xác minh được đường dẫn, chủ sở hữu, loại tệp hay quyền. Kiểm từng thành phần theo §9. Nếu có liên kết, sai chủ hoặc nhiều tên cùng trỏ tới tệp, dừng và chuyển vận hành, không đi theo liên kết. |
+| `DRILL_LOG_DAMAGED` | Dòng bị cụt, lỗi JSON hoặc thiếu trường. Giữ nguyên cả phần hỏng. Không cắt dòng, xóa tệp hoặc tạo nhật ký trắng. |
+| `DRILL_LOG_IO` | Lỗi đọc, ghi hoặc đồng bộ đĩa. Có thể đã ghi một phần hoặc cả dòng. Dừng cả khi thấy `READY_FOR_STEP_5` trong tệp. Kiểm dung lượng, tình trạng đĩa và dấu vết lượt vừa chạy trước khi xử lý. |
+
+Với ba mã cuối, dừng mọi lượt mới và xác minh không còn tiến trình giữ khóa. Người vận hành ghi biên bản, giữ bản sao nguyên byte trong kho hạn chế truy cập và đối chiếu SHA-256 trước khi sửa. Chỉ xử lý sau khi được duyệt.
+
+- **Chỉ sai quyền.** Xác minh đúng chủ, đường dẫn thật, tệp thường một liên kết rồi khôi phục thư mục 0700 và tệp 0600. Kiểm lại SHA-256 không đổi.
+- **Hỏng nội dung.** Chuẩn bị tệp mới 0600 cùng thư mục từ bản sao tốt đã xác minh. Giữ nguyên byte và thứ tự mọi dòng hợp lệ, đối chiếu từng lượt với bản riêng và ACK theo §12. Ghi phần thiếu vào biên bản. Không suy diễn kết quả từ lần đạt cũ. Nếu chưa đối chiếu đủ, dừng và báo người phụ trách. Chỉ thay tệp hỏng bằng thao tác đổi tên nguyên tử sau khi kiểm từng dòng JSON, dấu xuống dòng cuối, quyền và số lượt. Giữ bản gốc và mã băm trong hồ sơ sự cố.
+- **Lỗi đĩa.** Kiểm lại khả năng ghi và đồng bộ bằng tệp thử riêng. Nếu có dòng hỏng, áp dụng bước trên. Chỉ tiếp tục ở lượt được duyệt tiếp theo.
+
+**Kiểm hồi quy trong bản sao repo.** Chạy `python3 -IB tests/test_offhost_runbook.py -v` với dữ liệu giả. Khi lượt đầu đang kiểm Docker, lượt thứ hai phải dừng với `DRILL_LOG_BUSY`, không tạo biên nhận hoặc thêm dòng. Sau khi lượt đầu hoàn tất, lượt tiếp theo phải lấy được khóa. Không chạy thử đồng thời trên kho thật.
 
 5. **Máy chủ và trình duyệt vận hành.** Đối chiếu ID, giờ diễn tập, SHA và số bảng. Cần 81 bảng ở phiên bản này, 0 CSDL tạm trong container và ACK diễn tập khớp. Số bảng dùng chung nằm trong `deploy/offhost-policy.json`, đối chiếu lại bằng biên nhận V4 của đúng schema khi có migration. Dừng nếu lệch.
 
