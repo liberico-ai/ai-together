@@ -720,9 +720,27 @@ def drill(config, name):
     report(config, record_drill(name, checksum, True))
 
 
+def check_journal_gate():
+    # An unresolved sender transaction blocks both direct drills and retries.
+    # Only its worker inherits the already-open intent as standard input.
+    if sys.argv[1:2] not in (["drill"], ["retry"]):
+        return
+    marker = ROOT / "drill-sender.pending"
+    try:
+        current = marker.lstat()
+    except FileNotFoundError:
+        return
+    stage("DRILL_LOG_PENDING")
+    require(sys.argv[1] == "drill" and len(sys.argv) == 3 and
+            os.path.samestat(current, os.fstat(0)))
+    intent = json.loads(read(marker, 2048))
+    require(intent["name"] == sys.argv[2] and intent["parentPid"] == os.getppid())
+
+
 def main():
     os.umask(0o077)
     private(ROOT)
+    check_journal_gate()
     private(STORE)
     config = json.loads(read(ROOT / "config.json", 8192))
     require(config.get("enabled") is True)
@@ -733,6 +751,7 @@ def main():
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode) and os.fstat(fd).st_nlink == 1)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_journal_gate()
         started = time.monotonic()
         now = dt.datetime.now(ICT)
         if sys.argv[1:] in (["pull"], ["retention"]):
