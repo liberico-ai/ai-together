@@ -38,6 +38,7 @@ async function latestDrill(out:string,deadline:number) {
   let ambiguous=false;
   for await (const entry of await opendir(out)) {
     if (performance.now()>=deadline) throw new Error('SCAN_TIMEOUT');
+    if (entry.name.startsWith('invalid-drill-')) throw new Error('UNRESOLVED_DRILL');
     if (!entry.name.startsWith('drill-') || !entry.name.endsWith('.json')) continue;
     const id=entry.name.slice(6,-5);
     if (!/^[1-9]\d{15}-[a-f0-9]{16}$/.test(id)) throw new Error('INVALID_RUN');
@@ -90,8 +91,10 @@ async function collect(backupDir:string|undefined,deadline:number) {
     const before=await lstat(out,{bigint:true});
     const latest=await latestDrill(out,deadline);
     if (!latest && !await exists(path.join(out,drillFile))) return result;
-    const d=drill.parse(await read(drillFile));
-    if (latest!==d.runId) throw new Error('STALE_DRILL');
+    const raw=await checked(path.join(out,drillFile),2048);
+    const ids=raw.match(/[1-9]\d{15}-[a-f0-9]{16}/g);
+    const d=drill.parse(JSON.parse(raw));
+    if (ids?.length!==1 || ids[0]!==d.runId || latest!==d.runId) throw new Error('STALE_DRILL');
     const matching=receipt.parse(await read(d.name+'.ack.json'));
     const savedDrill=drill.parse(await read('drill-'+d.runId+'.json'));
     const after=await lstat(out,{bigint:true});

@@ -421,17 +421,27 @@ test "$(stat -c %a "$receipt")" = 600
 test "$(stat -c %a "$out"/invalid-ack-*.bin)" = 600
 cmp "$out"/invalid-ack-*.bin /tmp/ack-good
 
+# A present but unprovable pointer is not a missing pointer. Even a new
+# run must leave it untouched pending reconciliation.
 printf '{' > "$drill"
-test "$(serve "ack-drill $exported $hash 0 false $r1" 2>/tmp/repair)" = OK
-grep -qx OFFHOST_DRILL_RECOVERED /tmp/repair
-cmp "$drill" "$out/drill-$r3.json"
-test "$(cat "$out"/invalid-drill-*.bin)" = '{'
+deny serve "ack-drill $exported $hash 0 false $r1"
+test "$(cat "$drill")" = '{'
 unlink "$drill"
 ln -s /tmp/ack-good "$drill"
 r4=$(run_id)
-test "$(serve "ack-drill $exported $hash 0 false $r4")" = OK
-test ! -L "$drill"
+deny serve "ack-drill $exported $hash 0 false $r4"
+test -L "$drill" && test ! -e "$out/drill-$r4.json"
 cmp /tmp/ack-good "$receipt"
+unlink "$drill"
+test "$(serve "ack-drill $exported $hash 0 false $r1" 2>/tmp/repair)" = OK
+grep -qx OFFHOST_DRILL_RECOVERED /tmp/repair
+cmp "$drill" "$out/drill-$r3.json"
+test "$(serve "ack-drill $exported $hash 0 false $r4")" = OK
+cmp "$drill" "$out/drill-$r4.json"
+# R3 passed, R4 failed. Missing only the pointer must restore R4 on replay.
+unlink "$drill"
+test "$(serve "ack-drill $exported $hash 81 true $r3" 2>/tmp/repair)" = OK
+grep -qx OFFHOST_DRILL_RECOVERED /tmp/repair
 cmp "$drill" "$out/drill-$r4.json"
 chmod 0644 "$drill"
 test "$(serve "ack-drill $exported $hash 81 true $r3")" = OK
@@ -443,6 +453,33 @@ test "$(serve "ack-drill $exported $hash 81 true $r3")" = OK
 cmp "$drill" "$out/drill-$r4.json"
 # A later failed run cannot disappear through either replay or a conflicting resubmission.
 mv "$out/drill-$r4.json" /tmp/r4-private
+# Keep byte-for-byte copies, including the link itself and its target.
+check_rejected_replay() {
+    local saved
+    saved=$(mktemp -d /tmp/before-replay.XXXXXX)
+    cp -a "$out" "$saved/evidence"
+    cp /tmp/r4-private "$saved/private"
+    deny serve "ack-drill $exported $hash 81 true $r3"
+    test "$(cat /tmp/bad.err)" = OFFHOST_DRILL_RECEIPT
+    diff -r --no-dereference "$saved/evidence" "$out"
+    cmp "$saved/private" /tmp/r4-private
+    rm -r "$saved"
+}
+printf '{' > "$drill"
+check_rejected_replay
+unlink "$drill"
+ln -s /tmp/r4-private "$drill"
+check_rejected_replay
+unlink "$drill"
+sed 's/"runId"/"runIe"/' /tmp/r4-private > "$drill"
+grep -q "$r4" "$drill"
+check_rejected_replay
+# An unresolved file from an earlier recovery blocks a seemingly valid R3.
+cp "$out/drill-$r3.json" "$drill"
+printf '{' > "$out/invalid-drill-test.bin"
+check_rejected_replay
+unlink "$out/invalid-drill-test.bin"
+cp /tmp/r4-private "$drill"
 for mode in 0600 0644; do
     chmod "$mode" "$drill"
     deny serve "ack-drill $exported $hash 81 true $r3"
