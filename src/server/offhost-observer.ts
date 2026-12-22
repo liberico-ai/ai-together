@@ -97,8 +97,8 @@ async function collect(backupDir:string|undefined,deadline:number) {
     const after=await lstat(out,{bigint:true});
     if (before.ino!==after.ino || before.dev!==after.dev || before.ctimeNs!==after.ctimeNs)
       throw new Error('CHANGED_DURING_SCAN');
+    if (JSON.stringify(savedDrill)!==JSON.stringify(d)) throw new Error('CONFLICTING_DRILL');
     return {...result,drillAt:d.verifiedAt,drillPass:d.passed && d.matchedTables===policy.matchedTables &&
-      JSON.stringify(savedDrill)===JSON.stringify(d) &&
       Math.floor(Number(d.runId.slice(0,16))/1000)===Date.parse(d.verifiedAt) &&
       Date.parse(d.verifiedAt)<=Date.parse(d.drillReceivedAt)+61000 &&
       d.name===matching.name && d.drillSha256===d.sha256 && d.sha256===matching.sha256 && d.receivedAt===matching.receivedAt &&

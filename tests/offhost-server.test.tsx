@@ -41,11 +41,12 @@ test('show distinct receipt, dump and exercise faults without echoing input',()=
   }
 });
 
-function snapshot(offhost:unknown) {
-  const row:ObservationRow={kind:'backup',created_at:iso(),observed_at:iso(),run_id:'run',id:'a',collector_host:'lab',
+function snapshot(offhost:unknown,at=now) {
+  const timestamp=new Date(at).toISOString();
+  const row:ObservationRow={kind:'backup',created_at:timestamp,observed_at:timestamp,run_id:'run',id:'a',collector_host:'lab',
     collector_version:'0.9.8',target_key:'libetech-ai-os-postgres',status:'ok',summary:'',
-    payload:{archiveName:'fake.dump',lastBackupAt:iso(),archiveSha256:'a'.repeat(64),shaVerified:true,sizeBytes:100,offhost}};
-  return evaluateOpsStatus([row],new Date(now));
+    payload:{archiveName:'fake.dump',lastBackupAt:timestamp,archiveSha256:'a'.repeat(64),shaVerified:true,sizeBytes:100,offhost}};
+  return evaluateOpsStatus([row],new Date(at));
 }
 
 test('legacy and disabled retain V4 health, enabled but absent is unmeasured, failed evidence turns red',()=>{
@@ -145,6 +146,60 @@ test('check pinned metadata without rereading dump, verify receipt, omit names a
     expect(snapshot(await observeOffhost(backup)).backup.offhost?.status).toBe('error');
   } finally {rmSync(root,{recursive:true,force:true});}
 });
+
+test.each(['truncated pointer without archive','conflicting results for one ID'])(
+  'an older success cannot turn the card green after replay: %s',async fault=>{
+    const home=realpathSync(mkdtempSync(join(tmpdir(),'drill-replay-')));
+    const root=join(home,'.local/share/libetech-ai-os'),out=join(root,'backups-offhost');
+    const pointer=join(out,'offhost-drill.json');
+    const write=(file:string,value:string)=>writeFileSync(join(out,file),value,{mode:0o600});
+    try {
+      mkdirSync(join(root,'config'),{recursive:true,mode:0o700});
+      mkdirSync(out,{mode:0o700});
+      writeFileSync(join(root,'config','backup.env'),'LIBETECH_OFFHOST_ENABLED=1\n',{mode:0o600});
+      const clock=Math.floor(Date.now()/1000)*1000;
+      const stamp=new Date(clock).toISOString().replace('.000Z','Z');
+      const name='libetech-ai-os-'+stamp.replace(/[:-]/g,'')+'.dump';
+      const sha256=createHash('sha256').update('fake').digest('hex');
+      const ack=JSON.stringify({name,sha256,device:'pull-01',receivedAt:stamp});
+      write(name,'fake');write(name+'.sha256',sha256+'  '+name+'\n');
+      const st=lstatSync(join(out,name),{bigint:true});
+      write(name+'.meta.json',JSON.stringify({name,sha256,bytes:4,identity:[st.dev,st.ino,st.mtimeNs,st.ctimeNs].join(':')}));
+      write('offhost-receipt.json',ack);write(name+'.ack.json',ack);
+      const send=(id:string,result:string)=>spawnSync('python3',['-IB','scripts/offhost.py','serve'],{
+        encoding:'utf8',timeout:5000,env:{NODE_ENV:'test',PATH:process.env.PATH,HOME:home,
+          SSH_ORIGINAL_COMMAND:`ack-drill ${name} ${sha256} ${result} ${id}`},
+      });
+      const r1=clock*1000+'-0123456789abcdef',r2=(clock+1)*1000+'-0123456789abcdef';
+      const card=async()=>snapshot(await observeOffhost(join(root,'backups')),clock);
+      expect(send(r1,'81 true').status).toBe(0);
+      expect((await card()).backup.offhost?.status).toBe('ok');
+      expect(send(r2,'0 false').status).toBe(0);
+      const failed=readFileSync(pointer,'utf8').trimEnd();
+      const archive='drill-'+r2+'.json';
+      if(fault==='truncated pointer without archive'){
+        unlinkSync(join(out,archive));
+        write('offhost-drill.json',failed.slice(0,-1));
+      } else {
+        write(archive,JSON.stringify({...JSON.parse(failed),passed:true,matchedTables:81}));
+      }
+      const checkRed=async()=>{
+        const view=await card();
+        expect(view.backup.offhost?.status).toBe('error');
+        expect(view.overallStatus).toBe('error');
+        const html=renderToStaticMarkup(<OpsStatusView initial={view} nowMs={clock}/>);
+        expect(html).not.toContain('Đã nhận · Diễn tập');
+        return view.backup.offhost?.label;
+      };
+      const before=await checkRed();
+      const replay=send(r1,'81 true');
+      const after=await checkRed();
+      expect([before,after]).toEqual(['Lỗi biên nhận','Lỗi biên nhận']);
+      expect(replay.status).toBe(1);
+      expect(replay.stdout).toBe('');
+      expect(replay.stderr.trim()).toBe('OFFHOST_DRILL_RECEIPT');
+    } finally {rmSync(home,{recursive:true,force:true});}
+  });
 
 test.each([0,39_800,44_000])('offhost shares the 45s unit deadline after %i ms of startup',async elapsed=>{
   vi.useFakeTimers();

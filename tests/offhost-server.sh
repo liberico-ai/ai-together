@@ -451,6 +451,29 @@ for mode in 0600 0644; do
     cmp "$drill" /tmp/r4-private
 done
 chmod 0600 "$drill"
+# A truncated pointer still contains the newer failure's ID. Neither the
+# older success nor a resubmission may replace the remaining evidence.
+sed 's/}$//' /tmp/r4-private > "$drill"
+cp "$drill" /tmp/r4-truncated
+grep -q "$r4" "$drill"
+for id in "$r3" "$r4"; do
+    deny serve "ack-drill $exported $hash 81 true $id"
+    cmp "$drill" /tmp/r4-truncated
+    test ! -e "$out/drill-$r4.json"
+done
+cp /tmp/r4-private "$drill"
+# Both receipts are well formed, but disagree on the outcome of one run.
+sed 's/"passed":false/"passed":true/;s/"matchedTables":0/"matchedTables":81/' /tmp/r4-private > /tmp/r4-pass
+cp /tmp/r4-pass "$out/drill-$r4.json"
+for mode in 0600 0644; do
+    chmod "$mode" "$drill"
+    deny serve "ack-drill $exported $hash 81 true $r3"
+    deny serve "ack-drill $exported $hash 81 true $r4"
+    cmp "$drill" /tmp/r4-private
+    cmp "$out/drill-$r4.json" /tmp/r4-pass
+    test "$(stat -c %a "$drill")" = "${mode#0}"
+done
+chmod 0600 "$drill"
 mv /tmp/r4-private "$out/drill-$r4.json"
 other="${r4%-*}-fedcba9876543210"
 deny serve "ack-drill $exported $hash 81 true $other"

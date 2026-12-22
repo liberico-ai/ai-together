@@ -502,9 +502,20 @@ def pointed_run(path, info):
     try:
         row = json.loads(data)
     except (ValueError, RecursionError):
-        return None  # retain malformed summary via preserve_summary
-    run = row.get("runId") if isinstance(row, dict) else None
-    return run if isinstance(run, str) and RUN.fullmatch(run) else None
+        # A torn write can be the only evidence of a later failure. Keep
+        # it in place for reconciliation, never certify a partial record.
+        require(b"runId" not in data and not RUN.search(data.decode("utf-8", errors="replace")))
+        return None
+    if not isinstance(row, dict) or "runId" not in row:
+        return None
+    run = row["runId"]
+    require(isinstance(run, str) and RUN.fullmatch(run))
+    if part_exists(OUT / ("drill-" + run + ".json")):
+        # Check before any write or permission repair, outside the recovery
+        # handler. A disagreement has no automatic tie-breaker.
+        require(type(row.get("passed")) is bool and type(row.get("matchedTables")) is int)
+        require(row == verified_run(run))
+    return run
 
 
 def drill(name, checksum, tables, passed, run):
