@@ -561,7 +561,16 @@ Mac dọn các thư mục `.incoming-*` hoặc `.deleting-*` dở khi giữ khó
 | `OFFHOST_V4_TIMESTAMP_SKIPPED` | Kiểm tên tệp và giờ máy chủ trong nhật ký bộ xuất. Bộ xuất vẫn yêu cầu một cặp V4 hợp lệ trong hạn. |
 | `OFFHOST_DUMP_REVERIFIED` | Kiểm lý do đổi danh tính tệp. Chỉ bộ xuất được ghim lại sau khi băm toàn bộ, khớp metadata, tệp SHA và ACK riêng nếu có. |
 
-Giữ các tệp `invalid-ack-*.bin` và `invalid-drill-*.bin` trên máy chủ ở quyền 0600. Tệp có phần `-link-` chứa nguyên byte liên kết. Chỉ cho thu hẹp quyền con trỏ do chính tài khoản dịch vụ sở hữu, một liên kết và quyền 0604, 0640 hoặc 0644. Thư mục, liên kết cứng hoặc biên nhận riêng bị hỏng cần vận hành xử lý. Đừng xóa chứng cứ để đổi màu thẻ.
+Giữ các tệp `invalid-ack-*.bin` và `invalid-drill-*.bin` ở quyền 0600. Tệp có phần `-link-` chứa nguyên byte liên kết. Chỉ cho thu hẹp quyền con trỏ do chính tài khoản dịch vụ sở hữu, một liên kết và quyền 0604, 0640 hoặc 0644. Với diễn tập, con trỏ phải khớp trọn vẹn với bản riêng trước khi sửa quyền.
+
+**Đối soát diễn tập khi thẻ báo “Lỗi biên nhận”**
+
+Máy chủ trả `OFFHOST_DRILL_RECEIPT` khi không xác minh được chứng cứ. Máy gửi có thể báo `OFFHOST_DRILL_ACK`. Con trỏ cụt dù còn ID và bản riêng nguyên vẹn, bản riêng đang được trỏ tới có quyền 0644 hoặc bất kỳ tệp `invalid-drill-*` nào chưa đối soát đều chặn cả lần gửi lại lẫn lần mới.
+
+1. Dừng gửi lại. Giữ nguyên chứng cứ, ghi nhận loại tệp, chủ sở hữu, quyền và SHA-256 của từng bản đọc được an toàn. Không đi theo liên kết. Giữ bản sao nguyên byte trong kho hạn chế truy cập trước khi xử lý.
+2. Đối chiếu nhật ký diễn tập bên gửi, ACK tải và các bản riêng theo ID, SHA-256, thời điểm diễn tập, giờ nhận đầu tiên, số bảng và kết quả. Xác định lần mới nhất theo giờ thực hiện, kể cả lần trượt. Nếu thiếu căn cứ, trùng giờ hoặc kết quả mâu thuẫn, giữ thẻ đỏ và chuyển người phụ trách xác minh.
+3. Sau khi xác minh và được duyệt, chỉ sửa quyền bản riêng về 0600 nếu đúng chủ, là tệp thường một liên kết và nội dung khớp. Với con trỏ hỏng, phục hồi nguyên bản từ biên nhận riêng mới nhất đã đối soát bằng thay thế nguyên tử. Chuyển từng chứng cứ đã đối soát sang kho lưu riêng kèm biên bản. Không xóa hoặc đổi tên hàng loạt để bỏ cảnh báo.
+4. Nếu **chỉ mất con trỏ**, lần gửi lại hợp lệ tự khôi phục bản riêng mới nhất và báo `OFFHOST_DRILL_RECOVERED`. Kiểm lại ID, SHA-256 và giờ nhận gốc. Lần trượt phải hiện “Diễn tập chưa đạt”. Chỉ nghiệm thu khi diễn tập mới nhất thực sự đạt và thẻ khớp với chứng cứ.
 
 Khi chỉ mất ACK kéo, chờ lần tự kéo kiểm lại. Nếu `OFFHOST_DRILL_ACK`, dùng **đúng ID đã lưu** sau khi Codex đối chiếu biên nhận riêng. Phải thấy `RETRY_OK` và giữ nguyên thời điểm diễn tập trên máy chủ.
 

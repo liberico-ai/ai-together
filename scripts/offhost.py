@@ -487,24 +487,30 @@ def verified_run(run):
     return row
 
 
-def pointed_run(path, info):
-    # A readable ID is a lower bound even on a summary needing permission
-    # repair. Never follow a link or use this unverified hint to certify a run.
-    if info is None or not stat.S_ISREG(info.st_mode):
+def verified_pointer(path, info):
+    # Only ENOENT permits reconstruction. An unreadable pointer may be
+    # the last evidence of a newer failure, even if no ID survives.
+    if info is None:
         return None
+    require(stat.S_ISREG(info.st_mode))
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         actual = os.fstat(fd)
         require(identity(actual) == identity(info) and actual.st_nlink == 1 and
-                actual.st_uid == os.getuid() and actual.st_size <= 2048)
+                actual.st_uid == os.getuid() and actual.st_size <= 2048 and
+                stat.S_IMODE(actual.st_mode) in (0o600, 0o604, 0o640, 0o644))
         data = stream.read(2049)
         require(len(data) == actual.st_size)
-    try:
-        row = json.loads(data)
-    except (ValueError, RecursionError):
-        return None  # retain malformed summary via preserve_summary
-    run = row.get("runId") if isinstance(row, dict) else None
-    return run if isinstance(run, str) and RUN.fullmatch(run) else None
+    # A raw ID is never proof. Require exactly one and cross-check its
+    # field and the full independent receipt before making any change.
+    raw = data.decode("utf-8")
+    ids = [match[0] for match in RUN.finditer(raw)]
+    require(len(ids) == 1)
+    row = json.loads(raw)
+    require(isinstance(row, dict) and row.get("runId") == ids[0] and
+            type(row.get("passed")) is bool and type(row.get("matchedTables")) is int)
+    require(row == verified_run(ids[0]))
+    return row
 
 
 def drill(name, checksum, tables, passed, run):
@@ -515,6 +521,8 @@ def drill(name, checksum, tables, passed, run):
     # be rejected before writing a second archive, regardless of list order.
     runs = {run}
     for filename in os.listdir(OUT):
+        # Older releases could quarantine a pointer and promote an older run.
+        require(not filename.startswith("invalid-drill-"))
         candidate = filename[6:-5]
         if filename.startswith("drill-") and filename.endswith(".json"):
             require(RUN.fullmatch(candidate))
@@ -522,13 +530,9 @@ def drill(name, checksum, tables, passed, run):
     latest = max(runs)
     target = OUT / "offhost-drill.json"
     info = summary_info(target)
-    prior_id = pointed_run(target, info)
-    if prior_id:
-        # A replay cannot roll back a missing newer receipt, recreate it
-        # with a different outcome, or decide between equal timestamps.
-        require(prior_id[:16] < latest[:16] or prior_id == latest)
-        if prior_id[:16] == run[:16]:
-            require(prior_id == run and not created)
+    prior = verified_pointer(target, info)
+    if prior is not None:
+        require(prior["runId"] in runs and (prior["runId"] != run or not created))
     for candidate in runs:
         if candidate[:16] == run[:16]:
             require(candidate == run)
@@ -541,21 +545,11 @@ def drill(name, checksum, tables, passed, run):
     # An interrupted write can leave a valid but stale summary. Never skip
     # a damaged latest run to make a failed exercise appear successful.
     winner = record if latest == run else verified_run(latest)
-    if info is not None:
-        try:
-            require(stat.S_ISREG(info.st_mode))
-            prior = receipt(target)
-            require(RUN.fullmatch(prior["runId"]) and prior == verified_run(prior["runId"]))
-        except TimeoutError:
-            raise
-        except (FileNotFoundError,) + BAD_ACK:
-            preserve_summary(target, info, "drill")
-        else:
-            if prior != winner:
-                save(target, winner)
-            return
+    repair_mode = info is not None and stat.S_IMODE(info.st_mode) != 0o600
+    if prior == winner and not repair_mode:
+        return
     save(target, winner)
-    if info is not None or not created or latest != run:
+    if repair_mode or (info is None and (not created or latest != run)):
         sys.stderr.write("OFFHOST_DRILL_RECOVERED\n")
 
 
