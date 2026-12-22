@@ -9,7 +9,16 @@ const receipt=z.strictObject({
   name:z.string().regex(archive),sha256:z.string().regex(/^[a-f0-9]{64}$/),
   device:z.literal('pull-01'),receivedAt:z.string().datetime(),
 });
-const drill=receipt.extend({drillSha256:z.string().regex(/^[a-f0-9]{64}$/),runId:z.string().regex(/^[1-9]\d{15}-[a-f0-9]{16}$/),drillReceivedAt:z.string().datetime(),verifiedAt:z.string().datetime(),matchedTables:z.number().int().nonnegative(),passed:z.boolean()});
+const digest=z.string().regex(/^[a-f0-9]{64}$/);
+const runId=z.string().regex(/^[1-9]\d{15}-[a-f0-9]{16}$/);
+const drill=receipt.extend({drillSha256:digest,runId,drillReceivedAt:z.string().datetime(),
+  verifiedAt:z.string().datetime(),matchedTables:z.number().int().nonnegative(),passed:z.boolean(),
+  attempt:digest.optional()});
+const started=z.strictObject({name:z.string().regex(archive),sha256:digest,attempt:digest,
+  startedUs:z.number().int().min(1e15)});
+const reported=started.extend({runId});
+const confirmed=reported.extend({matchedTables:z.number().int(),journalSha256:digest,containerCheck:z.literal('CLEAR')});
+const session=z.union([started,reported,confirmed]);
 
 async function checked(file:string,cap:number) {
   const dir=path.dirname(file);
@@ -67,9 +76,9 @@ async function collect(backupDir:string|undefined,deadline:number) {
     const s=await lstat(out);
     if (!s.isDirectory() || (s.mode&0o777)!==0o700 || s.uid!==process.getuid?.()) throw new Error('BAD_DIR');
     const read=async(name:string)=>JSON.parse(await checked(path.join(out,name),2048));
-    const ackFile='offhost-receipt.json',drillFile='offhost-drill.json';
+    const ackFile='offhost-receipt.json',drillFile='offhost-drill.json',sessionFile='offhost-session.json';
     if (!await exists(path.join(out,ackFile))) {
-      if (await exists(path.join(out,drillFile)) || await latestDrill(out,deadline))
+      if (await exists(path.join(out,drillFile)) || await exists(path.join(out,sessionFile)) || await latestDrill(out,deadline))
         throw new Error('MISSING_ACK');
       return {enabled:true};
     }
@@ -89,8 +98,12 @@ async function collect(backupDir:string|undefined,deadline:number) {
       await checked(file+'.sha256',256)===ack.sha256+'  '+ack.name+'\n';
     const result={enabled:true,dumpAt:captured,receivedAt:ack.receivedAt,shaMatch};
     const before=await lstat(out,{bigint:true});
+    const active=await exists(path.join(out,sessionFile)) ? session.parse(await read(sessionFile)) : undefined;
     const latest=await latestDrill(out,deadline);
-    if (!latest && !await exists(path.join(out,drillFile))) return result;
+    if (!latest && !await exists(path.join(out,drillFile))) {
+      if (active && 'runId' in active) throw new Error('MISSING_DRILL');
+      return active ? {...result,senderConfirmed:false} : result;
+    }
     const raw=await checked(path.join(out,drillFile),2048);
     const ids=raw.match(/[1-9]\d{15}-[a-f0-9]{16}/g);
     const d=drill.parse(JSON.parse(raw));
@@ -101,11 +114,22 @@ async function collect(backupDir:string|undefined,deadline:number) {
     if (before.ino!==after.ino || before.dev!==after.dev || before.ctimeNs!==after.ctimeNs)
       throw new Error('CHANGED_DURING_SCAN');
     if (JSON.stringify(savedDrill)!==JSON.stringify(d)) throw new Error('CONFLICTING_DRILL');
-    return {...result,drillAt:d.verifiedAt,drillPass:d.passed && d.matchedTables===policy.matchedTables &&
+    const valid=d.matchedTables===(d.passed?policy.matchedTables:0) &&
       Math.floor(Number(d.runId.slice(0,16))/1000)===Date.parse(d.verifiedAt) &&
       Date.parse(d.verifiedAt)<=Date.parse(d.drillReceivedAt)+61000 &&
       d.name===matching.name && d.drillSha256===d.sha256 && d.sha256===matching.sha256 && d.receivedAt===matching.receivedAt &&
-      Date.parse(d.verifiedAt)>=Date.parse(d.receivedAt)};
+      Date.parse(d.verifiedAt)>=Date.parse(d.receivedAt);
+    if (!valid) throw new Error('INVALID_DRILL');
+    // Never reuse a prior success while a new exercise is starting.
+    if (active && !('runId' in active) && active.startedUs>Number(d.runId.slice(0,16)))
+      return {...result,senderConfirmed:false};
+    const observed={...result,drillAt:d.verifiedAt,drillPass:d.passed};
+    if (!active || !d.attempt) return {...observed,senderConfirmed:false};
+    if (!('runId' in active) || active.runId!==d.runId || active.attempt!==d.attempt || active.name!==d.name ||
+        active.sha256!==d.sha256 || active.startedUs>Number(d.runId.slice(0,16)) ||
+        ('matchedTables' in active && (!d.passed || active.matchedTables!==d.matchedTables)))
+      throw new Error('CONFIRMATION_MISMATCH');
+    return {...observed,senderConfirmed:'journalSha256' in active};
   } catch {return {enabled:true,invalid:true};}
 }
 

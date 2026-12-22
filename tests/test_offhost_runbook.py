@@ -43,6 +43,33 @@ case "$SCENARIO" in
 esac
 """
 
+CONTROL = r"""
+# Test copy only. Record every call and require disk evidence before final ACK.
+def operator_config():
+    return {}
+def request(config, command):
+    fields = command.split()
+    action = fields[0]
+    with (ROOT/'calls').open('a') as calls:
+        print(command, file=calls)
+    if action == 'begin-drill':
+        assert (ROOT/'drill-sender.pending').is_file()
+        if os.environ['SCENARIO'] == 'begin-lost':
+            raise OSError()
+    else:
+        assert action == 'confirm-drill'
+        row = json.loads((ROOT/'logs/drill-sender.jsonl').read_bytes().splitlines()[-1])
+        assert row['containerCheck']=='CLEAR' and row['outcome']=='CHECK_COMMIT'
+        assert not (ROOT/'drill-sender.pending').exists()
+        assert (ROOT/('drill-sender.'+row['attempt']+'.committed')).is_file()
+        journal = (ROOT/'logs/drill-sender.jsonl').read_bytes()
+        assert fields[1:]==[row['name'],row['sha256'],str(row['matchedTables']),row['runId'],row['attempt'],
+                            hashlib.sha256(journal).hexdigest(),'CLEAR']
+        if os.environ['SCENARIO'] == 'confirm-lost':
+            return b''
+    return b'OK\n'
+"""
+
 
 class SenderLog(unittest.TestCase):
     def setUp(self):
@@ -59,7 +86,7 @@ class SenderLog(unittest.TestCase):
         mac = root/'release/deploy/macos'
         mac.mkdir(parents=True)
         self.module = mac/'offhost_mac.py'
-        shutil.copy(ROOT/'deploy/macos/offhost_mac.py', self.module)
+        self.module.write_text((ROOT/'deploy/macos/offhost_mac.py').read_text()+CONTROL)
         self.sender = mac/'offhost_sender.py'
         shutil.copy(ROOT/'deploy/macos/offhost_sender.py', self.sender)
         shutil.copy(ROOT/'deploy/offhost-policy.json', mac.parent)
@@ -105,7 +132,7 @@ class SenderLog(unittest.TestCase):
             self.assertEqual(hashlib.sha256(proof.read_bytes()).hexdigest(), last['attempt'])
 
     def snapshot(self):
-        return {p: p.read_bytes() for p in (self.log, self.pending, self.root/'offhost-drill.json',
+        return {p: p.read_bytes() for p in (self.log, self.pending, self.root/'calls', self.root/'offhost-drill.json',
                                             *self.drills.glob('*')) if p.exists()}
 
     def assert_blocked(self):
@@ -161,6 +188,21 @@ class SenderLog(unittest.TestCase):
                 row = json.loads(self.log.read_bytes().splitlines()[-1])
                 self.assertTrue(row['passed'])
                 self.assertEqual((row['containerCheck'], row['outcome']), (expected, 'STOP'))
+        self.assertNotIn('confirm-drill', (self.root/'calls').read_text())
+
+    def test_disconnected_begin_or_final_never_announces_success(self):
+        self.finish(self.start('begin-lost'), 'DRILL_BEGIN_UNVERIFIED')
+        self.assertFalse(self.drills.exists())
+        self.assert_blocked()
+        self.reconcile()
+        self.finish(self.start('confirm-lost'), 'DRILL_CONFIRM_UNVERIFIED')
+        self.assertFalse(self.pending.exists())
+        self.finish(self.start('clear'))
+        rows = [json.loads(line) for line in self.log.read_bytes().splitlines()]
+        self.assertNotEqual(rows[0]['attempt'], rows[1]['attempt'])
+        self.assertNotEqual(rows[0]['runId'], rows[1]['runId'])
+        calls = (self.root/'calls').read_text().splitlines()
+        self.assertEqual([c.split()[0] for c in calls], ['begin-drill']*2+['confirm-drill','begin-drill','confirm-drill'])
 
     def test_bad_log_preserved_before_drill(self):
         for suffix, mode, error in [(b'{"partial":', 0o600, 'DRILL_LOG_DAMAGED'),
@@ -257,11 +299,30 @@ os.write = lambda fd, line: _write(fd, line[:12])
         self.assertTrue(self.log.read_bytes().startswith(old))
         self.assertEqual(len(self.log.read_bytes().splitlines()), 2)
 
+    def test_proof_sync_failure_keeps_veto_and_prevents_final_ack(self):
+        clean = self.module.read_text()
+        with self.module.open('a') as stream:
+            stream.write("""
+_real_sync = sync
+def sync(folder):
+    if folder == ROOT and any(ROOT.glob('*.committed')):
+        raise OSError('fixture proof sync')
+    _real_sync(folder)
+""")
+        self.finish(self.start('clear'), 'DRILL_LOG_IO')
+        self.module.write_text(clean)
+        self.assert_blocked()
+        self.reconcile()
+        self.assertEqual(len(list(self.root.glob('*.interrupted'))), 1)
+        self.assertNotIn('confirm-drill', (self.root/'calls').read_text())
+        self.finish(self.start('clear'))
+
     def test_process_exit_after_sync_before_commit(self):
-        self.fault("os.rename = lambda *args: os._exit(73)", exit_code=73)
+        self.fault("Path.unlink = lambda *args: os._exit(73)", exit_code=73)
         self.assertEqual(len(self.log.read_bytes().splitlines()), 1)
         self.assert_blocked()
         self.reconcile()
+        self.assertNotIn('confirm-drill', (self.root/'calls').read_text())
         self.finish(self.start('clear'))
 
     def test_intent_sync_failure_prevents_worker_and_recovery_io_keeps_gate(self):
@@ -275,7 +336,7 @@ def sync(folder):
         self.assertEqual(self.log.read_bytes(), b'')
         self.assertFalse(self.drills.exists())
         self.reconcile('DRILL_LOG_IO')
-        shutil.copy(ROOT/'deploy/macos/offhost_mac.py', self.module)
+        self.module.write_text((ROOT/'deploy/macos/offhost_mac.py').read_text()+CONTROL)
         self.assert_blocked()
         self.reconcile()
         self.finish(self.start('clear'))
