@@ -491,22 +491,87 @@ PY
 
 4. **Codex trên Mac mini.** Diễn tập bản ngày 1 hằng tháng, cách nhau tối đa 35 ngày. Nếu dùng bản khác, đối chiếu ACK riêng theo 11.3. Chạy với tên dump vừa kiểm. Luồng vào Docker PG16 cục bộ phải khớp SHA gốc trước khi nạp. Container tắt mạng, ghi vào tmpfs, chạy V4, kiểm 81 bảng và 0 CSDL tạm trước khi trả thành công. Cần `DRILL_OK`, khớp biên nhận hai phía và không còn container cùng lượt.
 
+**Nhật ký bên gửi.** Dùng nguyên khối dưới đây thay cho việc gọi riêng lệnh diễn tập. Chạy một lượt tại một thời điểm, sau khi được duyệt và đã đối chiếu `NAME`, `EXPECTED` ở bước 3. Trên Mac mini, mỗi lượt ghi thêm một dòng vào `$HOME/.libetech-pull/logs/drill-sender.jsonl` (0600, thư mục `logs` 0700 theo §9). Giữ nhật ký độc lập với máy chủ và ngoài thư mục dọn bản sao. Không chép nội dung lỗi thô vào nhật ký.
+
 ```bash
-/bin/bash "$R/release/deploy/macos/offhost-drill.sh" "$NAME"
-python3 -IB - "$R" "$NAME" "$EXPECTED" <<'PY'
-import json,sys
+{
+drill_rc=0
+python3 -IB - "$R" "$NAME" "$EXPECTED" <<'PY' || drill_rc=$?
+import datetime as dt, fcntl, json, os, re, runpy, stat, subprocess, sys, time
 from pathlib import Path
-d=Path(sys.argv[1])
-row=json.loads((d/'offhost-drill.json').read_text())
-assert row==json.loads((d/'drills'/(row['runId']+'.json')).read_text())
-assert row['passed'] and row['name']==sys.argv[2] and row['sha256']==sys.argv[3]
-assert row['matchedTables']==json.loads((d/'release/deploy/offhost-policy.json').read_text())['matchedTables']
-print(row['runId'],row['matchedTables'],row['verifiedAt'])
+r, name, sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+assert r == Path.home()/'.libetech-pull'
+mac = r/'release/deploy/macos'
+m = runpy.run_path(str(mac/'offhost_mac.py'))
+logs, folder = r/'logs', r/'drills'
+m['private'](r)
+m['private'](logs)
+m['local_name'](name)
+assert m['SHA'].fullmatch(sha)
+fd = os.open(logs/'drill-sender.jsonl', os.O_RDWR | os.O_CREAT | os.O_APPEND |
+             os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+s = os.fstat(fd)
+assert stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1
+assert stat.S_IMODE(s.st_mode) == 0o600
+assert not s.st_size or os.pread(fd, 1, s.st_size-1) == b'\n'
+
+def receipts():
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        return set()
+    m['private'](folder)
+    return set(folder.iterdir())
+
+before = receipts()
+start = time.time_ns() // 1000
+result = subprocess.run(['/bin/bash', mac/'offhost-drill.sh', name], stdout=subprocess.PIPE)
+end = time.time_ns() // 1000
+entry = dict(startedUs=start, name=name, expectedSha256=sha, exitCode=result.returncode,
+             runId=None, verifiedAt=None, passed=None, matchedTables=None, sha256=None,
+             evidence='INCOMPLETE')
+try:
+    # Chỉ nhận đúng một bản riêng mới của lượt này, dù con trỏ cũ vẫn báo đạt.
+    path, = receipts() - before
+    raw = m['read'](path, 2048)
+    row = json.loads(raw)
+    run = row['runId']
+    assert re.fullmatch(r'[1-9][0-9]{15}-[a-f0-9]{16}', run) and path.name == run+'.json'
+    us = int(run[:16])
+    assert start <= us <= end and row['name'] == name and row['sha256'] == sha
+    when = dt.datetime.fromtimestamp(us/1e6, dt.timezone.utc)
+    assert row['verifiedAt'] == when.isoformat(timespec='milliseconds').replace('+00:00','Z')
+    assert type(row['passed']) is bool and type(row['matchedTables']) is int
+    assert row['matchedTables'] == (m['table_count']() if row['passed'] else 0)
+    entry.update({k: row[k] for k in ('runId','verifiedAt','passed','matchedTables','sha256')})
+    if m['read'](r/'offhost-drill.json', 2048) == raw:
+        entry['evidence'] = 'MATCH'
+except (AssertionError, KeyError, OSError, TypeError, ValueError, RecursionError):
+    print('DRILL_EVIDENCE_INCOMPLETE', file=sys.stderr)
+
+line = (json.dumps(entry)+'\n').encode()
+if os.write(fd, line) != len(line):
+    sys.exit('DRILL_LOG_INCOMPLETE')
+os.fsync(fd)
+m['sync'](logs)
+os.close(fd)
+print('DRILL_LOGGED', line.decode().strip())
+if result.returncode or result.stdout != b'DRILL_OK\n' or not entry['passed'] or entry['evidence'] != 'MATCH':
+    sys.exit('DRILL_STOP')
 PY
-docker --host "unix://$HOME/.docker/run/docker.sock" ps -a --filter name=oq72-drill- --format '{{.Names}}'
+remaining=$(docker --host "unix://$HOME/.docker/run/docker.sock" ps -a --filter name=oq72-drill- --format '{{.Names}}') || drill_rc=1
+if [ "$drill_rc" -ne 0 ] || [ -n "$remaining" ]; then
+  printf 'Dừng nghiệm thu. Container còn lại (nếu có) %s\n' "$remaining" >&2
+  exit 1
+fi
+echo DRILL_OK
+}
 ```
 
-**Biên bản độc lập bên gửi.** Sau mỗi lần diễn tập, kể cả lần trượt hoặc chưa nhận được ACK, ghi thêm một dòng vào nhật ký lưu tại bên gửi, độc lập với kho biên nhận trên máy chủ. Ghi ID (`runId`), giờ diễn tập UTC (`verifiedAt`), kết quả (`passed`), số bảng khớp (`matchedTables`) và SHA-256 của bản sao (`sha256`). Giữ các dòng cũ để đối chiếu khi gửi lại. Nếu thiếu chứng cứ, ghi rõ phần thiếu và dừng nghiệm thu.
+- `DRILL_LOGGED` xác nhận đã ghi dòng mới. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng. Chỉ sang bước 5 khi có thêm `DRILL_OK` và danh sách container trống.
+- **Trượt hoặc thiếu ACK.** Khi `passed=false`, máy gửi ghi `matchedTables=0` theo quy ước. Nếu kiểm cục bộ đạt nhưng gửi ACK lỗi, giữ `passed=true` và mã thoát khác 0. Cả hai trường hợp đều dừng nghiệm thu. Giữ dòng vừa ghi, đối soát theo §12 trước khi gửi lại.
+- **Thiếu chứng cứ.** Với `INCOMPLETE`, trường chưa xác minh là `null`. `expectedSha256` chỉ là SHA dự kiến. Nếu thiếu `DRILL_LOGGED`, kể cả khi phiên bị ngắt hoặc đĩa đầy, kiểm tệp và ghi nhận khoảng trống trong biên bản sự cố. Dừng, giữ nguyên bằng chứng và báo người vận hành. Không lấy lần đạt cũ thay thế, không chạy lại để bù dòng thiếu.
 
 5. **Máy chủ và trình duyệt vận hành.** Đối chiếu ID, giờ diễn tập, SHA và số bảng. Cần 81 bảng ở phiên bản này, 0 CSDL tạm trong container và ACK diễn tập khớp. Số bảng dùng chung nằm trong `deploy/offhost-policy.json`, đối chiếu lại bằng biên nhận V4 của đúng schema khi có migration. Dừng nếu lệch.
 
