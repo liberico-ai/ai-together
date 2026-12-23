@@ -82,17 +82,19 @@ test('project commitments keep revisions, separate requester, recheck delivery a
     const requester={...x,code:'QA-002',due:'2026-12-21',holder:{side:'requester',name:'Điều phối mẫu'}};
     const mismatch={...x,worker:pm.name,holder:{side:'worker',name:pm.name},code:'QA-003'};
     const batch=[x,requester,mismatch];
-    const read=(rows:unknown[],more={})=>ledger.import(actor,{project,rows,...more},randomUUID());
+    const read=(rows:unknown[],more={})=>ledger.import(actor,{project,rows,...more},randomUUID(),enabled);
     const apply=async(rows:unknown[],which=project)=>{
       const input={project:which,rows};
-      const preview=await ledger.import(actor,input,randomUUID());
-      return ledger.import(actor,{...input,expected:preview.snapshot,confirmLinks:true},randomUUID());
+      const preview=await ledger.import(actor,input,randomUUID(),enabled);
+      return ledger.import(actor,{...input,expected:preview.snapshot,confirmLinks:true},randomUUID(),enabled);
     };
     await expect(ledger.list(tech,project)).rejects.toMatchObject({code:'SCOPE_DENIED'});
     await expect(read([{...x,content:'not a field'}])).rejects.toThrow();
     await expect(read([{...x,sourceUrl:'https://docs.google.com/test?data=1'}])).rejects.toThrow();
     await expect(read([{...x,stt:1}])).rejects.toMatchObject({code:'INVALID_EXTRACT'});
     await expect(read([x,x])).rejects.toThrow();
+    const wrong={...basic,'IBS HI':{...route(project),lead:approver.id}};
+    await expect(ledger.import(actor,{project,rows:batch},randomUUID(),wrong)).rejects.toMatchObject({code:'SCOPE_DENIED'});
     const preview=await read(batch);
     expect(await ledger.list(actor,project)).toEqual([]);
     await expect(read(batch,{expected:preview.snapshot})).rejects.toMatchObject({code:'LINK_CONFIRM'});
@@ -105,6 +107,9 @@ test('project commitments keep revisions, separate requester, recheck delivery a
     expect((await apply([moved])).changes).toBe(1);
     expect((await apply([moved])).changes).toBe(0);
     await expect(read([x])).rejects.toMatchObject({code:'STALE_EXTRACT'});
+    const clear=await read([{...moved,stt:null}]);
+    expect(clear.links).toEqual([31]);
+    await expect(read([{...moved,stt:null}],{expected:clear.snapshot})).rejects.toMatchObject({code:'LINK_CONFIRM'});
     const waiting={...moved,code:'QA-004',changedOn:'2026-12-21',stt:null};
     await apply([waiting]);
     const history=await h.operator.query<{payload:{due:string;moves:number}}>("SELECT payload FROM registry_events WHERE project_id=$1 AND kind='pm_commitment_revision' AND payload->>'code'='QA-001' ORDER BY (payload->>'version')::int",[project]);
@@ -152,6 +157,26 @@ test('project commitments keep revisions, separate requester, recheck delivery a
     expect((await queueDigests(identity,{...again,notes:[find(again,pm.id)!]},day3)).queued).toBe(1);
     await h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[tech.id]);
     expect(find(await run(),tech.id)).toBeUndefined();
+    // A project with no commitments still repeats idle items once per working day.
+    const future=new Date(Math.max(Date.now(),day3.getTime())+10*86400000);
+    future.setUTCHours(1,30,0,0);
+    while([0,5,6].includes(future.getUTCDay()))future.setUTCDate(future.getUTCDate()+1);
+    const idleLead=async(day:Date)=>{
+      const runAt=await run(day);
+      const note=runAt.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+      expect(note.params.watch).toBeUndefined();
+      expect(note.params.idleDays).toMatch(/(?:^|,)16=\d+/);
+      return {...runAt,notes:[note]};
+    };
+    const idleRun=await idleLead(future);
+    expect((await queueDigests(identity,idleRun,future)).queued).toBe(1);
+    const idleOut=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>future,()=>run(future));
+    const delivery=(await idleOut.pull({limit:10})).deliveries.find(d=>d.envelope.payload.params.bu==='LBRC')!;
+    expect((await idleOut.report({receipts:[{outboxId:delivery.outboxId,attemptNo:delivery.attemptNo,leaseToken:delivery.leaseToken,
+      phase:'send',outcome:'delivered',telegramMessageId:'78',reportedAt:new Date().toISOString()}]})).accepted).toBe(1);
+    expect((await queueDigests(identity,idleRun,future)).queued).toBe(0);
+    const after=new Date(future.getTime()+86400000);
+    expect((await queueDigests(identity,await idleLead(after),after)).queued).toBe(1);
     expect(await source()).toBe(before);
     expect((await h.operator.query('SELECT id FROM work_items WHERE assignee_id=$1',[tech.id])).rows).toHaveLength(48);
   }finally{vi.unstubAllEnvs();await h.reset();await h.close();}

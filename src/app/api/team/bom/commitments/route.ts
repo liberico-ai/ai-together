@@ -31,6 +31,6 @@ export async function POST(request:Request){
       'SCOPE_DENIED','Chỉ người điều phối của dự án được nhập.',403);
     invariant(raw.expected===undefined||process.env.LIBETECH_PM_COMMITMENT_IMPORT==='1',
       'IMPORT_DISABLED','Chức năng ghi đang tắt. Chỉ được xem trước.',403);
-    return success(await new Commitments(await database()).import(user,raw,request.headers.get('Idempotency-Key')??''));
+    return success(await new Commitments(await database()).import(user,raw,request.headers.get('Idempotency-Key')??'',routes));
   }catch(error){return failure(error);}
 }

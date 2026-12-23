@@ -1191,7 +1191,7 @@ def _pm_render(params):
             raise invalid
         total, done, late, today, missing, cards, blocked, evidence, review, linked, stale = stats
         lines += [f"BoM · {total} việc · {done} đủ hai chữ ký · {linked} theo LBROS.",
-                  f"{late} quá hạn · {today} đến hạn hôm nay · {blocked} vướng · {stale} lâu chưa cập nhật.",
+                  f"{late} quá hạn · {today} đến hạn hôm nay · {blocked} vướng · {stale} lâu chưa cập nhật theo mốc 5 ngày làm việc.",
                   f"{missing} thiếu hạn · {cards} chờ mã thẻ. Các nhóm có thể trùng nhau.",
                   f"{evidence} cần bằng chứng · {review} chờ ký."]
     seen = set()

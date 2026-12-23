@@ -86,9 +86,11 @@ export class Commitments {
   async list(p:Principal,project:string){
     return this.scope(p,project,tx=>latest(tx,project));
   }
-  async import(p:Principal,raw:unknown,key:string){
+  async import(p:Principal,raw:unknown,key:string,routes:Record<string,{lead:string;projects:string[]}>){
     const input=request.parse(raw),{project,rows,expected}=input;
     return this.scope(p,project,async(tx,work)=>{
+      const target=routes[work[0].bu];
+      invariant(target?.lead===p.id&&target.projects.includes(project),'SCOPE_DENIED','Sai người điều phối hoặc miền báo cáo.',403);
       const projectRows=new Map(work.map(r=>[r.stt,r]));
       const run=async()=>{
         const previous=await latest(tx,project);
