@@ -1,3 +1,4 @@
+import {guardOriginalEditor,reviewRoute} from './bom-plan';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { scoped, type Database, type Queryable } from './db';
@@ -55,7 +56,8 @@ export async function workRow(tx: Queryable, id: string, lock = false): Promise<
 async function detail(tx: Queryable, work: Work): Promise<WorkDetail> {
   const evidence = (await tx.query<Evidence>('SELECT * FROM evidence WHERE work_id = $1 ORDER BY created_at DESC, id', [work.id])).rows;
   const events = (await tx.query<AuditEvent>('SELECT * FROM audit_events WHERE work_id = $1 ORDER BY created_at DESC, id', [work.id])).rows;
-  return { work, evidence, events, acceptance: currentAcceptance(work, events) };
+  const route=await reviewRoute(work,events);
+  return { work, evidence, events, acceptance: currentAcceptance(work, events),...(route?{reviewRoute:route}:{}) };
 }
 export async function append(tx: Queryable, p: Principal, w: Work, kind: string, payload: unknown): Promise<string> {
   return (await tx.query<{ id: string }>('INSERT INTO audit_events(tenant_id,project_id,work_id,actor_id,kind,payload) VALUES($1,$2,$3,$4,$5,$6) RETURNING id', [p.tenantId,w.project_id,w.id,p.id,kind,JSON.stringify(payload)])).rows[0].id;
@@ -123,6 +125,7 @@ export class WorkService {
       const p={...principal,role};
       human(p);
       return deduplicate(tx,p,work.project_id,key,{id,...cmd},async () => {
+        await guardOriginalEditor(tx,work);
         invariant(work.version === cmd.expectedVersion,'VERSION_CONFLICT','Việc đã thay đổi. Đóng chi tiết và mở lại trước khi gửi.',409);
         let state = work.state, revision = work.revision, performer = false;
         let payload: Record<string,unknown> = { ...cmd, revision:work.revision, sourceSha:work.source_sha };

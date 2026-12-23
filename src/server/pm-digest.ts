@@ -1,0 +1,159 @@
+import {createHash,randomUUID} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {isDeepStrictEqual} from 'node:util';
+import {z} from 'zod';
+import type {Database} from './db';
+import type {IdentityService} from './identity';
+import {readPlan,type ReviewPlan,digest} from './bom-plan';
+import {ProgressService} from './bom-progress';
+import {vnParts,addDays} from './meeting-times';
+import {summarize,type Advice} from './pm-insights';
+
+const domains={LBRC:'LIBERICO_BU',XECA:'XECA','IBS HI':'IBS_HI'} as const;
+const sizes={LBRC:21,XECA:8,'IBS HI':19} as const;
+type Bu=keyof typeof domains;
+const route=z.object({lead:z.uuid(),cards:z.uuid(),projects:z.array(z.uuid()).min(1)}).strict();
+export const routesSchema=z.object({LBRC:route,XECA:route,'IBS HI':route}).strict().refine(routes=>{
+  const ids=Object.values(routes).flatMap(r=>r.projects);
+  return ids.length===new Set(ids).size;
+});
+type Routes=z.infer<typeof routesSchema>;
+type Contact={user_id:string;telegram_id:string;projects:string[];seats:string[]};
+type Note={recipient:string;telegram:string;bu:Bu;params:Record<string,string>;revision:string;day:string};
+type Hold='SCOPE'|'SEAT'|'COHORT'|'DOMAIN_UNCONFIRMED'|'READ_FAILED';
+export type PmRun={notes:Note[];held:Bu[];reasons:Partial<Record<Bu,Hold>>;unreachable:number};
+export type PmDelivery={recipient_user_id:string|null;target_chat_id:string;payload:unknown};
+const buses=Object.keys(domains) as Bu[];
+const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+export const pmWindow=(now:Date)=>{
+  const t=vnParts(now);
+  return t.weekday<=5&&t.minutes>=510&&t.minutes<570;
+};
+
+export async function configuration(tenant:string) {
+  const path=process.env.LIBETECH_PM_ROUTES_FILE;
+  if(!path?.startsWith('/')||tenant!==process.env.LIBETECH_TENANT_ID)throw Error('PM_CONFIG');
+  const text=await readFile(path,'utf8');
+  if(text.length>8192||digest(text)!==process.env.LIBETECH_PM_ROUTES_SHA256)throw Error('PM_CONFIG');
+  const plan=await readPlan(tenant);
+  if(!plan)throw Error('PM_PLAN');
+  return {plan,routes:routesSchema.parse(JSON.parse(text))};
+}
+
+// Only current roster members and BoM with verified Telegram. Extra membership derived from
+// an assignment is checked below via telegramPrincipal, which resolves live grants just like login.
+async function directory(identity:IdentityService){
+  const rows=await identity.scope(async tx=>(await tx.query<Contact>(`
+    SELECT u.id user_id,l.telegram_id,
+      ARRAY(SELECT m.project_id FROM identity.memberships m
+        WHERE m.user_id=u.id AND m.tenant_id=u.tenant_id) projects,
+      ARRAY(SELECT b.project_id FROM public.bom_scopes b
+        JOIN identity.memberships m ON m.project_id=b.project_id AND m.tenant_id=b.tenant_id
+        WHERE b.tenant_id=u.tenant_id AND b.enabled AND u.id=ANY(b.seat_ids) AND m.user_id=u.id) seats
+    FROM identity.users u JOIN identity.telegram_links l ON l.tenant_id=u.tenant_id AND l.user_id=u.id
+    WHERE u.active AND u.password_hash IS NOT NULL AND u.tenant_id=$1 AND
+     (EXISTS (SELECT 1 FROM identity.tech_roster r WHERE r.user_id=u.id AND r.tenant_id=u.tenant_id)
+      OR EXISTS (SELECT 1 FROM identity.tech_bom b WHERE b.user_id=u.id AND b.tenant_id=u.tenant_id))`,[identity.tenantId])).rows);
+  return new Map(rows.map(r=>[r.user_id,r]));
+}
+
+export async function planDigests(db:Database,identity:IdentityService,now:Date,config:{plan:ReviewPlan;routes:Routes}):Promise<PmRun>{
+  const {plan,routes}=config;
+  const day=vnParts(now).date;
+  if(Date.parse(plan.observedAt)>now.getTime())throw Error('PM_FUTURE_SNAPSHOT');
+  const people=await directory(identity);
+  const result:PmRun={notes:[],held:[],reasons:{},unreachable:0};
+  const principal=async(person:Contact)=>{
+    const p=await identity.telegramPrincipal(person.telegram_id);
+    if(p.id!==person.user_id||p.tenantId!==identity.tenantId)throw Error('PM_IDENTITY');
+    return p;
+  };
+  for(const bu of buses){
+    try{
+      const {lead,cards,projects}=routes[bu];
+      const coordinator=people.get(lead);
+      if(!coordinator||!projects.every(id=>coordinator.seats.includes(id)))throw Error('PM_SEAT');
+      // Render the coordinator's own view only. No web session, role escalation or human command.
+      const p=await principal(coordinator);
+      const expected=plan.rows.filter(r=>r.bu===bu);
+      if(expected.length!==sizes[bu]||expected.some(r=>r.stt>9999))throw Error('PM_COHORT');
+      const view=new ProgressService(db,async()=>({...plan,rows:expected}));
+      const rows=await view.list({...p,projectIds:p.projectIds.filter(id=>projects.includes(id))});
+      if(rows.some(r=>!r.domain))throw Error('PM_DOMAIN_UNCONFIRMED');
+      if(rows.length!==expected.length||rows.some(r=>r.bu!==bu||r.projectBu!==bu||!projects.includes(r.project)||
+         r.domain!==domains[bu]))throw Error('PM_SCOPE');
+      const insights=summarize(rows,day);
+      const targets=new Map<string,Map<Advice,number[]>>([[lead,new Map()]]);
+      for(const {action,recipient,row} of insights.actions){
+        const wanted=action==='card'?cards:(recipient??lead);
+        const contact=people.get(wanted);
+        const seatRequired=action==='card'||action==='technical'||action==='output'||!recipient;
+        let eligible=!!contact&&(!seatRequired||contact.seats.includes(row.project));
+        if(eligible&&!contact!.projects.includes(row.project))
+          eligible=(await principal(contact!)).projectIds.includes(row.project);
+        if(!eligible)result.unreachable++;
+        const target=eligible?wanted:lead;
+        const reason=eligible?action!:'access';
+        const tasks=targets.get(target)??new Map<Advice,number[]>();
+        tasks.set(reason,[...(tasks.get(reason)??[]),row.stt]);
+        targets.set(target,tasks);
+      }
+      const notes:Note[]=[];
+      for(const [recipient,tasks] of targets){
+        const params:Record<string,string>={bu,date:day};
+        if(recipient===lead){
+          const n=insights.count;
+          params.stats=[insights.total,n('done'),n('late'),n('today'),n('missing'),n('card'),n('blocked'),n('evidence'),n('review'),n('linked'),n('stale')].join(',');
+        }
+        for(const [reason,stts] of tasks)params[reason]=stts.join(',');
+        const relevant=recipient===lead?rows:rows.filter(r=>Array.from(tasks.values()).some(x=>x.includes(r.stt)));
+        // No source text, URLs, internal ids or evidence in Telegram. The version vector stays in the outbox only as a hash.
+        const revision=hash([relevant.map(r=>[r.id,r.version,r.project,r.domain,r.due,r.sourceDue]).sort(),{...params,date:''}]);
+        notes.push({recipient,telegram:people.get(recipient)!.telegram_id,bu,params,revision,day});
+      }
+      result.notes.push(...notes);
+    }catch(error){
+      result.held.push(bu);
+      const known:Hold[]=['SCOPE','SEAT','COHORT','DOMAIN_UNCONFIRMED'];
+      result.reasons[bu]=known.find(c=>error instanceof Error&&error.message==='PM_'+c)??'READ_FAILED';
+    }
+  }
+  return result;
+}
+
+const body=(n:Note)=>({params:n.params,pmRevision:n.revision});
+const key=(n:Note)=>'pm.digest:'+n.bu+':'+n.recipient+':'+n.day;
+export async function queueDigests(identity:IdentityService,run:PmRun,now:Date){
+  if(!pmWindow(now))throw Error('PM_WINDOW');
+  const day=vnParts(now).date;
+  return identity.scope(async tx=>{
+    let queued=0;
+    for(const n of run.notes){
+      if(n.day!==day)throw Error('PM_DAY');
+      // One digest per user/BU/day. Silence unchanged digests for seven days. An unresolved send
+      // remains visible to operators and is never repeated automatically.
+      const sent=await tx.query(`INSERT INTO outbox_messages
+        (tenant_id,event_id,event_type,trace_id,correlation_id,audience,target_chat_id,recipient_user_id,template,payload,dedupe_key)
+        SELECT $1,$2,'pm.digest',$3,$4,'dm',$5,$6,'pm.digest',$7,$8
+        WHERE NOT EXISTS(SELECT 1 FROM outbox_messages WHERE tenant_id=$1 AND template='pm.digest'
+          AND recipient_user_id=$6 AND payload->'params'->>'bu'=$9 AND (state IN ('pending','leased','uncertain')
+            OR (state='delivered' AND payload->>'pmRevision'=$10 AND payload->'params'->>'date'>$11)))
+        ON CONFLICT(tenant_id,dedupe_key) DO NOTHING RETURNING id`,
+        [identity.tenantId,randomUUID(),randomUUID(),randomUUID(),n.telegram,n.recipient,JSON.stringify(body(n)),key(n),
+         n.bu,n.revision,addDays(day,-7)]);
+      queued+=sent.rows.length;
+    }
+    return {queued,suppressed:run.notes.length-queued};
+  });
+}
+
+// Reproject once per pull after the lease, before returning any delivery to the gateway.
+// Old days, moved tasks, a changed seat/Telegram link, a stopped schedule or altered params never go out.
+export function confirmPm(run:PmRun,delivery:PmDelivery,now:Date){
+  return pmWindow(now)&&run.notes.some(n=>n.day===vnParts(now).date&&n.recipient===delivery.recipient_user_id&&
+    n.telegram===delivery.target_chat_id&&isDeepStrictEqual(body(n),delivery.payload));
+}
+export async function currentPm(db:Database,identity:IdentityService,now:Date) {
+  if(process.env.LIBETECH_PM_SEND!=='1'||!pmWindow(now))return null;
+  return planDigests(db,identity,now,await configuration(identity.tenantId));
+}

@@ -156,6 +156,10 @@ export class BomService {
               && !(await tx.query('SELECT 1 FROM bom_proposals WHERE prior_id=$1',[prior.id])).rows.length,
             'INVALID_PRIOR','Chỉ trình lại một lần từ phiên bản đã kết thúc và chưa áp dụng.',409);
           }
+          if(current.state==='review'){
+            const inReview=await tx.query("SELECT 1 FROM audit_events WHERE work_id=$1 AND kind='bom_handoff' AND payload->>'revision'=$2",[work.id,String(current.revision)]);
+            invariant(!inReview.rows.length,'BOM_REVIEW_PENDING','Trả lại hồ sơ đang nghiệm thu trước khi chia lại việc.',409);
+          }
           invariant(current.version===cmd.expectedVersion,'VERSION_CONFLICT','Đầu việc đã đổi. Mở lại hồ sơ trước khi gửi.',409);
           invariant(live.enabled&&seatsReady(live,eligible),'BOM_UNAVAILABLE','Chưa đủ ba ghế BoM có hiệu lực trong dự án.',409);
           invariant(validAllocation(current,cmd.allocation,live,eligible,await performersAmong(tx,owners(cmd.allocation),true)),'INVALID_ASSIGNMENT',

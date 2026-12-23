@@ -1,0 +1,140 @@
+import {readFile} from 'node:fs/promises';
+import {mapDomain} from './slice3-fixtures';
+import {IdentityService} from '../src/server/identity';
+import {OutboxService} from '../src/server/outbox';
+import {intakePrincipalId} from './slice2-fixtures';
+import {planDigests,queueDigests,routesSchema,confirmPm} from '../src/server/pm-digest';
+import React from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {expect,test,vi} from 'vitest';
+import {randomUUID} from 'node:crypto';
+import {ids} from '../src/server/identities';
+import {openHarness} from './slice1-db';
+import {pm,seedSlice1} from './slice1-fixtures';
+import {approver,reviewer,seedMembers} from './slice3-fixtures';
+import {envelope,projectIds,row8,seedImport,SHEET,SOURCE_KEY,tech} from './sheet-import-fixtures';
+import {SheetImportService} from '../src/server/sheet-import';
+import {WorkRequestService} from '../src/server/work-requests';
+import {ProgressService} from '../src/server/bom-progress';
+import {digest,planSchema} from '../src/server/bom-plan';
+import {ProgressWorkspace,matches} from '../src/components/bom-progress';
+
+test('48 synthetic imports across three scopes, the three priority sets overlap, source stays unchanged',async()=>{
+  const h=await openHarness();
+  try{
+    await h.reset();await seedSlice1(h);await seedMembers(h);await seedImport(h);
+    const sql=(filename:string)=>readFile('migrations/'+filename+'.sql','utf8');
+    for(const dir of ['rollback/','rollback/','',''])await h.exec(await sql(dir+'034_pm_digest'));
+    const seats=[pm,reviewer,approver];
+    const projects=Object.entries({LBRC:projectIds.lbrc,XECA:projectIds.xeca,'IBS HI':projectIds.ibs}).map(([buLabel,projectId])=>({buLabel,projectId}));
+    const actor={...pm,projectIds:projects.map(p=>p.projectId),grants:projects.map(p=>({projectId:p.projectId,role:'manager' as const,reportPermissions:[]}))};
+    const sv=new Map<string,string>();
+    for(const [i,p] of seats.entries()){
+      await h.operator.query('INSERT INTO identity.telegram_links(tenant_id,user_id,telegram_id) VALUES($1,$2,$3)',[ids.tenant,p.id,String(9110000000+i)]);
+    }
+    for(const {projectId:pid} of projects){
+      for(const p of seats)await h.operator.query('INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role) VALUES($1,$2,$3,$4)',[ids.tenant,p.id,pid,p.role]);
+      await h.operator.query('INSERT INTO bom_scopes(tenant_id,project_id,seat_ids,enabled) VALUES($1,$2,$3,true)',[ids.tenant,pid,seats.map(x=>x.id)]);
+      const id=randomUUID();sv.set(pid,id);
+      await h.operator.query(`INSERT INTO services(id,tenant_id,project_id,name,owner,repository,environment)
+        VALUES($1,$2,$3,'Test','Team','fixture/test','test')`,[id,ids.tenant,pid]);
+    }
+    for(const p of seats)await h.operator.query('INSERT INTO identity.tech_roster(tenant_id,user_id) VALUES($1,$2)',[ids.tenant,p.id]);
+    await h.operator.query('INSERT INTO identity.telegram_links(tenant_id,user_id,telegram_id) VALUES($1,$2,$3)',[ids.tenant,tech.id,'9110000010']);
+    const labels=Array.from({length:48},(_,i)=>i<21?'LBRC':i<29?'XECA':'IBS HI');
+    const title=(i:number)=>'Đầu việc thử TEST'+(500+i);
+    const rows=labels.map((bu,i)=>{
+      const n=i+1,done=n<=15||n>=22&&n<=28||n===30;
+      return {stt:n,code:'TEST'+(500+n),titleHash:digest(title(n)),bu,
+        reported:done?'Hoàn thành':'Đang triển khai',sourceDue:n===44||n===21?'2026-11-13':null,
+        priority:n===44,checkOwner:n===44,route:[17,18,19,20,21,29].includes(n)?'lbros':n===16?'internal':'classify',card:n===21?'IT-TEST-2026-0036':null};
+    });
+    const plan=planSchema.parse({sourceId:SOURCE_KEY,sheet:SHEET,gid:'123',observedAt:'2026-12-17T12:00:00Z',rows});
+    const env=envelope(rows.map(r=>row8({title:title(r.stt),bu:r.bu,stt:String(r.stt),status:r.reported,due:r.stt===44?'13/11/2026':''})));
+    const imp=new SheetImportService(h.db),pre=await imp.preview(tech,{...env,projects});
+    await imp.commit(tech,{...env,projects,previewDigest:pre.previewDigest,requestKey:randomUUID(),owners:[]});
+    const source=async()=>JSON.stringify((await h.operator.query('SELECT * FROM work_import_rows ORDER BY stt')).rows);
+    const before=await source(),service=new WorkRequestService(h.db);
+    const reqs=await h.operator.query<{id:string;project_id:string}>('SELECT id,project_id FROM work_requests');
+    expect(reqs.rows).toHaveLength(48);
+    for(const r of reqs.rows)await service.decide(actor,r.id,{decision:'approve',expectedVersion:1,serviceId:sv.get(r.project_id),assigneeId:tech.id,code:null,note:'Đã kiểm thử.'},randomUUID());
+    const svc=new ProgressService(h.db,async()=>plan);
+    const result=await svc.list(actor);
+    expect(result).toHaveLength(48);expect(result[0].stt).toBe(44);
+    expect(result.filter(r=>matches(r,'missing'))).toHaveLength(23);
+    expect(result.filter(r=>matches(r,'cards'))).toHaveLength(5);
+    expect(result.filter(r=>matches(r,'accept'))).toHaveLength(23);
+    expect(result.filter(r=>r.bu==='IBS HI').every(r=>!r.title.includes('TEST'))).toBe(true);
+    expect(await svc.list({...actor,projectIds:[projectIds.xeca]})).toHaveLength(8);
+    vi.stubGlobal('React',React);
+    const render=(items:typeof result)=>renderToStaticMarkup(<ProgressWorkspace initial={items} viewer={actor.id} people={seats}/>);
+    expect(render(result)).toContain('STT 44');
+    const html=render(result.filter(x=>x.stt===21));
+    expect(html).toContain('/tasks/IT-TEST-2026-0036');expect(html).not.toContain('Ghi xác nhận tiến độ');
+    expect(render(result)).toContain('BoM nên xem trước');
+    const identity=new IdentityService(h.operator,ids.tenant);
+    const route=(id:string)=>({lead:pm.id,cards:approver.id,projects:[id]});
+    const routes=routesSchema.parse({LBRC:route(projectIds.lbrc),XECA:route(projectIds.xeca),'IBS HI':route(projectIds.ibs)});
+    const at=new Date('2026-12-18T01:30:00Z');
+    const live=()=>planDigests(h.db,identity,at,{plan,routes});
+    expect(render(result)).toContain('Miền báo cáo chưa xác nhận');
+    const unmapped=await live();
+    expect(unmapped.notes).toEqual([]);
+    expect(unmapped.held).toEqual(['LBRC','XECA','IBS HI']);
+    expect(unmapped.reasons.LBRC).toBe('DOMAIN_UNCONFIRMED');
+    await mapDomain(h,projectIds.lbrc,'LIBERICO_BU');
+    await mapDomain(h,projectIds.xeca,'XECA');
+    await mapDomain(h,projectIds.ibs,'IBS_HI');
+    const swapped={...routes,LBRC:route(projectIds.xeca),XECA:route(projectIds.lbrc)};
+    expect((await planDigests(h.db,identity,at,{plan,routes:swapped})).held).toEqual(['LBRC','XECA']);
+    const first=await live();
+    expect(first.held).toEqual([]);
+    expect(first.unreachable).toBe(0);
+    const ref=first.notes.map(n=>n.params);
+    expect(ref).toContainEqual(expect.objectContaining({bu:'IBS HI',owner:'44',stats:'19,0,1,0,17,0,0,1,0,0,0'}));
+    expect(ref).toContainEqual(expect.objectContaining({bu:'LBRC',card:'17,18,19,20'}));
+    expect(ref).toContainEqual(expect.objectContaining({bu:'XECA',card:'29'}));
+    expect(first.notes.filter(n=>n.recipient===tech.id).map(n=>n.params)).toEqual([{bu:'LBRC',date:'2026-12-18',missing:'16'}]);
+    expect(JSON.stringify(ref)).not.toMatch(/TEST|9110000|Đầu việc|https/);
+    expect((await planDigests(h.db,new IdentityService(h.operator,randomUUID()),at,{plan,routes})).notes).toEqual([]);
+    expect((await planDigests(h.db,identity,at,{plan:{...plan,rows:plan.rows.slice(1)},routes})).held).toEqual(['LBRC']);
+    expect((await planDigests(h.db,identity,at,{plan,routes:{...routes,XECA:{...routes.XECA,lead:tech.id}}})).held).toEqual(['XECA']);
+    const msg=first.notes[0],probe={recipient_user_id:msg.recipient,target_chat_id:msg.telegram,payload:{params:msg.params,pmRevision:msg.revision}};
+    expect(confirmPm(first,probe,at)).toBe(true);
+    expect(confirmPm(first,{...probe,target_chat_id:'999'},at)).toBe(false);
+    expect(confirmPm(first,{...probe,payload:{}},at)).toBe(false);
+    expect(confirmPm(first,probe,new Date('2026-12-18T02:30:00Z'))).toBe(false);
+    const untouched=async()=>JSON.stringify((await h.operator.query('SELECT id,state,version,assignee_id,due_at FROM work_items ORDER BY id')).rows);
+    const saved=await untouched();
+    expect(await queueDigests(identity,first,at)).toEqual({queued:6,suppressed:0});
+    expect(await untouched()).toBe(saved);
+    expect(await queueDigests(identity,first,at)).toEqual({queued:0,suppressed:6});
+    const target=result.find(x=>x.stt===17)!;
+    const c={action:'link',workId:target.id,expectedVersion:1,snapshot:target.snapshot,confirmed:true};
+    await expect(svc.command(actor,{...c,card:'IT-TEST-2026-0036'},randomUUID())).rejects.toMatchObject({code:'CARD_IN_USE'});
+    await svc.command(actor,{...c,card:'IT-TEST-2026-0099'},randomUUID());
+    expect((await svc.list(actor)).filter(r=>matches(r,'cards'))).toHaveLength(4);
+    // A card is attached while queued, the performer's link is revoked and one BU loses its seat.
+    await h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[tech.id]);
+    await h.operator.query('UPDATE bom_scopes SET enabled=false WHERE project_id=$1',[projectIds.xeca]);
+    const checked=await live();
+    expect(checked.held).toEqual(['XECA']);
+    expect(checked.unreachable).toBe(1);
+    expect(checked.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)?.params.access).toBe('16');
+    const outbox=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>at,live);
+    const sent=await outbox.pull({limit:10});
+    expect(sent.deliveries).toHaveLength(1);
+    const d=sent.deliveries[0];
+    expect(d.audience).toBe('dm');
+    expect(d.envelope.payload.params.bu).toBe('IBS HI');
+    expect(sent.counts.dead).toBe(5);
+    const receipt={outboxId:d.outboxId,attemptNo:d.attemptNo,leaseToken:d.leaseToken,phase:'send',outcome:'delivered',telegramMessageId:'77',reportedAt:new Date().toISOString()};
+    expect((await outbox.report({receipts:[receipt]})).accepted).toBe(1);
+    const mon=new Date('2026-12-21T01:31:00Z');
+    const again=await planDigests(h.db,identity,mon,{plan,routes});
+    expect((await queueDigests(identity,{...again,notes:again.notes.filter(n=>n.bu==='IBS HI')},mon)).queued).toBe(0);
+    expect(await source()).toBe(before);
+    await expect(h.exec(await sql('rollback/034_pm_digest'))).rejects.toThrow(/history/);
+    await h.exec('ROLLBACK').catch(()=>{});
+  }finally{vi.unstubAllGlobals();await h.reset();await h.close();}
+});
