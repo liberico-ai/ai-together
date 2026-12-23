@@ -693,7 +693,7 @@ def record_drill(name, checksum, passed):
     return row
 
 
-def report(config, row):
+def report(config, row, attempt=None):
     stage("DRILL_ACK")
     require(re.fullmatch(r"[1-9][0-9]{15}-[a-f0-9]{16}", row["runId"]) and type(row["passed"]) is bool)
     name = local_name(row["name"])
@@ -701,10 +701,12 @@ def report(config, row):
     checksum = row["sha256"]
     require(isinstance(checksum, str) and SHA.fullmatch(checksum))
     ack = f'ack-drill {name} {checksum} {row["matchedTables"]} {str(row["passed"]).lower()} {row["runId"]}'
+    if attempt is not None:
+        ack += " " + attempt
     require(request(config, ack) == b"OK\n")
 
 
-def drill(config, name):
+def drill(config, name, attempt=None):
     stage("LOCAL_PAIR")
     checksum = pair(name)
     try:
@@ -712,12 +714,12 @@ def drill(config, name):
     except Exception:
         failure = ERROR
         try:
-            report(config, record_drill(name, checksum, False))
+            report(config, record_drill(name, checksum, False), attempt)
         except Exception:
             print("OFFHOST_" + ERROR, file=sys.stderr)
         stage(failure)
         raise
-    report(config, record_drill(name, checksum, True))
+    report(config, record_drill(name, checksum, True), attempt)
 
 
 def check_journal_gate():
@@ -733,25 +735,32 @@ def check_journal_gate():
     stage("DRILL_LOG_PENDING")
     require(sys.argv[1] == "drill" and len(sys.argv) == 3 and
             os.path.samestat(current, os.fstat(0)))
-    intent = json.loads(read(marker, 2048))
+    raw = read(marker, 2048)
+    intent = json.loads(raw)
     require(intent["name"] == sys.argv[2] and intent["parentPid"] == os.getppid())
+    return hashlib.sha256(raw).hexdigest()
+
+
+def operator_config():
+    private(STORE)
+    config = json.loads(read(ROOT / "config.json", 8192))
+    require(config.get("enabled") is True)
+    require_filevault()
+    require_local_storage(config)
+    return config
 
 
 def main():
     os.umask(0o077)
     private(ROOT)
     check_journal_gate()
-    private(STORE)
-    config = json.loads(read(ROOT / "config.json", 8192))
-    require(config.get("enabled") is True)
-    require_filevault()
-    require_local_storage(config)
+    config = operator_config()
     stage("LOCK")
     fd = os.open(ROOT / "run.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode) and os.fstat(fd).st_nlink == 1)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        check_journal_gate()
+        attempt = check_journal_gate()
         started = time.monotonic()
         now = dt.datetime.now(ICT)
         if sys.argv[1:] in (["pull"], ["retention"]):
@@ -772,7 +781,7 @@ def main():
             if sys.argv[1:] == ["pull"]:
                 print("PULL_OK", count)
         elif sys.argv[1:2] == ["drill"] and len(sys.argv) == 3:
-            drill(config, sys.argv[2])
+            drill(config, sys.argv[2], attempt)
             print("DRILL_OK")
         elif sys.argv[1:2] == ["retry"] and len(sys.argv) == 3:
             stage("DRILL_RECORD")

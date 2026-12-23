@@ -499,9 +499,13 @@ PY
 python3 -IB "$R/release/deploy/macos/offhost_sender.py" drill "$NAME" "$EXPECTED"
 ```
 
-Lệnh khóa nhật ký, đồng bộ dấu chờ `$R/drill-sender.pending` trước khi chạy và chỉ ghi nối một dòng sau khi kiểm Docker. Mã `attempt` là SHA-256 của dấu chờ. Sau khi đồng bộ cả tệp lẫn thư mục, lệnh đổi tên dấu chờ thành `$R/drill-sender.<attempt>.committed`. Nếu mất điện làm tên cũ xuất hiện lại, xử lý như sự cố. Giữ nguyên các tệp đối chiếu này.
+**Ba bước xác nhận cho cùng một lượt (#95).** Dùng đồng bộ trình gửi, trình diễn tập, máy nhận, bộ quan sát và web cùng phiên bản. Không tự gửi các lệnh giao thức.
 
-- **Chỉ sang bước 5** khi lệnh thoát 0, có đủ `DRILL_LOGGED`, `READY_FOR_STEP_5 <attempt>`, `DRILL_OK`, không còn dấu chờ và SHA-256 của tệp `.committed` khớp `attempt` của dòng mới. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng. `CHECK_COMMIT` trên dòng nhật ký cần đủ các xác nhận trên. Không dùng dòng cũ làm biên nhận cho lượt mới.
+1. Lệnh khóa nhật ký và đồng bộ dấu chờ `$R/drill-sender.pending`. Mã `attempt` là SHA-256 của dấu chờ. Máy nhận phải ghi lượt mới vào `offhost-session.json` và trả OK cho `begin-drill` trước khi diễn tập. Từ lần quan sát tiếp theo, lượt xanh cũ hết hiệu lực. Nếu yêu cầu chưa tới máy nhận, diễn tập chưa chạy và dashboard chỉ biết trạng thái cũ.
+2. `ack-drill` ghi kết quả phục hồi tạm thời. Bên gửi kiểm bản riêng, con trỏ và Docker rồi ghi nối một dòng, đồng bộ tệp và thư mục, đọc lại, lưu bền vững bản xác nhận `$R/drill-sender.<attempt>.committed` rồi mới bỏ dấu chờ. Giữ nguyên mọi tệp đối chiếu. Nếu cả hai tên còn tồn tại, dấu chờ vẫn chặn. Khi đối soát đúng mã băm, lệnh giữ bản chưa hoàn tất với đuôi `.interrupted`.
+3. Chỉ khi kết quả đạt, Docker `CLEAR` và đã đồng bộ việc bỏ dấu chờ, bên gửi mới gửi `confirm-drill`. Máy nhận khớp lượt đang chờ với ACK tải, bản riêng và con trỏ mới nhất rồi lưu số bảng, `CLEAR` và `journalSha256`. Đây là SHA-256 của phần nhật ký từ đầu đến hết dòng của lượt này, gồm LF. Máy nhận lưu lời xác nhận của bên gửi. Người vận hành kiểm độc lập mã băm ở bước 5.
+
+- **Chỉ sang bước 5** khi lệnh thoát 0, có đủ `DRILL_LOGGED`, `DRILL_CONFIRMED <runId> <journalSha256>`, `READY_FOR_STEP_5 <attempt>`, `DRILL_OK`, không còn dấu chờ và SHA-256 của tệp `.committed` khớp `attempt` của dòng mới. Đối chiếu `runId`, `verifiedAt` (UTC), `passed`, `matchedTables` và `sha256` với bản riêng. `CHECK_COMMIT` trên dòng nhật ký cần đủ các xác nhận trên. Không dùng dòng cũ làm biên nhận cho lượt mới.
 - **Dừng** khi thấy `STOP`, thiếu dấu xác nhận hoặc có bất kỳ mã lỗi nào. `passed` phản ánh phục hồi cục bộ, `MATCH` chỉ cho biết bản riêng khớp con trỏ. Tệp `.committed` cũng có thể đi kèm kết quả trượt. `LEFTOVER` hoặc `DOCKER_ERROR` buộc dừng theo §12 bước 3.
 - **Trượt hoặc thiếu ACK.** Khi `passed=false`, máy gửi ghi `matchedTables=0`. Kiểm cục bộ đạt nhưng gửi ACK lỗi vẫn giữ `passed=true` và mã thoát khác 0. Đối soát theo §12 trước khi gửi lại.
 - **Thiếu chứng cứ.** Với `INCOMPLETE`, trường chưa xác minh là `null`, `expectedSha256` chỉ là SHA dự kiến. Ghi nhận khoảng trống, giữ nguyên bằng chứng và báo người vận hành. Không chạy bù.
@@ -510,6 +514,8 @@ Lệnh khóa nhật ký, đồng bộ dấu chờ `$R/drill-sender.pending` trư
 
 | Mã dừng | Xử lý |
 |---|---|
+| `DRILL_BEGIN_UNVERIFIED` | Chưa xác minh được máy nhận đã ghi lượt chờ. Chưa chạy diễn tập. Giữ dấu chờ, đối chiếu hai phía trước khi đối soát. |
+| `DRILL_CONFIRM_UNVERIFIED` | Dừng tại bước xác nhận cuối. Nếu xác nhận chưa đến, máy nhận vẫn chờ. Nếu chỉ mất phản hồi sau khi máy nhận đã lưu, thẻ có thể xanh nhưng lệnh bên gửi vẫn dừng. Kiểm bằng chứng hai phía, ghi sự cố và xin duyệt lượt mới. Không phát lại xác nhận bằng tay. |
 | `DRILL_LOG_BUSY` | Lượt khác đang giữ khóa. Lượt đến sau chưa diễn tập và không ghi thêm dòng. Đợi lượt đầu kết thúc, kiểm biên nhận của nó. Không xóa tệp để lấy khóa hoặc tự chạy bù. |
 | `DRILL_LOG_PENDING` | Lượt trước chưa được xác nhận. Lệnh mới dừng trước diễn tập. Cấm gửi lại, xóa hoặc đổi tên dấu chờ bằng tay. |
 | `DRILL_LOG_MISMATCH` | Mã băm hoặc phần lịch sử không khớp, thiếu hay trùng tệp xác nhận lượt trước. Dừng và kiểm lại đúng hồ sơ đã duyệt. |
@@ -537,23 +543,32 @@ python3 -IB "$R/release/deploy/macos/offhost_sender.py" reconcile "$INTENT_SHA" 
 
 Chỉ khi có `DRILL_LOG_RECONCILED` kèm hai SHA khớp, giữ tệp `$R/drill-sender.<attempt>.reconciled` cùng biên bản. Lượt cũ vẫn chưa đạt nghiệm thu, không được sang bước 5 hoặc dùng lại ID đó. Lượt mới phải được duyệt riêng. Nếu không đọc đủ lịch sử hoặc lệnh lỗi, tiếp tục dừng và chuyển người phụ trách.
 
-**Kiểm hồi quy trong bản sao repo.** Chạy `python3 -IB tests/test_offhost_runbook.py -v` với dữ liệu giả. Khi lượt đầu đang kiểm Docker, cả lệnh diễn tập thứ hai và lệnh đối soát phải dừng với `DRILL_LOG_BUSY`. Sau lỗi ghi hoặc đồng bộ, tiến trình mới phải dừng trước khi tạo biên nhận và giữ nguyên nhật ký. Sau đối soát, chỉ lượt mới được ghi thêm một dòng. Không chạy thử đồng thời trên kho thật.
+**Kiểm hồi quy trong bản sao repo.** Chạy `python3 -IB tests/test_offhost_runbook.py -v` với dữ liệu giả. Khi lượt đầu đang kiểm Docker, cả lệnh diễn tập thứ hai và lệnh đối soát phải dừng với `DRILL_LOG_BUSY`. Sau lỗi ghi hoặc đồng bộ, tiến trình mới phải dừng trước khi tạo biên nhận và giữ nguyên nhật ký. Sau đối soát, chỉ lượt mới được ghi thêm một dòng. Kiểm thêm `tests/offhost-server.test.tsx` trên dữ liệu giả để đối chiếu cả thẻ và trạng thái tổng khi ngắt giữa các bước. Không chạy thử đồng thời trên kho thật.
 
-5. **Máy chủ và trình duyệt vận hành.** Đối chiếu ID, giờ diễn tập, SHA và số bảng. Cần 81 bảng ở phiên bản này, 0 CSDL tạm trong container và ACK diễn tập khớp. Số bảng dùng chung nằm trong `deploy/offhost-policy.json`, đối chiếu lại bằng biên nhận V4 của đúng schema khi có migration. Dừng nếu lệch.
+5. **Máy chủ và trình duyệt vận hành.** Đối chiếu ID, giờ diễn tập, SHA và số bảng. Ngay sau bước 4, khi chưa có dòng mới, chạy `shasum -a 256 "$R/logs/drill-sender.jsonl"` ở bên gửi và so với `DRILL_CONFIRMED`. Nếu đã ghi thêm dòng, chỉ băm phần đến hết LF của đúng lượt trên bản sao đối soát. Nhập ba giá trị đã kiểm từ bên gửi vào lệnh trên máy nhận. Cần 81 bảng ở phiên bản này, 0 CSDL tạm trong container và ACK diễn tập khớp. Số bảng dùng chung nằm trong `deploy/offhost-policy.json`, đối chiếu lại bằng biên nhận V4 của đúng schema khi có migration. Dừng nếu lệch.
 
 ```bash
-python3 - "$B/backups-offhost" <<'PY'
-import json,sys
+{
+read -rp 'attempt? ' ATTEMPT </dev/tty
+read -rp 'runId? ' RUN_ID </dev/tty
+read -rp 'SHA-256 nhật ký đã kiểm? ' JOURNAL_SHA </dev/tty
+python3 -IB - "$B/backups-offhost" "$ATTEMPT" "$RUN_ID" "$JOURNAL_SHA" <<'PY'
+import json,sys,re
 from pathlib import Path
 d=Path(sys.argv[1])
 r=json.loads((d/'offhost-drill.json').read_text())
+m=json.loads((d/'offhost-session.json').read_text())
+assert all(re.fullmatch('[0-9a-f]{64}',v) for v in (sys.argv[2],sys.argv[4]))
+assert m['attempt']==sys.argv[2] and m['runId']==sys.argv[3] and m['journalSha256']==sys.argv[4]
+assert m['containerCheck']=='CLEAR' and all(m[k]==r[k] for k in ('attempt','runId','name','sha256','matchedTables'))
 assert r==json.loads((d/('drill-'+r['runId']+'.json')).read_text())
 assert r["matchedTables"]==81 and r['passed'] and r['drillSha256']==r['sha256']==json.loads((d/(r['name']+'.ack.json')).read_text())['sha256']
 print(r['runId'],r['matchedTables'],r['verifiedAt'],r['drillReceivedAt'])
 PY
+}
 ```
 
-Trên `/ops/status`, V4 giữ màu riêng. Dòng ngoài máy hiện «Chưa bật» hoặc «Chưa đo» khi thiếu bằng chứng. Tuổi dump gốc trên 26 giờ, SHA sai, diễn tập hỏng hay quá 35 ngày làm dòng ngoài máy và tổng thể đỏ. Khi thẻ đỏ, phân biệt «Bản sao hoặc SHA không khớp», «Diễn tập chưa đạt», «Lỗi biên nhận» và «Quá hạn sao lưu hoặc diễn tập». Kiểm ca lỗi trong lab. Khi schema đổi, fixture PostgreSQL 16 đối chiếu số bảng từ các migration với chính sách, loại public.schema_migrations. Chỉ sửa số đã ghim trong deploy/offhost-policy.json sau khi xác minh số bảng từ một lần phục hồi độc lập. Chỉ đóng OQ-72 sau **hai lượt tự kéo liên tiếp đúng hạn trên hai dump khác nhau**, có ACK, diễn tập thật trên Mac đạt và kiểm cả xanh lẫn đỏ. Lượt cài, ACK lặp và dữ liệu giả không đủ để đóng.
+Trên `/ops/status`, chờ bản quan sát mới và kiểm cả thẻ lẫn trạng thái tổng. Khi đã nhận lượt mới hoặc chỉ có ACK đạt kiểu cũ mà thiếu xác nhận cuối, cả hai phải hiện chờ hoặc lỗi. Nhãn «Chờ xác nhận từ bên gửi» không được tính đạt. V4 giữ màu riêng. Dòng ngoài máy hiện «Chưa bật» hoặc «Chưa đo» khi thiếu bằng chứng. Tuổi dump gốc trên 26 giờ, SHA sai, diễn tập hỏng hay quá 35 ngày làm dòng ngoài máy và tổng thể đỏ. Khi thẻ đỏ, phân biệt «Bản sao hoặc SHA không khớp», «Diễn tập chưa đạt», «Lỗi biên nhận» và «Quá hạn sao lưu hoặc diễn tập». Kiểm ca lỗi trong lab. Khi schema đổi, fixture PostgreSQL 16 đối chiếu số bảng từ các migration với chính sách, loại public.schema_migrations. Chỉ sửa số đã ghim trong deploy/offhost-policy.json sau khi xác minh số bảng từ một lần phục hồi độc lập. Chỉ đóng OQ-72 sau **hai lượt tự kéo liên tiếp đúng hạn trên hai dump khác nhau**, có ACK, diễn tập thật trên Mac đạt và kiểm cả xanh lẫn đỏ. Lượt cài, ACK lặp và dữ liệu giả không đủ để đóng.
 
 ## 12 · Giới hạn, sự cố và thu hồi
 
@@ -582,7 +597,7 @@ Mac dọn các thư mục `.incoming-*` hoặc `.deleting-*` dở khi giữ khó
 
 **Lỗi biên nhận.** Nếu không đọc đủ thư mục `drills`, ngừng dọn và kiểm quyền, đĩa, biên nhận riêng. Nếu con trỏ diễn tập và lần mới nhất không khớp, giờ trùng, hoặc mất tệp riêng, thẻ báo lỗi. Giữ chứng cứ và đối chiếu đúng lần. Không gửi lại kết quả cũ để thay lần mới hơn.
 
-2. **Máy chủ và Mac mini.** `OFFHOST_LIST_INCOMPLETE` báo máy chủ bỏ qua bản thiếu hoặc hỏng. Kiểm tình trạng xuất bản và metadata tại máy chủ, giữ nguyên bằng chứng. Mac xử lý tiếp các bản hợp lệ khi có lỗi từng mục, ghi ACK sau khi kiểm đĩa, báo mã lỗi đầu tiên khi kết thúc và bỏ qua dọn khi lượt kéo lỗi. Khi `OFFHOST_LIST`, `GET`, `CHECKSUM`, `ACK`, kiểm tuyến, vân tay đã duyệt, quyền 0600/0700 và biên nhận. Máy chủ chỉ nhận bốn dạng `list`, `get NAME`, `ack NAME SHA256`, `ack-drill NAME SHA256 COUNT true|false RUN_ID`. Máy chủ và Mac mini phải cùng commit đã duyệt cho giao thức dump V4 nguyên byte. Đối chiếu SHA hai phía trước khi bật. Dừng nếu còn thành phần dùng định dạng cũ. SHA lấy từ biên nhận lúc diễn tập. Máy chủ so với ACK tải trước khi ghi, từ chối thiếu hoặc lệch SHA. Không dùng lại biên nhận máy chủ thiếu trường `drillSha256` để nghiệm thu. Hết 72 giờ máy chủ từ chối truyền, dọn khi bộ xuất chạy. `OFFHOST_PRUNE_INCOMPLETE` cần kiểm tồn dư riêng. Đĩa đầy có thể ảnh hưởng V4. Lỡ hạn thì ghi nhận khoảng trống, không sửa đồng hồ. Khi SSH thoát thành công và trả đúng một dòng OK, Mac chỉ ghi các mã cảnh báo khớp nguyên dòng kết thúc bằng LF. Kiểm banner SSH trong môi trường thử, kể cả khi dài hơn 1 KiB. Nội dung chẩn đoán thô không được ghi vào nhật ký.
+2. **Máy chủ và Mac mini.** `OFFHOST_LIST_INCOMPLETE` báo máy chủ bỏ qua bản thiếu hoặc hỏng. Kiểm tình trạng xuất bản và metadata tại máy chủ, giữ nguyên bằng chứng. Mac xử lý tiếp các bản hợp lệ khi có lỗi từng mục, ghi ACK sau khi kiểm đĩa, báo mã lỗi đầu tiên khi kết thúc và bỏ qua dọn khi lượt kéo lỗi. Khi `OFFHOST_LIST`, `GET`, `CHECKSUM`, `ACK`, kiểm tuyến, vân tay đã duyệt, quyền 0600/0700 và biên nhận. Máy chủ nhận sáu dạng `list`, `get NAME`, `ack NAME SHA256`, `begin-drill NAME SHA256 START_US ATTEMPT`, `ack-drill NAME SHA256 COUNT true|false RUN_ID [ATTEMPT]`, `confirm-drill NAME SHA256 COUNT RUN_ID ATTEMPT JOURNAL_SHA256 CLEAR`. Máy chủ và Mac mini phải cùng commit đã duyệt cho giao thức dump V4 nguyên byte. Đối chiếu SHA hai phía trước khi bật. Dừng nếu còn thành phần dùng định dạng cũ. SHA lấy từ biên nhận lúc diễn tập. Máy chủ so với ACK tải trước khi ghi, từ chối thiếu hoặc lệch SHA. Không dùng lại biên nhận máy chủ thiếu trường `drillSha256` để nghiệm thu. Hết 72 giờ máy chủ từ chối truyền, dọn khi bộ xuất chạy. `OFFHOST_PRUNE_INCOMPLETE` cần kiểm tồn dư riêng. Đĩa đầy có thể ảnh hưởng V4. Lỡ hạn thì ghi nhận khoảng trống, không sửa đồng hồ. Khi SSH thoát thành công và trả đúng một dòng OK, Mac chỉ ghi các mã cảnh báo khớp nguyên dòng kết thúc bằng LF. Kiểm banner SSH trong môi trường thử, kể cả khi dài hơn 1 KiB. Nội dung chẩn đoán thô không được ghi vào nhật ký.
 
 | Mã cảnh báo | Đối chiếu |
 |---|---|
@@ -612,7 +627,7 @@ Máy chủ trả `OFFHOST_DRILL_RECEIPT` khi không xác minh được chứng c
 
 Khi chỉ mất ACK kéo, chờ lần tự kéo kiểm lại. Khi cần gửi lại biên nhận diễn tập, kể cả khi gặp `OFFHOST_DRILL_ACK`, chỉ chạy lệnh dưới đây sau khi đối soát. Lệnh nhận ID do người vận hành nhập và không tự kiểm tra đó có phải lần mới nhất hay không. **Chỉ nhập ID mới nhất đã xác minh.**
 
-`RETRY_OK` chỉ xác nhận máy chủ đã nhận lại biên nhận. Kiểm lại con trỏ và bản riêng với nhật ký bên gửi. Lần trượt phải hiện “Diễn tập chưa đạt”. Chỉ nghiệm thu khi lần mới nhất thực sự đạt và thẻ khớp với chứng cứ.
+`RETRY_OK` chỉ xác nhận máy chủ đã nhận lại biên nhận tạm. Gửi lại ACK hoặc đối soát không tạo xác nhận cuối. Thiếu xác nhận cuối thì dừng và xin duyệt lượt mới. Kiểm lại con trỏ và bản riêng với nhật ký bên gửi. Lần trượt phải hiện “Diễn tập chưa đạt”. Chỉ nghiệm thu khi lần mới nhất thực sự đạt và thẻ khớp với chứng cứ.
 
 ```bash
 {

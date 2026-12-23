@@ -108,6 +108,7 @@ def write_atomic(target, data):
 
 CHUNK = 1024**2
 RUN = re.compile(r"([1-9][0-9]{15})-[0-9a-f]{16}")
+SESSION = OUT / "offhost-session.json"
 
 
 def stage(code):
@@ -480,6 +481,9 @@ def verified_run(run):
     require(row and type(row["passed"]) is bool and type(row["matchedTables"]) is int)
     result = drill_result(row["name"], row["drillSha256"], str(row["matchedTables"]),
                           "true" if row["passed"] else "false", run)
+    if "attempt" in row:
+        require(SHA.fullmatch(row["attempt"]))
+        result["attempt"] = row["attempt"]
     received = dt.datetime.strptime(row["drillReceivedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     require(received.strftime("%Y-%m-%dT%H:%M:%SZ") == row["drillReceivedAt"] and
             int(run[:16]) <= (received.timestamp() + 61) * 1e6 and received.timestamp() <= time.time() + 60)
@@ -513,13 +517,8 @@ def verified_pointer(path, info):
     return row
 
 
-def drill(name, checksum, tables, passed, run):
-    result = drill_result(name, checksum, tables, passed, run)
-    archive = OUT / ("drill-" + run + ".json")
-    created = not part_exists(archive)
-    # Order by exercise time, including failed runs. An ambiguous time must
-    # be rejected before writing a second archive, regardless of list order.
-    runs = {run}
+def drill_ids():
+    runs = set()
     for filename in os.listdir(OUT):
         # Older releases could quarantine a pointer and promote an older run.
         require(not filename.startswith("invalid-drill-"))
@@ -527,6 +526,86 @@ def drill(name, checksum, tables, passed, run):
         if filename.startswith("drill-") and filename.endswith(".json"):
             require(RUN.fullmatch(candidate))
             runs.add(candidate)
+    return runs
+
+
+def session():
+    marker = json.loads(read(SESSION, 2048))
+    require(SHA.fullmatch(marker["attempt"]) and SHA.fullmatch(marker["sha256"]) and
+            NAME.fullmatch(marker["name"]) and type(marker["startedUs"]) is int and
+            10**15 <= marker["startedUs"] < 10**16)
+    expected = {"name", "sha256", "startedUs", "attempt"}
+    if "runId" in marker:
+        require(RUN.fullmatch(marker["runId"]))
+        expected.add("runId")
+        if "matchedTables" in marker:
+            require(type(marker["matchedTables"]) is int and SHA.fullmatch(marker["journalSha256"]) and
+                    marker["containerCheck"] == "CLEAR")
+            expected.update(("matchedTables", "journalSha256", "containerCheck"))
+    require(set(marker) == expected)
+    return marker
+
+
+def begin_drill(name, checksum, started, attempt):
+    # Under locked(): publish a durable veto BEFORE the operator can start.
+    require(SHA.fullmatch(attempt) and re.fullmatch("[1-9][0-9]{15}", started))
+    stamp(name)
+    proof = transfer_receipt(OUT / (name + ".ack.json"))
+    require(proof["name"] == name and proof["sha256"] == checksum)
+    marker = dict(name=name, sha256=checksum, startedUs=int(started), attempt=attempt)
+    if part_exists(SESSION):
+        old = session()
+        if marker == old:
+            syncdir()
+            return
+        require(old["attempt"] != attempt and old["startedUs"] < int(started))
+    require(int(started) <= time.time_ns() // 1000 + 60000000)
+    require(all(int(r[:16]) < int(started) for r in drill_ids()))
+    save(SESSION, marker)
+
+
+def for_attempt(name, checksum, run, attempt):
+    marker = session()
+    require(marker["name"] == name and marker["sha256"] == checksum and
+            marker["attempt"] == attempt and int(run[:16]) >= marker["startedUs"] and
+            marker.get("runId", run) == run)
+    return marker
+
+
+def confirm_drill(name, checksum, tables, run, attempt, journal_sha, container_check):
+    # No repair or promotion of an older receipt on the confirmation path.
+    result = drill_result(name, checksum, tables, "true", run)
+    require(SHA.fullmatch(journal_sha) and container_check == "CLEAR")
+    marker = for_attempt(name, checksum, run, attempt)
+    require(marker.get("runId") == run)
+    ids = drill_ids()
+    require(run in ids and all(r == run or r[:16] < run[:16] for r in ids))
+    current = OUT / "offhost-drill.json"
+    info = current.lstat()
+    require(stat.S_IMODE(info.st_mode) == 0o600)
+    row = verified_pointer(current, info)
+    require(row == dict(result, attempt=attempt, drillReceivedAt=row["drillReceivedAt"]))
+    confirmed = dict(marker, matchedTables=int(tables), journalSha256=journal_sha, containerCheck=container_check)
+    if "matchedTables" in marker:
+        require(marker == confirmed)
+        syncdir()
+        return
+    save(SESSION, confirmed)
+
+
+def drill(name, checksum, tables, passed, run, attempt=None):
+    result = drill_result(name, checksum, tables, passed, run)
+    archive = OUT / ("drill-" + run + ".json")
+    created = not part_exists(archive)
+    if attempt is not None:
+        marker = for_attempt(name, checksum, run, attempt)
+        result["attempt"] = attempt
+    elif not created:
+        # Legacy retry may restore the pointer but never confirms the journal.
+        existing = verified_run(run)
+        if "attempt" in existing:
+            result["attempt"] = existing["attempt"]
+    runs = drill_ids() | {run}
     latest = max(runs)
     target = OUT / "offhost-drill.json"
     info = summary_info(target)
@@ -538,6 +617,9 @@ def drill(name, checksum, tables, passed, run):
             require(candidate == run)
         if candidate[:16] == latest[:16]:
             require(candidate == latest)
+    if attempt is not None and "runId" not in marker:
+        require(created and latest == run)
+        save(SESSION, dict(marker, runId=run))
     if created:
         save(archive, dict(result, drillReceivedAt=iso()))
     record = verified_run(run)
@@ -588,16 +670,24 @@ def serve(command):
                 require(lines)
                 sys.stderr.write("OFFHOST_LIST_INCOMPLETE\n")
             # An authenticated time sample for the Mac deletion guard. Keep
-            # list stdout and the four forced commands byte-compatible.
+            # list stdout byte-compatible.
             sys.stderr.write(f"OFFHOST_UTC {int(time.time())}\n")
             response = "".join(lines)
         elif len(tokens) == 3 and tokens[0] == "ack":
             stage("ACK")
             acknowledge(*tokens[1:])
             response = "OK\n"
-        elif len(tokens) == 6 and tokens[0] == "ack-drill":
+        elif len(tokens) == 5 and tokens[0] == "begin-drill":
+            stage("DRILL_BEGIN")
+            begin_drill(*tokens[1:])
+            response = "OK\n"
+        elif len(tokens) in (6, 7) and tokens[0] == "ack-drill":
             stage("DRILL_RECEIPT")
             drill(*tokens[1:])
+            response = "OK\n"
+        elif len(tokens) == 8 and tokens[0] == "confirm-drill":
+            stage("DRILL_CONFIRM")
+            confirm_drill(*tokens[1:])
             response = "OK\n"
         else:
             raise ValueError()

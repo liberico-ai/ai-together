@@ -122,9 +122,24 @@ def finish(fd, intent, state, expected):
     target = ROOT / ("drill-sender." + digest(intent) + "." + state)
     if exists(target):
         sys.exit("DRILL_LOG_UNSAFE")
-    # Same-directory rename is the commit point. If lost on a crash the
-    # previously synced pending file returns and the next run stops safely.
-    os.rename(PENDING, target)
+    if state == "reconciled":
+        # A crash during publication can leave both files. Preserve both,
+        # but never keep an interrupted proof eligible for confirmation.
+        proof = target.with_suffix(".committed")
+        if exists(proof):
+            if client["read"](proof, 2048) != intent:
+                sys.exit("DRILL_LOG_MISMATCH")
+            client["exclusive_move"](proof, target.with_suffix(".interrupted"))
+        os.rename(PENDING, target)
+        return
+    # Keep the durable veto until the proof itself has reached disk.
+    with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+        staged = Path(scratch) / "proof"
+        client["write"](staged, intent)
+        client["exclusive_move"](staged, target)
+    if client["read"](target, 2048) != intent:
+        sys.exit("DRILL_LOG_MISMATCH")
+    PENDING.unlink()
 
 
 def reconcile(fd, intent_sha, log_sha):
@@ -160,6 +175,15 @@ def require_previous_proof(prior):
         sys.exit("DRILL_LOG_MISMATCH")
 
 
+def notify(config, command, error):
+    try:
+        if client["request"](config, command) == b"OK\n":
+            return
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    sys.exit(error)
+
+
 def run(fd, name, sha):
     if exists(PENDING):
         sys.exit("DRILL_LOG_PENDING")
@@ -169,7 +193,10 @@ def run(fd, name, sha):
     prior = history(fd)
     require_previous_proof(prior)
     before = receipts()
-    intent = json.dumps(dict(nonce=secrets.token_hex(16), parentPid=os.getpid(), priorBytes=len(prior),
+    config = client["operator_config"]()
+    start = time.time_ns() // 1000
+    intent = json.dumps(dict(nonce=secrets.token_hex(16), startedUs=start,
+                             parentPid=os.getpid(), priorBytes=len(prior),
                              priorSha256=digest(prior), name=name, expectedSha256=sha)).encode()
     # Persist the veto first. Never depend on another write to record an I/O error.
     with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
@@ -179,7 +206,7 @@ def run(fd, name, sha):
     with client["checked"](PENDING, 2048) as marker:
         if marker.read() != intent:
             sys.exit("DRILL_LOG_IO")
-        start = time.time_ns() // 1000
+        notify(config, f"begin-drill {name} {sha} {start} {digest(intent)}", "DRILL_BEGIN_UNVERIFIED")
         # Keep the lock until the worker exits even if the parent is interrupted.
         result = subprocess.run(["/bin/bash", MAC / "offhost-drill.sh", name],
                                 stdin=marker, stdout=subprocess.PIPE, pass_fds=(fd,))
@@ -198,6 +225,17 @@ def run(fd, name, sha):
     print("DRILL_LOGGED", line.decode().strip())
     if not ready:
         sys.exit("DRILL_STOP")
+    # The worker's ACK is provisional. Only this path can confirm a journaled run.
+    # Do not let a pending name reappear after a power loss following confirmation.
+    try:
+        client["sync"](ROOT)
+    except OSError:
+        sys.exit("DRILL_CONFIRM_UNVERIFIED")
+    journal_sha = digest(prior + line)
+    notify(config, f"confirm-drill {name} {sha} {entry['matchedTables']} {entry['runId']} "
+                   f"{entry['attempt']} {journal_sha} CLEAR",
+           "DRILL_CONFIRM_UNVERIFIED")
+    print("DRILL_CONFIRMED", entry["runId"], journal_sha)
     print("READY_FOR_STEP_5", entry["attempt"])
     print("DRILL_OK")
 

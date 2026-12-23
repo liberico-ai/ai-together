@@ -25,9 +25,14 @@ export function evaluateOffhost(input:unknown,now:number):OffhostView {
   if (!valid(r.dumpAt) || !valid(r.receivedAt) || r.shaMatch!==true ||
       Date.parse(r.receivedAt)<Date.parse(r.dumpAt)) return bad;
   const dumpAt=r.dumpAt, until=Date.parse(dumpAt)+26*3600000;
+  const pending={...waiting,dumpAt,expiresAt:until,label:'Chờ xác nhận từ bên gửi'};
+  if (r.drillAt===undefined && r.drillPass===undefined && r.senderConfirmed===false)
+    return expireOffhost(pending,now);
   if (r.drillAt===undefined && r.drillPass===undefined)
     return expireOffhost({...waiting,dumpAt,expiresAt:until},now);
   if (!valid(r.drillAt) || r.drillPass!==true) return bad;
+  // Pre-upgrade observations lack the final signal.
+  if (r.senderConfirmed!==true) return expireOffhost(pending,now);
   return expireOffhost({dumpAt,drillAt:r.drillAt,status:'ok',label:'Đã nhận · Diễn tập '+policy.matchedTables+' bảng',
     expiresAt:Math.min(until,Date.parse(r.drillAt)+35*86400000)},now);
 }
