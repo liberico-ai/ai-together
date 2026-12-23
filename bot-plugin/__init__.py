@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 PLUGIN_NAME = "libetech-ai-os-bridge"
 PROFILE_NAME = "libetech"
 PLUGIN_RUNTIME_FILE = "plugin-runtime.json"
@@ -1151,9 +1151,110 @@ def _reminder_value(template, name, value):
         return value if TEMPLATE_PARAMS["ref"].fullmatch(value) else None
     return None
 
+_PM_ACTIONS = {
+    "owner": "BoM đối chiếu người nhận và mốc mới, đổi người cần phiếu 3/3",
+    "blocked": "BoM gỡ vướng và hẹn mốc kiểm lại",
+    "card": "Tìm đúng thẻ LBROS và gắn mã một lần",
+    "technical": "Kiểm kỹ thuật phiên bản đã trình",
+    "output": "Kiểm đầu ra đúng phiên bản đã đạt kỹ thuật",
+    "authority": "Rà thẩm quyền và người kiểm độc lập",
+    "evidence": "Đối chiếu bằng chứng cho việc nguồn báo xong",
+    "classify": "Xác định nơi nghiệm thu trước khi chốt mốc",
+    "late": "Báo phương án bù tiến độ và mốc mới cho BoM",
+    "today": "Kiểm kết quả đến hạn hôm nay",
+    "missing": "Chốt mốc tiếp theo hoặc lý do chưa có hạn với BoM",
+    "follow": "Xem lại lý do chưa có hạn",
+    "stale": "Đối chiếu bước tiếp theo với người thực hiện",
+    "returned": "Bổ sung hồ sơ bị trả lại",
+    "access": "BoM kiểm quyền dự án và liên kết Telegram",
+}
+
+
+def _pm_render(params):
+    invalid = ValueError("TEMPLATE_PARAMS_INVALID")
+    if (not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values())
+            or params.get("bu") not in ("LBRC", "XECA", "IBS HI")
+            or set(params) - {"bu", "date", "stats", "idleDays", "watch", "more"} - set(_PM_ACTIONS)
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", params.get("date", ""))):
+        raise invalid
+    try:
+        date = datetime.strptime(params["date"], "%Y-%m-%d").strftime("%d/%m/%Y")
+    except ValueError:
+        raise invalid from None
+    lines = [f"AiTogether · {params['bu']} · {date}"]
+    size = {"LBRC": 21, "XECA": 8, "IBS HI": 19}[params["bu"]]
+    if "stats" in params:
+        if not re.fullmatch(r"(?:[0-9]{1,2},){10}[0-9]{1,2}", params["stats"]):
+            raise invalid
+        stats = list(map(int, params["stats"].split(",")))
+        if stats[0] != size or max(stats) > size:
+            raise invalid
+        total, done, late, today, missing, cards, blocked, evidence, review, linked, stale = stats
+        lines += [f"BoM · {total} việc · {done} đủ hai chữ ký · {linked} theo LBROS.",
+                  f"{late} quá hạn · {today} đến hạn hôm nay · {blocked} vướng · {stale} lâu chưa cập nhật theo mốc 5 ngày làm việc.",
+                  f"{missing} thiếu hạn · {cards} chờ mã thẻ. Các nhóm có thể trùng nhau.",
+                  f"{evidence} cần bằng chứng · {review} chờ ký."]
+    seen = set()
+    for action, label in _PM_ACTIONS.items():
+        if action not in params:
+            continue
+        if not re.fullmatch(r"[1-9][0-9]{0,3}(?:,[1-9][0-9]{0,3}){0,20}", params[action]):
+            raise invalid
+        ids = params[action].split(",")
+        if seen.intersection(ids) or len(ids) != len(set(ids)):
+            raise invalid
+        seen.update(ids)
+        lines.append(f"• STT {', '.join(ids)} · {label}.")
+    if "idleDays" in params:
+        ages = params["idleDays"].split(",")
+        if ("stats" not in params or len(ages) > size or
+                not all(re.fullmatch(r"[1-9]\d{0,3}=[1-9]\d{0,6}", x, re.ASCII) for x in ages) or
+                len({x.split("=")[0] for x in ages}) != len(ages)):
+            raise invalid
+        lines.append("Chưa đổi phiên bản · STT " + ", ".join(x.replace("=", " · ") + " ngày" for x in ages))
+    if "watch" in params:
+        entries = params["watch"].split(",")
+        if len(entries) > 24:
+            raise invalid
+        grouped = {"W": [], "R": []}
+        known = set()
+        for entry in entries:
+            if not re.fullmatch(r"[1-9]\d{0,3}:[A-Z][A-Z0-9]{1,9}:[A-Z]{2,8}-\d{1,6}:[WR]:[LTF]:\d{1,7}:[WARM]", entry, re.ASCII):
+                raise invalid
+            project, source, code, side, due, idle, reason = entry.split(":")
+            key = (project, source, code)
+            if (key in known or (side == "R" and reason not in ("R", "M")) or
+                    (side == "W" and reason == "R") or ("stats" not in params and reason != "W")):
+                raise invalid
+            known.add(key)
+            timing = {"L": "quá hẹn", "T": "hôm nay", "F": "chưa đến hẹn"}[due]
+            age = f" · đứng {int(idle)} ngày" if int(idle) else ""
+            flag = {"W": "", "R": "", "M": " · đối chiếu người làm", "A": " · điều phối nhận thay"}[reason]
+            grouped[side].append(f"• {source}/{code} · {timing}{age}{flag}")
+        for side, label in (("W", "Chờ người làm"), ("R", "Chờ bên giao trả lời")):
+            if grouped[side]:
+                lines.extend([label, *grouped[side]])
+    if "more" in params:
+        if "watch" not in params or not re.fullmatch(r"[1-9][0-9]{0,6}", params["more"]):
+            raise invalid
+        lines.append(f"Còn {params['more']} mã khác. Xem tại AiTogether.")
+    if len(seen) > size or (not seen and "stats" not in params and "watch" not in params):
+        raise invalid
+    bom = {"stats", "technical", "output", "card"}
+    origin = os.environ.get("LIBETECH_PM_WEB_ORIGIN", "")
+    if origin and not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", origin):
+        raise invalid
+    lines.append("Việc nội bộ ghi một lần tại AiTogether. Việc BU chỉ cập nhật trên LBROS.")
+    if origin:
+        lines.append(origin + "/" + ("bom/progress" if bom.intersection(params) else ""))
+    return "\n".join(lines)
+
+
 def render(template, params):
     """Fixed text per template; parameters are references, times, dates and (for reminders) a project name and name lists, each checked by shape. A failed
     attachment picks its sentence by the fixed `attachmentReason`. Other params are ignored."""
+    if template == "pm.digest":
+        return _pm_render(params)
     if not isinstance(template, str) or template not in TEMPLATES:
         raise ValueError("TEMPLATE_UNKNOWN")
     text, names = TEMPLATES[template]
@@ -1349,6 +1450,8 @@ def _deliver(item, send, journal, summary, allowed, reminder_chats=frozenset()):
         if item.get("audience") == "group" and chat_id not in allowed:
             raise ValueError("TARGET_NOT_ALLOWED")
         if isinstance(template, str) and template.startswith("reminder.") and (item.get("audience") != "group" or chat_id not in reminder_chats):
+            raise ValueError("TARGET_NOT_ALLOWED")
+        if template == "pm.digest" and item.get("audience") != "dm":
             raise ValueError("TARGET_NOT_ALLOWED")
         text = render(template, params)
     except ValueError as error:

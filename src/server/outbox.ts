@@ -1,3 +1,4 @@
+import {confirmPm,type PmRun} from './pm-digest';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {Database,Queryable} from './db';
@@ -116,7 +117,7 @@ export class OutboxService {
  /** poolEnabled: the operator configured a pool group, so an empty project list is a tenant-level scope (pool receipts only) and not a missing scope.
   * reminderRoute: why the current server config does not let a reminder of a project go to a group (null = it may). Without it no reminder is handed out.
   * clock: the time the send-time rules of a reminder see; by default the database's own now(). */
- constructor(private intakeDb:Database,private identity:IdentityService,private p:IntakePrincipal,private poolEnabled=false,private reminderRoute?:(chatId:string,projectId:string)=>string|null,private clock?:()=>Date) {}
+ constructor(private intakeDb:Database,private identity:IdentityService,private p:IntakePrincipal,private poolEnabled=false,private reminderRoute?:(chatId:string,projectId:string)=>string|null,private clock?:()=>Date,private pmCheck?:(now:Date)=>Promise<PmRun|null>) {}
  private scope<T>(fn:(tx:Queryable)=>Promise<T>):Promise<T> {
   return this.poolEnabled&&this.p.projectIds.length===0?intakePoolScoped(this.intakeDb,this.p,fn):intakeScoped(this.intakeDb,this.p,fn);
  }
@@ -194,12 +195,17 @@ export class OutboxService {
   if(dms.length) {
    const links=await this.identity.scope(async tx=>(await tx.query<{user_id:string;telegram_id:string}>('SELECT user_id,telegram_id FROM identity.telegram_links WHERE user_id = ANY($1::uuid[])',[dms.map(l=>l.row.recipient_user_id)])).rows);
    const linked=new Set(links.map(l=>l.user_id+':'+l.telegram_id));
-   const gone=dms.filter(l=>!linked.has(l.row.recipient_user_id+':'+l.row.target_chat_id));
+   const now=this.clock?.()??new Date();
+   const pm=dms.some(l=>l.row.template==='pm.digest')&&this.pmCheck
+     ?await this.pmCheck(now).catch(()=>null):null;
+   const gone=dms.filter(({row})=>!linked.has(row.recipient_user_id+':'+row.target_chat_id)||
+     (row.template==='pm.digest'&&(!pm||!confirmPm(pm,row,this.clock?.()??new Date()))));
    if(gone.length) {
     counts=await this.scope(async tx=>{
      for(const l of gone) {
-      await applyOutboxSignal(tx,l.row,'failed_permanent',ctx,{set:{last_error_code:'RECIPIENT_UNLINKED',lease_token:null,lease_expires_at:null}});
-      await this.audit(tx,l.row,'outbox.dead',requestId,{attemptNo:l.attemptNo,errorCode:'RECIPIENT_UNLINKED'});
+      const errorCode=l.row.template==='pm.digest'?'PM_RECHECK_FAILED':'RECIPIENT_UNLINKED';
+      await applyOutboxSignal(tx,l.row,'failed_permanent',ctx,{set:{last_error_code:errorCode,lease_token:null,lease_expires_at:null}});
+      await this.audit(tx,l.row,'outbox.dead',requestId,{attemptNo:l.attemptNo,errorCode});
      }
      return this.counts(tx);
     });

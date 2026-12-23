@@ -333,6 +333,8 @@ describe('V2-2 & V2-3: migration 033, immutability, rollback, and single-table o
     const nowIso = '2026-12-03T01:00:00.000Z';
     await writeOpsObservations(h.operator, ids.tenant, [healthyBundle(nowIso)[0]]);
 
+    // Exercise 033 with the real successor off, then restore it at the end.
+    await h.exec(await sqlFile('rollback/034_pm_digest.sql'));
     // Refuses while rows exist
     await expect(h.exec(await sqlFile('rollback/033_ops_observations.sql'))).rejects.toThrow(/ops\.observations|history|rows/i);
     await h.exec('ROLLBACK').catch(() => {});
@@ -358,6 +360,7 @@ describe('V2-2 & V2-3: migration 033, immutability, rollback, and single-table o
     // Re-apply forward twice
     await h.exec(await sqlFile('033_ops_observations.sql'));
     await h.exec(await sqlFile('033_ops_observations.sql'));
+    await h.exec(await sqlFile('034_pm_digest.sql'));
     expect((await h.operator.query<{ r: string | null }>("SELECT to_regclass('ops.observations')::text AS r")).rows[0].r).toBe('ops.observations');
   });
 
@@ -1216,6 +1219,8 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
 
       const ownerDb = pooledDatabase(u.toString());
       try {
+        // Otherwise the later-version guard short-circuits the RLS test.
+        await h.exec(await sqlFile('rollback/034_pm_digest.sql'));
         const rbSql = await sqlFile('rollback/033_ops_observations.sql');
         await expect(ownerDb.query(rbSql)).rejects.toThrow(/row-level security|history|rows/i);
         // Table and both rows MUST remain completely intact!
@@ -1233,6 +1238,7 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
         if (!tableExists) {
           await h.exec(await sqlFile('033_ops_observations.sql'));
         }
+        await h.exec(await sqlFile('034_pm_digest.sql'));
       }
     });
   });
@@ -1248,8 +1254,13 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
   });
 
   afterAll(async () => {
-    await h.close();
-    await rm(tmpDir, { recursive: true, force: true });
+    try {
+      // G1 writes synthetic observations. The next suite can test rollback 033 before its own reset.
+      if (h.native) await h.reset();
+    } finally {
+      await h.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 
   beforeEach(async () => {
@@ -2217,7 +2228,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
     expect(dup.ev.isGreen).toBe(false);
   });
 
-  test('V3 fake-server end-to-end on PG16: real bot-plugin 0.3.7 register(ctx) + --once + Hermes gateway_state.json -> GREEN; every failure case (incl. S1/S2) -> NOT green', async () => {
+  test('V3 fake-server end-to-end on PG16: real bot-plugin 0.3.8 register(ctx) + --once + Hermes gateway_state.json -> GREEN; every failure case (incl. S1/S2) -> NOT green', async () => {
     const { buildOpsCollectorConfigFromEnv, collectOpsObservations, writeOpsObservations } = await import('../src/server/ops-observer');
     const { OpsStatusService } = await import('../src/server/ops-status');
 
@@ -2257,7 +2268,7 @@ describe('V2 Round 3: F1, F2, F4, F5 final hardening', () => {
       return JSON.parse(stdout.trim());
     };
 
-    // 1) Execute real bot-plugin 0.3.7 register(ctx) -> writes atomic 0600 plugin-runtime.json
+    // 1) Execute real bot-plugin 0.3.8 register(ctx) -> writes atomic 0600 plugin-runtime.json
     const regInfo = runPy(`
 import importlib.util, json, os, sys
 from pathlib import Path
@@ -2271,12 +2282,12 @@ with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(sys.modules, {'herm
     bridge.register(ctx)
 print(json.dumps({'pid': os.getpid(), 'startTime': bridge._process_start_time(), 'version': bridge.VERSION}))
 `) as { pid: number; startTime: number | null; version: string };
-    expect(regInfo.version).toBe('0.3.7');
+    expect(regInfo.version).toBe('0.3.8');
     const pluginRuntimePath = path.join(runtimeDir, 'plugin-runtime.json');
     const pluginReceiptStat = await stat(pluginRuntimePath);
     expect(pluginReceiptStat.mode & 0o777).toBe(0o600);
 
-    // 2) Execute real bot-plugin 0.3.7 outbox_worker_once (--once) -> writes atomic 0600 outbox-status.json, NEVER touches plugin-runtime.json
+    // 2) Execute real bot-plugin 0.3.8 outbox_worker_once (--once) -> writes atomic 0600 outbox-status.json, NEVER touches plugin-runtime.json
     const pluginBeforeOnce = await readFile(pluginRuntimePath, 'utf8');
     const onceOk = runPy(`
 import importlib.util, json, os
@@ -2317,7 +2328,7 @@ print(json.dumps(summary))
       remTimerState?: { loadState: string; activeState: string; subState: string; unitFileState: string };
     }) => {
       const cfg = buildOpsCollectorConfigFromEnv({
-        OPS_EXPECTED_PLUGIN_VERSION: '0.3.7',
+        OPS_EXPECTED_PLUGIN_VERSION: '0.3.8',
         OPS_EXPECTED_PROFILES: '20',
         OPS_REMINDERS_EXPECTED: 'disabled',
         OPS_HERMES_GATEWAY_STATE_FILE: hermesStatePath,
@@ -2361,7 +2372,7 @@ print(json.dumps(summary))
     expect(greenSnap.gateway.effectiveStatus).toBe('ok');
     expect(greenSnap.gateway.connectedProfiles).toBe(20);
     expect(greenSnap.plugins.effectiveStatus).toBe('ok');
-    expect(greenSnap.plugins.profiles[0].loadedVersion).toBe('0.3.7');
+    expect(greenSnap.plugins.profiles[0].loadedVersion).toBe('0.3.8');
     expect(greenSnap.plugins.profiles[0].verificationMethod).toBe('runtime_receipt');
     expect(greenSnap.outbox.effectiveStatus).toBe('ok');
     expect(greenSnap.reminders.effectiveStatus).toBe('disabled');
@@ -2451,7 +2462,7 @@ with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERME
     print(json.dumps(bridge.outbox_worker_once(home)))
 `);
 
-    // Negative 7 (S1 / Codex P1-1): Silent old 0.3.2 copy dropped into bundled scan dir while plugin-runtime.json ONLY claims 0.3.7 (duplicateDetected=false) -> NOT green!
+    // Negative 7 (S1 / Codex P1-1): Silent old 0.3.2 copy dropped into bundled scan dir while plugin-runtime.json ONLY claims 0.3.8 (duplicateDetected=false) -> NOT green!
     const stray032Dir = path.join(bundledPluginsDir, 'libetech-ai-os-bridge-0.3.2');
     await mkdir(stray032Dir, { recursive: true });
     await writeFile(path.join(stray032Dir, 'plugin.yaml'), 'name: libetech-ai-os-bridge\nversion: "0.3.2"\n', 'utf8');
@@ -2462,7 +2473,7 @@ with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(os.environ, {'HERME
     expect(silentDupSnap.plugins.profiles[0].duplicateDetected).toBe(true);
     await rm(stray032Dir, { recursive: true, force: true });
 
-    // Negative 8: Duplicate plugin copy (0.3.2 alongside 0.3.7) in same PID -> NOT green (warn, duplicateDetected: true)
+    // Negative 8: Duplicate plugin copy (0.3.2 alongside 0.3.8) in same PID -> NOT green (warn, duplicateDetected: true)
     runPy(`
 import importlib.util, json, os
 from pathlib import Path

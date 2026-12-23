@@ -60,7 +60,7 @@ export function BomWorkspace({works,people,viewerId}:{works:{id:string;code:stri
     {[...new Set([...(view?.recipients??[]),...(include?[include]:[])])].map(id=><option value={id} key={id}>{name(id)}</option>)}
   </>;
 
-  return <main className="team-page"><a href="/">← Không gian làm việc</a><h1>Phân công BoM Tech</h1>
+  return <main className="team-page"><a href="/">← Không gian làm việc</a><h1>Phân công BoM Tech</h1><a href="/bom/progress">Tiến độ và nghiệm thu BoM →</a>
     <p>Ba thành viên xác nhận trên cùng một phiếu. Phân công mới có hiệu lực trong AI OS khi đủ 3/3.</p>
     {works.length>0?<label>Đầu việc<select disabled={busy} onChange={event=>void select(event.target.value)}>
       <option value="">Chọn việc…</option>

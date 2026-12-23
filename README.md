@@ -1,6 +1,6 @@
 # AI Together · LibeTech AI OS
 
-**AI Together gồm web LibeTech AI OS, bot `libetech` và bảng việc Team Tech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. Phát triển trên `libetech-ai-os`. Nhánh `main` giữ ứng dụng lab cũ.
+**AI Together gồm web LibeTech AI OS, bot `libetech` và bảng việc Team Tech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c8`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. Phát triển trên `libetech-ai-os`. Nhánh `main` giữ ứng dụng lab cũ.
 
 - [Sổ yêu cầu và thiết kế](docs/SO-YEU-CAU-THIET-KE.md) — tìm yêu cầu theo mã, kênh nhận việc, nguồn quyết định, quyền và câu mở. [Nhật ký quyết định](docs/SO-YEU-CAU-THIET-KE.md#quyet-dinh) phân biệt PR ghi quyết định, PR thực hiện và hồ sơ sau merge.
 - [Tra quyết định từ kế hoạch cũ](docs/plans/README.md) — đối chiếu theo chủ đề, mã OQ và ngày quyết định khi số dòng hoặc vị trí trong sổ đã thay đổi.
@@ -9,13 +9,13 @@
 
 ## Đọc đúng trạng thái
 
-Bản P2 `7ce317c` đang chạy chưa có trên nhánh `libetech-ai-os` tại `103955ec` (migration 033, cầu nối 0.3.7). Cần PR đồng bộ trước khi dùng nhánh để dựng lại bản đang chạy. Xem [M02](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
+PR đồng bộ đợt 1 lấy `7cefa986` trên `libetech-ai-os` làm gốc, đưa P2 `7ce317c8` và bản vá P3 vào hai commit riêng. Chỉ đóng M02 khi PR được gộp. Xem [M02](docs/SO-YEU-CAU-THIET-KE.md#cau-mo).
 
 | Mốc giờ Việt Nam | Bằng chứng | Giới hạn |
 |---|---|---|
 | 09/12/2026, 20:30 | Biên bản nghiệm thu 0.9.8 ghi đủ 5/5 mục. Cầu nối 0.3.7 tại thời điểm đó. | DELIVERY-028 mô tả gói trước triển khai. Runbook 1.13 có sau nghiệm thu. |
-| 18/12, 23:17 và 23:46 | Biên bản P2 ghi phần bổ sung PM, lịch nhắc riêng và cầu nối 0.3.8 ở cả đường gửi lẫn đường nhận. | Còn thiếu PR đồng bộ về nhánh sản phẩm. |
-| 19/12, 00:35 | Biên nhận kiểm bản nạp theo tiến trình xác nhận kết nối. | Chờ kết quả giao tin ngày 21/12. Sao lưu ngoài máy vẫn tắt. |
+| 18/12, 23:17 và 23:46 | Biên bản P2 ghi phần bổ sung PM, lịch nhắc riêng và cầu nối 0.3.8 ở cả đường gửi lẫn đường nhận. | PR đồng bộ đợt 1 đang chờ kiểm. |
+| 19/12, 00:35 | Biên nhận kiểm bản nạp theo tiến trình xác nhận kết nối. | Lượt 08:30 ngày 21/12 có 5/5 biên nhận `delivered` tới 3 người trước 08:45. Kết quả xác nhận kênh đã nhận tin. Sao lưu ngoài máy vẫn tắt. |
 
 ## Làm việc với hệ thống
 

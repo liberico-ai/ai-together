@@ -1859,11 +1859,11 @@ class PoolChatTests(unittest.TestCase):
 
 
 class V3TelemetryReceiptTests(unittest.TestCase):
-    def test_n2_version_is_037_in_manifest_and_module(self):
-        self.assertEqual(bridge.VERSION,'0.3.7')
+    def test_n2_version_is_038_in_manifest_and_module(self):
+        self.assertEqual(bridge.VERSION,'0.3.8')
         manifest=(Path(__file__).parents[1]/'bot-plugin/plugin.yaml').read_text(encoding='utf-8')
         self.assertRegex(manifest,r'(?m)^name:\s*libetech-ai-os-bridge\s*$')
-        self.assertRegex(manifest,r'(?m)^version:\s*"0\.3\.7"\s*$')
+        self.assertRegex(manifest,r'(?m)^version:\s*"0\.3\.8"\s*$')
 
     def test_n2_register_writes_0600_pid_bound_runtime_receipt_and_probe_is_side_effect_free(self):
         with tempfile.TemporaryDirectory() as probe_dir:
@@ -1885,7 +1885,7 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             entry=data['profiles'][0]
             self.assertEqual(entry['profile'],'libetech')
             self.assertEqual(entry['pluginName'],'libetech-ai-os-bridge')
-            self.assertEqual(entry['loadedVersion'],'0.3.7')
+            self.assertEqual(entry['loadedVersion'],'0.3.8')
             self.assertEqual(entry['loadedPath'],str((Path(__file__).parents[1]/'bot-plugin').resolve()))
             self.assertEqual(entry['verificationMethod'],'runtime_receipt')
             self.assertFalse(entry['duplicateDetected'])
@@ -1931,7 +1931,7 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             receipt_path=home/'runtime/libetech-ai-os/plugin-runtime.json'
             data=json.loads(receipt_path.read_text(encoding='utf-8'))
             self.assertEqual(len(data['profiles']),2)
-            self.assertEqual({p['loadedVersion'] for p in data['profiles']},{'0.3.2','0.3.7'})
+            self.assertEqual({p['loadedVersion'] for p in data['profiles']},{'0.3.2','0.3.8'})
             self.assertTrue(all(p['duplicateDetected'] is True for p in data['profiles']))
             self.assertTrue(all(p['gatewayPid']==os.getpid() for p in data['profiles']))
 
@@ -1941,7 +1941,7 @@ class V3TelemetryReceiptTests(unittest.TestCase):
                 register_with(home)
             fresh=json.loads(receipt_path.read_text(encoding='utf-8'))
             self.assertEqual(len(fresh['profiles']),1)
-            self.assertEqual(fresh['profiles'][0]['loadedVersion'],'0.3.7')
+            self.assertEqual(fresh['profiles'][0]['loadedVersion'],'0.3.8')
             self.assertEqual(fresh['profiles'][0]['gatewayPid'],new_pid)
             self.assertFalse(fresh['profiles'][0]['duplicateDetected'])
 
@@ -2079,7 +2079,7 @@ class V3TelemetryReceiptTests(unittest.TestCase):
         old_mod.INTAKE_PATH=bridge.INTAKE_PATH
         old_mod.register=lambda _ctx:None
 
-        # Case A: old 0.3.2 already loaded in sys.modules BEFORE 0.3.7 register(ctx) -> caught at register()!
+        # Case A: old 0.3.2 already loaded in sys.modules BEFORE 0.3.8 register(ctx) -> caught at register()!
         with profile_home(**HOOK_ON) as home,patch.dict(sys.modules,{'hermes_plugin_old_032':old_mod}):
             registered,_=register_with(home,register_hook=True)
             self.assertEqual(len(registered),7)
@@ -2087,7 +2087,7 @@ class V3TelemetryReceiptTests(unittest.TestCase):
             self.assertTrue(all(p['duplicateDetected'] is True for p in receipt['profiles']))
             self.assertIn('0.3.2',{p['loadedVersion'] for p in receipt['profiles']})
 
-        # Case B: old 0.3.2 loaded AFTER 0.3.7 register(ctx) -> caught on handler OR hook invocation!
+        # Case B: old 0.3.2 loaded AFTER 0.3.8 register(ctx) -> caught on handler OR hook invocation!
         with profile_home(**HOOK_ON) as home:
             registered,hooks=register_with(home,register_hook=True)
             receipt_path=home/'runtime/libetech-ai-os/plugin-runtime.json'

@@ -1,0 +1,14 @@
+[Unit]
+Description=AiTogether private PM digest via existing outbox
+After=network-online.target libetech-ai-os.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/libetech-ai-os/app
+EnvironmentFile=%h/.local/share/libetech-ai-os/config/pm.env
+ExecStart=%h/.local/share/libetech-ai-os/node/bin/node --import tsx scripts/pm-digest.ts --queue
+TimeoutStartSec=55
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077

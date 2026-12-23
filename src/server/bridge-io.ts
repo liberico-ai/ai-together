@@ -1,3 +1,5 @@
+import {currentPm} from './pm-digest';
+import {database} from './db';
 import type {Database,Queryable} from './db';
 import type {IdentityService} from './identity';
 import {intakeProjectIds,reminderRoute,type BridgeConfig} from './bridge-config';
@@ -26,6 +28,7 @@ export async function handleBridgeIo(request:Request,parts:string[],deps:IoDeps)
  const i=deps.config.intake;
  const projectIds=intakeProjectIds(deps.config)??[];
  // a queued reminder is checked against this config again before it is handed out
- const outbox=new OutboxService(deps.intakeDb,deps.identity,{id:i.principalId,tenantId:deps.tenantId,projectIds},Boolean(i.poolChats?.length),(chat,project)=>reminderRoute(deps.config,chat,project));
+ const outbox=new OutboxService(deps.intakeDb,deps.identity,{id:i.principalId,tenantId:deps.tenantId,projectIds},Boolean(i.poolChats?.length),(chat,project)=>reminderRoute(deps.config,chat,project),
+   undefined,async now=>currentPm(await database(),deps.identity,now));
  return route==='/api/bridge/outbox/pull'?outbox.pull(JSON.parse(raw)):outbox.report(JSON.parse(raw));
 }

@@ -1,8 +1,8 @@
 # Sổ yêu cầu và thiết kế AI Together
 
-**AI Together là hệ vận hành, quản lý và sản xuất của LibeTech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. Mã đang chạy chưa có trên nhánh `libetech-ai-os` tại `103955ec` (migration 033, cầu nối 0.3.7). Xem M02. Chưa có biên nhận giao tin theo lịch. Sao lưu ngoài máy chưa bật.
+**AI Together là hệ vận hành, quản lý và sản xuất của LibeTech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c8`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. PR đồng bộ đợt 1 lấy `7cefa986` trên `libetech-ai-os` làm gốc, đưa P2 `7ce317c8` và bản vá P3 vào hai commit riêng. Chỉ đóng M02 khi PR được gộp. Lượt 21/12 có biên nhận giao theo M04. Sao lưu ngoài máy chưa bật.
 
-Version **0.1** · lần sửa 4 · 19/12/2026 · giờ Việt Nam · mốc mã nguồn `103955ec` trên `libetech-ai-os`.
+Version **0.1** · lần sửa 5 · 23/12/2026 · giờ Việt Nam · mốc mã nguồn `7cefa986` trên `libetech-ai-os`.
 
 **Giữ sổ** — Cowork. **Quyết định** — Chairman. **Biên soạn** — Codex. Bản công khai chỉ ghi mã tham chiếu và tóm tắt. Dẫn chứng chi tiết nằm trong hồ sơ nội bộ.
 
@@ -53,7 +53,7 @@ Các mã SPEC, ADR, DELIVERY, DEPLOY và OQ chỉ hồ sơ tương ứng. Nguồ
 | CV-03 | Phân biệt mã việc chính với mã tham chiếu khi tách dòng và khi nhập lại. | DELIVERY-027, biên nhận 0.9.2 | đã chạy | Bản vá 0.9.2, đóng gói 0.9.7 |
 | CV-04 | Cung cấp luồng xác nhận tiến độ và nghiệm thu hai bước cho bảng Tech, mỗi việc cập nhật một nơi. | QĐ-20261210-01, biên bản tiến độ 18/12, M01 | đã chạy | P1 tháng 12, luồng hai bước |
 | CV-05 | Đối chiếu toàn bộ lô việc Team Tech tháng 12 theo miền báo cáo, xác định việc chậm, thiếu hạn hoặc thiếu dẫn chiếu. | Biên bản P2 ngày 18/12 | đã chạy | 0.9.8 + 034 |
-| CV-06 | Nhắc riêng đúng người, đối chiếu từng biên nhận giao và đề xuất điều phối, giữ nguyên người được giao. | Biên bản P2 ngày 18/12, M04 | đang làm | P2 tháng 12, 0.3.8 |
+| CV-06 | Nhắc riêng đúng người, đối chiếu từng biên nhận giao và đề xuất điều phối, giữ nguyên người được giao. | Biên bản P2 ngày 18/12, biên nhận 21/12, M04 | đã chạy | P2 tháng 12, 0.3.8 |
 | CV-07 | Truy cùng bằng chứng từ dashboard dự án và nhân sự, giải thích công thức từng kỳ. | SPEC-003, lộ trình gốc | đang làm | 2B |
 | CV-08 | Chốt công thức, phạm vi xem và mục đích trước khi dùng điểm cho KPI hoặc lương. | SPEC-003, lộ trình gốc | chờ quyết | 2B |
 | CV-09 | Xác định phạm vi quản lý sự cố, năng lực đội, chi phí, dịch vụ và bảo trì. | SPEC-008, lộ trình gốc | chờ quyết | PM mở rộng |
@@ -63,7 +63,7 @@ Các mã SPEC, ADR, DELIVERY, DEPLOY và OQ chỉ hồ sơ tương ứng. Nguồ
 | VH-03 | Kiểm đúng bản web qua health, chặn bridge trên đường công khai, giữ bằng chứng khi quay lui. | RUNBOOK-098, PR #76–77 | đã chạy | 0.9.8, §4.6b |
 | VH-04 | Giữ bảy bản cục bộ, tự thử phục hồi, đối chiếu hàm băm, số bảng và cơ sở dữ liệu tạm. | Kiểm phục hồi cục bộ 13/12 | đã chạy | 0.9.8 V4 |
 | VH-05 | Kéo bản V4 ngoài máy qua kênh được phép và xác nhận bằng biên nhận khớp SHA-256. | OQ-72, PR #83 | đã có mã chưa bật | OQ-72 |
-| VH-06 | Hoàn thiện kiểm biên nhận diễn tập trước khi bật sao lưu ngoài máy. | Chairman 18/12 16:44, quyết định tách PR sửa diễn tập trước khi bật | đang làm | sau #83 |
+| VH-06 | Hoàn thiện kiểm biên nhận diễn tập trước khi bật sao lưu ngoài máy. | Chairman 18/12 16:44, quyết định tách PR sửa diễn tập trước khi bật | đã có mã chưa bật | Đã hoàn tất ở PR #90 |
 | VH-07 | Ngừng quy trình cũ gồm mã hóa bằng age và lưu khóa giải mã. | Chairman 18/12 14:11, OQ-72, PR #83 | bỏ | thay #80–81 |
 
 ### Phạm vi đã kiểm
@@ -75,7 +75,7 @@ Các mã SPEC, ADR, DELIVERY, DEPLOY và OQ chỉ hồ sơ tương ứng. Nguồ
 | **CV-02** | Biên nhận trên hệ thống thật xác nhận bước xem trước và hai lô nhập khác nhau. Trên PGlite, lần nhập lại cùng nguồn tạo 0 yêu cầu mới. Chưa có biên nhận nghiệm thu chống trùng khi nhập lại cùng nguồn trên hệ thống thật. |
 | **CV-03** | Bản vá 0.9.2 đã tách mã chính và mã tham chiếu trên hai dòng liên quan. Gói 0.9.7 đưa thay đổi vào mã phát hành. |
 | **CV-04** | Đã mở luồng hai bước. Trạng thái này chỉ xác nhận luồng đã chạy. Phải kiểm chữ ký và bằng chứng cho từng việc. |
-| **CV-05 và CV-06** | Đã đối soát toàn bộ lô tháng 12. Còn chờ kết quả nhắc riêng. Mỗi người chỉ cập nhật tại nguồn của việc. |
+| **CV-05 và CV-06** | Đã đối soát toàn bộ lô tháng 12. Lượt 08:30 ngày 21/12 có 5/5 biên nhận `delivered` tới 3 người trước 08:45. Kết quả xác nhận kênh đã nhận tin. Mỗi người chỉ cập nhật tại nguồn của việc. |
 | **VH-01 và VH-04** | Đã kiểm trước cài ngày 09/12 và phục hồi cục bộ tự chạy ngày 13/12. Phục hồi ngoài máy có tiêu chí riêng tại OQ-72. |
 
 <a id="bot"></a>
@@ -183,16 +183,16 @@ OQ-01–21 đã có hướng ngày 12/11, một số điều kiện còn mở. O
 | OQ-69 | Quy trình nào phục hồi bản trước 033 với gói mới và kiểm lại trigger? | DELIVERY-028 |
 | OQ-70 | Ràng buộc tổ chức và quyền tối thiểu của tài khoản quan sát được kiểm đến đâu ở CSDL? | DELIVERY-028 |
 | OQ-71 | Xác nhận định dạng thời điểm khởi động, chế độ chạy plugin và thứ tự nâng web khi môi trường đổi. | DELIVERY-028 |
-| OQ-72 | Chưa bật. Sửa VH-06, kiểm độc lập và xin duyệt bật riêng. Chỉ đóng sau hai lượt kéo tự động liên tiếp đúng hạn trên hai bản sao khác nhau, từng lượt có ACK khớp SHA-256. Cần một lần diễn tập PostgreSQL 16 có ACK khớp SHA-256, khớp 81 bảng, còn 0 CSDL tạm. Kiểm cả trạng thái xanh và đỏ trên trang vận hành. Codex đối chiếu, Cowork kiểm độc lập, Chairman chốt. | OQ-72, tiêu chí diễn tập, VH-06 |
+| OQ-72 | Chưa bật. VH-06 đã xong ở #90. Giữ tạm dừng tới khi duyệt bật riêng. Chỉ đóng sau hai lượt kéo tự động liên tiếp đúng hạn trên hai bản sao khác nhau, từng lượt có ACK khớp SHA-256. Cần một lần diễn tập PostgreSQL 16 có ACK khớp SHA-256, khớp 81 bảng, còn 0 CSDL tạm. Kiểm cả trạng thái xanh và đỏ trên trang vận hành. Codex đối chiếu, Cowork kiểm độc lập, Chairman chốt. | OQ-72, tiêu chí diễn tập, VH-06 |
 
 ### Những chỗ các nguồn chưa khớp
 
 | Mã | Hai ghi nhận | Cần gì để kết luận |
 |---|---|---|
 | M01 | Chỉ đạo Chairman 18/12 12:23 bỏ vai BoM Tech khỏi các bước duyệt. Hồ sơ tiến độ cùng ngày mô tả xác nhận hai bước. | Chairman cần chốt ai được duyệt tài khoản, giao và chia lại việc. Xác nhận tiến độ, ký kỹ thuật và nghiệm thu đầu ra có nằm trong phạm vi thay đổi không? Giữ lịch sử và kiểm cả ca cho phép lẫn từ chối sau khi chốt. |
-| M02 | Bản P2 `7ce317c` đang chạy chưa có trên nhánh `libetech-ai-os` tại `103955ec` (migration 033, cầu nối 0.3.7). | Đưa bản P2 vào nhánh bằng PR nào? Cần đối chiếu cây nguồn, mã băm, thứ tự migration và biên nhận của cả hai thành phần cầu nối trước khi dựng lại. |
+| M02 | PR đồng bộ đợt 1 lấy `7cefa986` trên `libetech-ai-os` làm gốc, đưa P2 `7ce317c8` và bản vá P3 vào hai commit riêng. Chỉ đóng M02 khi PR được gộp. | Đối chiếu cây phát hành và phần cấu hình riêng, thứ tự migration 001–034 và cầu nối 0.3.8 trước khi dựng lại. |
 | M03 | Quy trình có mô tả tiếp nhận nhóm chung. Quyết định ngày 28/11 giữ tính năng này tắt. | Chốt EV-12, kiểm lại EV-13 và quyết định kênh trước khi đổi cấu hình. |
-| M04 | Lịch nhóm 031 tắt ở mốc 14/12. Lịch PM nhắc riêng 08:30 bật ngày 18/12 theo biên bản P2. | Đối chiếu người nhận và từng biên nhận tự chạy ngày 21/12. Kết nối gateway chưa chứng minh đã giao tin. Không gửi lại thủ công. |
+| M04 | Lịch nhóm 031 tắt ở mốc 14/12. Lịch PM nhắc riêng 08:30 bật ngày 18/12 theo biên bản P2. | Đã đối chiếu. Lượt 08:30 ngày 21/12 có 5/5 biên nhận `delivered` tới 3 người trước 08:45. Kết quả xác nhận kênh đã nhận tin. Chưa xác nhận người đọc. |
 <a id="nguon"></a>
 ## 6. Nguồn và cách duy trì
 
@@ -217,7 +217,7 @@ Bảng ghi phần việc có căn cứ. PR về thiết kế, mã hoặc đóng 
 | **BT-05, Q22** | Claude Code | PR #51 thực hiện Q22. #52 ghi hồ sơ. Lịch 031 tách khỏi lịch nhắc riêng tháng 12. |
 | **CV-01, CV-02, Q19, Q20** | Claude Code | PR #41, #42 và #43 thực hiện Q19. #45 thực hiện Q20. #44 và #46 ghi hồ sơ. Xem phạm vi còn chờ xác nhận ở §4. |
 | **CV-03, Q23** | Claude Code đóng gói, Codex đối chiếu bản vá | PR #53 sửa SQL, #55 sửa báo lỗi migration, #57 sửa nhập và tách mã. #54 và #58 ghi hồ sơ. |
-| **CV-04, CV-05, CV-06, Q29** | Codex triển khai và đối chiếu | Hồ sơ PM tháng 12. Chưa rõ PR đồng bộ P2, xem M02. |
+| **CV-04, CV-05, CV-06, Q29** | Codex triển khai và đối chiếu | Hồ sơ PM tháng 12. Đồng bộ P2 theo M02 trong PR đợt 1. |
 | **CV-07, CV-08, CV-09, CV-10** | Chairman quyết phạm vi, chưa rõ bên triển khai trọn gói | SPEC-003, SPEC-008, SPEC-009. Chưa rõ PR nghiệm thu đầy đủ. |
 | **Q15, Q18** | Claude Code | PR #28, #31 và #32 thực hiện kiểm phục hồi và 023. #38 ghi phê duyệt đo và quyết định Q18. #39 bảo toàn luồng khi phục hồi. |
 | **VH-01, Q25** | Antigravity | PR #59–63 về kiểm trước cài. |
@@ -225,7 +225,7 @@ Bảng ghi phần việc có căn cứ. PR về thiết kế, mã hoặc đóng 
 | **VH-03, Q30, Q31** | Antigravity và Codex | Antigravity chỉnh hướng dẫn ở PR #71–75 và sửa proxy, cổng kiểm ở #76. Codex chỉnh hướng dẫn về mã bản dựng và quay lui ở #77. |
 | **VH-04** | Antigravity viết, Codex đối chiếu | PR #66–67, phục hồi tại chỗ theo biên bản 13/12. |
 | **VH-05, VH-07, Q33, Q35** | Codex | PR #80 và #81 đã gộp, #83 thay đổi phương án. Xem Q33 về các nhánh chưa gộp. Việc bật cần phê duyệt riêng. |
-| **VH-06** | Codex nhận đề, Cowork kiểm | Quyết định 18/12 16:44. Chưa rõ nguồn PR riêng. |
+| **VH-06** | Codex nhận đề, Cowork kiểm | Quyết định 18/12 16:44. PR #90 đã gộp. |
 | **Q27** | Chairman quyết, Cowork giữ sổ | QĐ-20261206-06 về đường nhận yêu cầu. Quyết định nghiệp vụ không cấp quyền triển khai. |
 
 **Giới hạn.** Bản quét bot dùng nội dung làm việc của ba kho. Hai trong ba mẫu có tệp khác commit tham chiếu, đã đối chiếu theo mã băm từng tệp. Chưa có nguồn ký quy chế, biên nhận bật Z4, bằng chứng nạp cổng web mới nhất hoặc PR đồng bộ P2.

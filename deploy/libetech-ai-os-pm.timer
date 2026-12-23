@@ -1,0 +1,10 @@
+# Disabled until routing and actual DM delivery are approved.
+[Unit]
+Description=AiTogether team PM on weekday mornings in Vietnam
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:30:00 Asia/Ho_Chi_Minh
+AccuracySec=30s
+Persistent=no
+Unit=libetech-ai-os-pm.service
+[Install]
+WantedBy=timers.target
