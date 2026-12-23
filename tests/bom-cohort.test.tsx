@@ -69,6 +69,7 @@ test('48 synthetic imports across three scopes, the three priority sets overlap,
     vi.stubGlobal('React',React);
     const render=(items:typeof result)=>renderToStaticMarkup(<ProgressWorkspace initial={items} viewer={actor.id} people={seats}/>);
     expect(render(result)).toContain('STT 44');
+    vi.stubEnv('NEXT_PUBLIC_LBROS_ORIGIN','https://cards.example.test');
     const html=render(result.filter(x=>x.stt===21));
     expect(html).toContain('/tasks/IT-TEST-2026-0036');expect(html).not.toContain('Ghi xác nhận tiến độ');
     expect(render(result)).toContain('BoM nên xem trước');
@@ -136,5 +137,5 @@ test('48 synthetic imports across three scopes, the three priority sets overlap,
     expect(await source()).toBe(before);
     await expect(h.exec(await sql('rollback/034_pm_digest'))).rejects.toThrow(/history/);
     await h.exec('ROLLBACK').catch(()=>{});
-  }finally{vi.unstubAllGlobals();await h.reset();await h.close();}
+  }finally{vi.unstubAllEnvs();vi.unstubAllGlobals();await h.reset();await h.close();}
 });

@@ -1,0 +1,30 @@
+[
+  {
+    "source": "DEMO",
+    "code": "DEMO-001",
+    "worker": "Kỹ sư mẫu",
+    "holder": {
+      "side": "worker",
+      "name": "Kỹ sư mẫu"
+    },
+    "due": "2026-11-10",
+    "moves": 0,
+    "changedOn": "2026-11-07",
+    "sourceUrl": "https://docs.google.com/document/d/fixture-alpha",
+    "stt": null
+  },
+  {
+    "source": "DEMO",
+    "code": "DEMO-002",
+    "worker": "Kỹ sư mẫu",
+    "holder": {
+      "side": "requester",
+      "name": "Điều phối mẫu"
+    },
+    "due": "2026-11-12",
+    "moves": 1,
+    "changedOn": "2026-11-08",
+    "sourceUrl": "https://docs.google.com/document/d/fixture-beta",
+    "stt": null
+  }
+]

@@ -106,7 +106,7 @@ test('project handover preserves all seats and requires a verified pilot before 
     const code=(n:number)=>'TEST'+(500+n);
     const next=aa.filter(n=>n!==17&&n!==23);
     const pilot={previous:A,support:Q,worker:C,pilot:code(17),next:[] as string[]};
-    const cfg=(handover:typeof pilot)=>routesSchema.parse({...routes,'IBS HI':{lead:P,cards:P,projects:[pid],handover}});
+    const cfg=(handover:typeof pilot)=>routesSchema.parse({...routes,'IBS HI':{lead:P,cards:P,projects:[pid],workerDmProjects:[pid],handover}});
     expect(()=>cfg({...pilot,support:P})).toThrow();
     expect(()=>cfg({...pilot,next:[pilot.pilot]})).toThrow();
     const model=(now:Date,handover=pilot)=>planDigests(h.db,identity,now,{plan,routes:cfg(handover)});

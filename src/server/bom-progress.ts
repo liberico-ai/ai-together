@@ -82,7 +82,7 @@ async function currentRows(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string){
   return items;
 }
 
-async function queue(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string):Promise<ProgressItem[]>{
+export async function progressInScope(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string):Promise<ProgressItem[]>{
   const entries=await currentRows(tx,p,plan,id);
   if(!entries.length)return [];
   const records=(await tx.query<RecordRow>(`SELECT id,work_id,actor_id,kind,payload,created_at,
@@ -161,7 +161,7 @@ export class ProgressService {
   async list(p:Principal){
     const plan=await this.plan(p);
     return scoped(this.db,p,async tx=>{
-      const rows=await queue(tx,p,plan);
+      const rows=await progressInScope(tx,p,plan);
       return rows.sort((a,b)=>rankItem(a)-rankItem(b)||a.stt-b.stt);
     });
   }
@@ -170,7 +170,7 @@ export class ProgressService {
     const cmd=decision.parse(input);
     return scoped(this.db,p,async tx=>{
       const work=await workRow(tx,cmd.workId,true);
-      const item=(await queue(tx,p,plan,work.id))[0];
+      const item=(await progressInScope(tx,p,plan,work.id))[0];
       if(!item)deny();
       return deduplicate(tx,p,work.project_id,key,{progress:cmd},async()=>{
         invariant(work.version===cmd.expectedVersion&&cmd.snapshot===item.snapshot,'VERSION_CONFLICT','Dữ liệu đã thay đổi. Tải lại trước khi xác nhận.',409);

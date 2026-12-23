@@ -1,5 +1,6 @@
 'use client';
 
+import {CommitmentPanel} from './pm-commitments';
 import {lbrosCard} from './lbros-card';
 import {useRef,useState,type FormEvent} from 'react';
 import type {ProgressItem,ReviewCommand} from '@/server/bom-progress';
@@ -81,6 +82,10 @@ export function ProgressWorkspace({initial,people,viewer,handover,today=vnParts(
     <p>Chọn BU để rà từng việc. Việc nội bộ cập nhật tại đây. Việc BU nghiệm thu chỉ gắn mã và mở thẻ LBROS.</p>
     <nav aria-label="Chọn BU">{[...new Set(rows.map(r=>r.bu))].map(x=><button key={x} disabled={busy} aria-pressed={bu===x}
       onClick={()=>{setBu(x);setFilter('all');search('');switchTo('');}}>{x}</button>)}</nav>
+    {[...new Set(scoped.map(r=>r.project))].map(project=><section className={css.pm} key={project}>
+      <small>{bu} · {scoped.filter(r=>r.project===project).map(r=>r.code).slice(0,2).join(' · ')}</small>
+      <CommitmentPanel project={project} today={today}/>
+    </section>)}
     <section className={css.pm} aria-label="Điều phối AI PM">
       <small>AiTogether · AI PM · {day(today)} · giờ Việt Nam</small>
       <h2>{bu} · {pm.total} việc trong quyền xem</h2>

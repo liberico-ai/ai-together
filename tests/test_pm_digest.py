@@ -32,3 +32,18 @@ class PrivatePM(unittest.TestCase):
                 bridge.drain_outbox(home, lambda *args: (sent.append(args[0]), 9004)[1], bridge.SendJournal(home))
             self.assertEqual(sent, [SENDER])
             self.assertEqual([r["outcome"] for r in backend.reports[0]], ["failed_permanent", "delivered"])
+
+    def test_idle_and_separate_waiting_sides(self):
+        watch = "1:DEMO:QA-1:W:L:4:M,1:DEMO:QA-2:R:T:0:R,1:DEMO:QA-3:W:F:5:A"
+        text = bridge.render("pm.digest", PARAMS | {"idleDays": "44=6", "watch": watch})
+        self.assertIn("44 · 6 ngày", text)
+        self.assertIn("Chờ người làm", text)
+        self.assertIn("đối chiếu người làm", text)
+        self.assertIn("điều phối nhận thay", text)
+        self.assertIn("Chờ bên giao trả lời\n• DEMO/QA-2 · hôm nay", text)
+        dm = {"bu": "LBRC", "date": PARAMS["date"]}
+        self.assertIn("quá hẹn", bridge.render("pm.digest", dm | {"watch": "1:DEMO:QA-1:W:L:0:W"}))
+        for invalid in ({"watch": watch}, {"idleDays": "1=2"}, {"watch": "1:DEMO:QA-1:R:L:3:W"},
+                        {"watch": "1:DEMO:QA-1:W:L:2:W\n"}, {"more": "3"}):
+            with self.assertRaises(ValueError):
+                bridge.render("pm.digest", dm | invalid)

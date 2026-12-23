@@ -1,3 +1,4 @@
+import {idleThreshold,idleWork,watchProject} from './pm-commitments';
 import {handoverStatus,type HandoverView} from './pm-handover';
 import type {ProgressItem} from './bom-progress';
 import {createHash,randomUUID} from 'node:crypto';
@@ -21,7 +22,8 @@ const transition=z.object({
   pilot:z.string().regex(/^[A-Z0-9-]{3,40}$/),
   next:z.array(z.string().regex(/^[A-Z0-9-]{3,40}$/)).max(18)
 }).strict();
-const transitionRoute=route.extend({handover:transition.optional()}).refine(r=>{
+const transitionRoute=route.extend({handover:transition.optional(),workerDmProjects:z.array(z.uuid()).optional()}).refine(r=>{
+  if(r.workerDmProjects?.some(project=>!r.projects.includes(project)))return false;
   const h=r.handover;
   return !h||(r.projects.length===1&&r.cards===r.lead&&
     new Set([r.lead,h.previous,h.support,h.worker]).size===4&&
@@ -127,6 +129,7 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
       if(rows.length!==expected.length||rows.some(r=>r.bu!==bu||r.projectBu!==bu||!projects.includes(r.project)||
          r.domain!==domains[bu]))throw Error('PM_SCOPE');
       const handover=bu==='IBS HI'?routes[bu].handover:undefined;
+      const allowDm=(project:string)=>bu!=='IBS HI'||routes['IBS HI'].workerDmProjects?.includes(project)===true;
       const contacts=new Map(people);
       let allowed=new Set<string>();
       if(handover){
@@ -147,6 +150,7 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
         const contact=contacts.get(wanted);
         const seatRequired=action==='card'||action==='technical'||action==='output'||!recipient;
         let eligible=!!contact&&(!seatRequired||contact.seats.includes(row.project));
+        if(!seatRequired&&wanted!==lead&&!allowDm(row.project))eligible=false;
         if(handover&&wanted===handover.worker)
           eligible=eligible&&!seatRequired&&row.assignee===wanted&&allowed.has(row.code);
         if(eligible&&!contact!.projects.includes(row.project))
@@ -158,17 +162,55 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
         tasks.set(reason,[...(tasks.get(reason)??[]),row.stt]);
         targets.set(target,tasks);
       }
+      // Aggregate metadata only. A work assignment never changes through this channel.
+      const limit=idleThreshold(),idle=idleWork(rows,day,limit);
+      const watch=new Map<string,string[]>(),versions=new Map<string,string[]>();
+      function add(user:string,line:string,version:string){
+        const entries=watch.get(user)??[],receipts=versions.get(user)??[];
+        entries.push(line);receipts.push(version);
+        watch.set(user,entries);versions.set(user,receipts);
+      }
+      for(const [index,project] of projects.entries()){
+        const current=rows.filter(r=>r.project===project);
+        if(!current.length)continue;
+        const entries=await watchProject(db,p,identity,project,current,day,limit);
+        for(const {x,route:candidate,due,idle:days,reason,requester,alert} of entries){
+          const route=allowDm(project)&&candidate?.id!==handover?.previous&&
+            !(handover&&candidate?.id===handover.worker&&!allowed.size)?candidate:null;
+          const delivery=reason==='W'&&!route?'A':reason;
+          const tag=[index+1,x.source,x.code,requester?'R':'W',due,days,delivery].join(':');
+          const version=hash([project,x.source,x.code,x.version,route?.id,day]);
+          add(lead,tag,version);
+          if(!alert||!route?.linked||route.id===lead)continue;
+          const contact={user_id:route.id,telegram_id:route.linked,projects:[project],seats:[]};
+          if(!(await principal(contact)).projectIds.includes(project))continue;
+          contacts.set(route.id,contact);
+          if(!targets.has(route.id))targets.set(route.id,new Map());
+          add(route.id,tag,version);
+        }
+      }
       const notes:Note[]=[];
       for(const [recipient,tasks] of targets){
         const params:Record<string,string>={bu,date:day};
         if(recipient===lead){
+          if(idle)params.idleDays=idle;
           const n=insights.count;
           params.stats=[insights.total,n('done'),n('late'),n('today'),n('missing'),n('card'),n('blocked'),n('evidence'),n('review'),n('linked'),n('stale')].join(',');
         }
         for(const [reason,stts] of tasks)params[reason]=stts.join(',');
+        const alerts=watch.get(recipient);
+        if(alerts?.length){
+          // Bound the Telegram envelope. Keep all records visible in the scoped web view.
+          alerts.sort((a,b)=>priority(a)-priority(b)||a.localeCompare(b));
+          params.watch=alerts.slice(0,24).join(',');
+          if(alerts.length>24)params.more=String(alerts.length-24);
+        }
         const relevant=recipient===lead?rows:rows.filter(r=>Array.from(tasks.values()).some(x=>x.includes(r.stt)));
         // No source text, URLs, internal ids or evidence in Telegram. The version vector stays in the outbox only as a hash.
-        const revision=hash([relevant.map(r=>[r.id,r.version,r.project,r.domain,r.due,r.sourceDue]).sort(),{...params,date:''}]);
+        const vector=relevant.map(r=>[r.id,r.version,r.project,r.domain,r.due,r.sourceDue]).sort();
+        const revision=params.idleDays||params.watch
+          ?hash([vector,params,versions.get(recipient)])
+          :hash([vector,{...params,date:''}]);
         notes.push({recipient,telegram:contacts.get(recipient)!.telegram_id,bu,params,revision,day});
       }
       result.notes.push(...notes);
@@ -179,6 +221,11 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
     }
   }
   return result;
+}
+
+function priority(tag:string){
+  const [, , , ,due,idle,reason]=tag.split(':');
+  return reason==='M'?0:due==='L'?1:due==='T'?2:idle!=='0'?3:4;
 }
 
 const body=(n:Note)=>({params:n.params,pmRevision:n.revision});

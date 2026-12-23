@@ -1174,7 +1174,7 @@ def _pm_render(params):
     invalid = ValueError("TEMPLATE_PARAMS_INVALID")
     if (not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values())
             or params.get("bu") not in ("LBRC", "XECA", "IBS HI")
-            or set(params) - {"bu", "date", "stats"} - set(_PM_ACTIONS)
+            or set(params) - {"bu", "date", "stats", "idleDays", "watch", "more"} - set(_PM_ACTIONS)
             or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", params.get("date", ""))):
         raise invalid
     try:
@@ -1205,7 +1205,40 @@ def _pm_render(params):
             raise invalid
         seen.update(ids)
         lines.append(f"• STT {', '.join(ids)} · {label}.")
-    if len(seen) > size or (not seen and "stats" not in params):
+    if "idleDays" in params:
+        ages = params["idleDays"].split(",")
+        if ("stats" not in params or len(ages) > size or
+                not all(re.fullmatch(r"[1-9]\d{0,3}=[1-9]\d{0,6}", x, re.ASCII) for x in ages) or
+                len({x.split("=")[0] for x in ages}) != len(ages)):
+            raise invalid
+        lines.append("Chưa đổi phiên bản · STT " + ", ".join(x.replace("=", " · ") + " ngày" for x in ages))
+    if "watch" in params:
+        entries = params["watch"].split(",")
+        if len(entries) > 24:
+            raise invalid
+        grouped = {"W": [], "R": []}
+        known = set()
+        for entry in entries:
+            if not re.fullmatch(r"[1-9]\d{0,3}:[A-Z][A-Z0-9]{1,9}:[A-Z]{2,8}-\d{1,6}:[WR]:[LTF]:\d{1,7}:[WARM]", entry, re.ASCII):
+                raise invalid
+            project, source, code, side, due, idle, reason = entry.split(":")
+            key = (project, source, code)
+            if (key in known or (side == "R" and reason not in ("R", "M")) or
+                    (side == "W" and reason == "R") or ("stats" not in params and reason != "W")):
+                raise invalid
+            known.add(key)
+            timing = {"L": "quá hẹn", "T": "hôm nay", "F": "chưa đến hẹn"}[due]
+            age = f" · đứng {int(idle)} ngày" if int(idle) else ""
+            flag = {"W": "", "R": "", "M": " · đối chiếu người làm", "A": " · điều phối nhận thay"}[reason]
+            grouped[side].append(f"• {source}/{code} · {timing}{age}{flag}")
+        for side, label in (("W", "Chờ người làm"), ("R", "Chờ bên giao trả lời")):
+            if grouped[side]:
+                lines.extend([label, *grouped[side]])
+    if "more" in params:
+        if "watch" not in params or not re.fullmatch(r"[1-9][0-9]{0,6}", params["more"]):
+            raise invalid
+        lines.append(f"Còn {params['more']} mã khác. Xem tại AiTogether.")
+    if len(seen) > size or (not seen and "stats" not in params and "watch" not in params):
         raise invalid
     bom = {"stats", "technical", "output", "card"}
     origin = os.environ.get("LIBETECH_PM_WEB_ORIGIN", "")
