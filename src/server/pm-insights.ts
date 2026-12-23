@@ -22,7 +22,7 @@ export const recommendations = {
 export type Advice = keyof typeof recommendations;
 export type Flag = 'late'|'today'|'missing'|'stale'|'blocked'|'owner'|'evidence'|'review'|'card'|'linked'|'done';
 export type PmRow = Pick<ProgressItem,'id'|'bu'|'stt'|'project'|'version'|'state'|'reported'|'priority'|'assignee'|'ownerCheck'|
-  'sourceDue'|'due'|'handoff'|'external'|'card'|'history'|'reviewers'|'observedAt'|'updatedAt'|'route'>;
+  'transfer'|'sourceDue'|'due'|'handoff'|'external'|'card'|'history'|'reviewers'|'observedAt'|'updatedAt'|'route'>;
 
 function idle(from:string, today:string) {
   // Five completed weekdays without an update. Never count the current day or a weekend.
@@ -56,7 +56,7 @@ export function assess<T extends PmRow>(row:T,today:string){
   }
   if(row.ownerCheck||!row.assignee)flags.add('owner');
   // The snapshot is a baseline. Never let a stale "done" erase a subsequent blocker or return.
-  if(row.reported==='Hoàn thành'&&row.version===1&&!last&&row.state!=='blocked'){
+  if(row.reported==='Hoàn thành'&&(row.version===1||!!row.transfer&&row.state==='planned')&&!last&&row.state!=='blocked'){
     flags.add('evidence');return finish('evidence',null,7);
   }
   if(!due)flags.add('missing');

@@ -1,3 +1,5 @@
+import {handoverStatus,type HandoverView} from './pm-handover';
+import type {ProgressItem} from './bom-progress';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {isDeepStrictEqual} from 'node:util';
@@ -13,7 +15,19 @@ const domains={LBRC:'LIBERICO_BU',XECA:'XECA','IBS HI':'IBS_HI'} as const;
 const sizes={LBRC:21,XECA:8,'IBS HI':19} as const;
 type Bu=keyof typeof domains;
 const route=z.object({lead:z.uuid(),cards:z.uuid(),projects:z.array(z.uuid()).min(1)}).strict();
-export const routesSchema=z.object({LBRC:route,XECA:route,'IBS HI':route}).strict().refine(routes=>{
+// BoM seats and operational roles are independent. The optional pilot extends no project grant.
+const transition=z.object({
+  previous:z.uuid(),support:z.uuid(),worker:z.uuid(),
+  pilot:z.string().regex(/^[A-Z0-9-]{3,40}$/),
+  next:z.array(z.string().regex(/^[A-Z0-9-]{3,40}$/)).max(18)
+}).strict();
+const transitionRoute=route.extend({handover:transition.optional()}).refine(r=>{
+  const h=r.handover;
+  return !h||(r.projects.length===1&&r.cards===r.lead&&
+    new Set([r.lead,h.previous,h.support,h.worker]).size===4&&
+    new Set([h.pilot,...h.next]).size===1+h.next.length);
+});
+export const routesSchema=z.object({LBRC:route,XECA:route,'IBS HI':transitionRoute}).strict().refine(routes=>{
   const ids=Object.values(routes).flatMap(r=>r.projects);
   return ids.length===new Set(ids).size;
 });
@@ -40,6 +54,17 @@ export async function configuration(tenant:string) {
   return {plan,routes:routesSchema.parse(JSON.parse(text))};
 }
 
+// A single project worker can receive only their own actionable rows, never the BoM digest.
+// Keep this contact out of the tenant-wide directory even when they have a second membership.
+async function projectWorker(identity:IdentityService,project:string,user:string){
+  return identity.scope(async tx=>(await tx.query<Contact>(`
+    SELECT u.id user_id,l.telegram_id,ARRAY[m.project_id] projects,ARRAY[]::uuid[] seats
+    FROM identity.users u JOIN identity.telegram_links l ON (l.tenant_id,l.user_id)=(u.tenant_id,u.id)
+    JOIN identity.memberships m ON (m.tenant_id,m.user_id)=(u.tenant_id,u.id)
+    WHERE u.tenant_id=$1 AND u.id=$2 AND m.project_id=$3 AND m.project_role='engineer'
+      AND u.active AND u.password_hash IS NOT NULL`,[identity.tenantId,user,project])).rows[0]);
+}
+
 // Only current roster members and BoM with verified Telegram. Extra membership derived from
 // an assignment is checked below via telegramPrincipal, which resolves live grants just like login.
 async function directory(identity:IdentityService){
@@ -55,6 +80,25 @@ async function directory(identity:IdentityService){
      (EXISTS (SELECT 1 FROM identity.tech_roster r WHERE r.user_id=u.id AND r.tenant_id=u.tenant_id)
       OR EXISTS (SELECT 1 FROM identity.tech_bom b WHERE b.user_id=u.id AND b.tenant_id=u.tenant_id))`,[identity.tenantId])).rows);
   return new Map(rows.map(r=>[r.user_id,r]));
+}
+
+// Project labels are resolved for seats only. Do not serialize private routes or link IDs.
+export async function handoverView(identity:IdentityService,rows:ProgressItem[]):Promise<HandoverView|undefined>{
+  if(!process.env.LIBETECH_PM_ROUTES_FILE||!rows.some(r=>r.bu==='IBS HI'))return;
+  const rt=(await configuration(identity.tenantId)).routes['IBS HI'];
+  const h=rt.handover,project=rt.projects[0];
+  if(!h||!rows.some(r=>r.project===project&&r.domain==='IBS_HI'))return;
+  const {assigned,confirmed,remaining}=handoverStatus(rows,project,h);
+  const user=await identity.scope(async tx=>(await tx.query<{id:string;name:string;eligible:boolean;linked:boolean}>(`
+    SELECT u.id,u.name,m.project_role='engineer' AND u.password_hash IS NOT NULL AS eligible,
+      EXISTS(SELECT 1 FROM identity.telegram_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) linked
+    FROM identity.memberships m JOIN identity.users u ON (m.user_id,m.tenant_id)=(u.id,u.tenant_id)
+    WHERE u.active AND u.tenant_id=$1 AND m.project_id=$2 AND u.id=ANY($3::uuid[])`,
+    [identity.tenantId,project,[rt.lead,h.support,h.worker]])).rows);
+  const label=(id:string)=>user.find(u=>u.id===id)?.name??'Cần kiểm tra quyền';
+  const worker=user.find(u=>u.id===h.worker);
+  return {project,pilot:h.pilot,lead:label(rt.lead),support:label(h.support),worker:label(h.worker),
+    eligible:!!worker?.eligible,linked:!!worker?.linked,assigned,confirmed,remaining};
 }
 
 export async function planDigests(db:Database,identity:IdentityService,now:Date,config:{plan:ReviewPlan;routes:Routes}):Promise<PmRun>{
@@ -82,18 +126,34 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
       if(rows.some(r=>!r.domain))throw Error('PM_DOMAIN_UNCONFIRMED');
       if(rows.length!==expected.length||rows.some(r=>r.bu!==bu||r.projectBu!==bu||!projects.includes(r.project)||
          r.domain!==domains[bu]))throw Error('PM_SCOPE');
+      const handover=bu==='IBS HI'?routes[bu].handover:undefined;
+      const contacts=new Map(people);
+      let allowed=new Set<string>();
+      if(handover){
+        const {worker,support}=handover;
+        if(!people.get(support)?.seats.includes(projects[0]))throw Error('PM_SCOPE');
+        allowed=handoverStatus(rows,projects[0],handover).allowed;
+        contacts.delete(worker);
+        if(allowed.size){
+          const person=await projectWorker(identity,projects[0],worker);
+          if(person&&(await principal(person)).projectIds.includes(projects[0]))contacts.set(worker,person);
+        }
+      }
       const insights=summarize(rows,day);
       const targets=new Map<string,Map<Advice,number[]>>([[lead,new Map()]]);
       for(const {action,recipient,row} of insights.actions){
         const wanted=action==='card'?cards:(recipient??lead);
-        const contact=people.get(wanted);
+        const prior=handover&&wanted===handover.previous;
+        const contact=contacts.get(wanted);
         const seatRequired=action==='card'||action==='technical'||action==='output'||!recipient;
         let eligible=!!contact&&(!seatRequired||contact.seats.includes(row.project));
+        if(handover&&wanted===handover.worker)
+          eligible=eligible&&!seatRequired&&row.assignee===wanted&&allowed.has(row.code);
         if(eligible&&!contact!.projects.includes(row.project))
           eligible=(await principal(contact!)).projectIds.includes(row.project);
-        if(!eligible)result.unreachable++;
-        const target=eligible?wanted:lead;
-        const reason=eligible?action!:'access';
+        if(!eligible&&!prior)result.unreachable++;
+        const target=eligible&&!prior?wanted:lead;
+        const reason=prior?(seatRequired?'authority':'owner'):eligible?action!:'access';
         const tasks=targets.get(target)??new Map<Advice,number[]>();
         tasks.set(reason,[...(tasks.get(reason)??[]),row.stt]);
         targets.set(target,tasks);
@@ -109,7 +169,7 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
         const relevant=recipient===lead?rows:rows.filter(r=>Array.from(tasks.values()).some(x=>x.includes(r.stt)));
         // No source text, URLs, internal ids or evidence in Telegram. The version vector stays in the outbox only as a hash.
         const revision=hash([relevant.map(r=>[r.id,r.version,r.project,r.domain,r.due,r.sourceDue]).sort(),{...params,date:''}]);
-        notes.push({recipient,telegram:people.get(recipient)!.telegram_id,bu,params,revision,day});
+        notes.push({recipient,telegram:contacts.get(recipient)!.telegram_id,bu,params,revision,day});
       }
       result.notes.push(...notes);
     }catch(error){

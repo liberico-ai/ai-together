@@ -55,3 +55,8 @@ test('Weekdays, 08:30–09:29 ICT only; no ambiguous recipient config',()=>{
   const id='15000000-0000-4000-8000-000000000003',duplicate={lead:id,cards:id,projects:[id]};
   expect(routesSchema.safeParse({LBRC:duplicate,XECA:duplicate,'IBS HI':duplicate}).success).toBe(false);
 });
+test('Allocation alone never clears the evidence request for a source-reported completion',()=>{
+  const input={version:2,reported:'Hoàn thành',transfer:{from:'prior',to:'worker',version:2},ownerCheck:true};
+  expect(a(input).action).toBe('evidence');
+  expect(a({...input,state:'blocked',ownerCheck:false}).action).toBe('blocked');
+});

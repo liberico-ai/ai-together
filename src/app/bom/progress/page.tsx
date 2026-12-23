@@ -1,3 +1,4 @@
+import {handoverView} from '@/server/pm-digest';
 import {vnParts} from '@/server/meeting-times';
 import {cookies} from 'next/headers';
 import {redirect} from 'next/navigation';
@@ -17,7 +18,8 @@ export default async function ProgressPage(){
       <p>Cần ghế BoM đang hoạt động của dự án, tài khoản đã ghép Telegram và đúng lô nhập.</p><a href="/bom">Về BoM</a></main>;
     const ids=new Set(rows.flatMap(r=>[r.assignee,...r.reviewers,...r.history.map(h=>h.actor)]));
     const people=(await identity.directory(user)).filter(p=>ids.has(p.id)).map(({id,name})=>({id,name}));
-    return <ProgressWorkspace today={vnParts(new Date()).date} initial={rows} people={people} viewer={user.id}/>;
+    const handover=await handoverView(identity,rows).catch(()=>null);
+    return <ProgressWorkspace handover={handover} today={vnParts(new Date()).date} initial={rows} people={people} viewer={user.id}/>;
   }catch(error){
     if(error instanceof AppError&&error.status===401)redirect('/login');
     return <main className="failure"><h1>Chưa mở được sổ xác nhận</h1>

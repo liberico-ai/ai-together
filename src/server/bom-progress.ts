@@ -36,7 +36,7 @@ export type ReviewCommand=z.infer<typeof decision>;
 type Handoff=Extract<ReviewCommand,{action:'handoff'}>;
 type Assignment={lead_id:string|null;parts:{owner_id:string}[]};
 type Candidate=Work&{stt:string;bu_label:string;project_bu:string;source_row:number;source_ref:string;seat_ids:string[];domain:string|null};
-type RecordRow={id:string;work_id:string;actor_id:string;kind:string;created_at:string;payload:{
+type RecordRow={transfer_version:number|null;id:string;work_id:string;actor_id:string;kind:string;created_at:string;payload:{
   reviewId?:string;revision?:number;card?:string;before?:Assignment;after?:Assignment;
   snapshot?:string;command?:ReviewCommand;version?:number;oldDue?:string|null;from?:State;to?:State;
 }};
@@ -46,6 +46,7 @@ export type ProgressItem={
   due:string|null;sourceDue:string|null;sourceUrl:string;observedAt:string;snapshot:string;reported:string;
   card:string|null;external:boolean;priority:boolean;ownerCheck:boolean;reviewers:string[];
   handoff:(Handoff&{id:string;techOK:boolean;businessOK:boolean})|null;
+  transfer?:{from:string|null;to:string|null;version:number};
   history:Receipt[];receiptCount:number;
   projectBu:string;updatedAt:string;route:PlanEntry['route'];domain:string|null;
 };
@@ -84,7 +85,16 @@ async function currentRows(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string){
 async function queue(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string):Promise<ProgressItem[]>{
   const entries=await currentRows(tx,p,plan,id);
   if(!entries.length)return [];
-  const records=(await tx.query<RecordRow>(`SELECT id,work_id,actor_id,kind,payload,created_at FROM audit_events
+  const records=(await tx.query<RecordRow>(`SELECT id,work_id,actor_id,kind,payload,created_at,
+    CASE WHEN kind='bom_allocation_applied' THEN (
+      SELECT r.work_version FROM bom_receipts r
+      JOIN bom_proposals b ON (b.id,b.tenant_id,b.project_id,b.work_id)=(r.proposal_id,r.tenant_id,r.project_id,r.work_id)
+      WHERE (r.tenant_id,r.project_id,r.work_id)=(e.tenant_id,e.project_id,e.work_id)
+        AND b.id::text=e.payload->>'proposalId' AND b.state='applied'
+        AND b.before_assignment=e.payload->'before' AND b.proposed_assignment=e.payload->'after'
+        AND (SELECT count(DISTINCT v.voter_id) FROM bom_votes v WHERE v.proposal_id=b.id
+          AND v.choice='agree' AND v.voter_id=ANY(b.seat_ids))=3
+    ) END AS transfer_version FROM audit_events e
     WHERE work_id=ANY($1::uuid[]) AND kind=ANY($2::text[]) ORDER BY created_at DESC,id DESC`,
     [entries.map(x=>x.w.id),actions])).rows;
   const eligible=new Map<string,string[]>();
@@ -103,6 +113,8 @@ async function queue(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string):Promis
         if(person){people.add(person.lead_id);for(const part of person.parts)people.add(part.owner_id);}
       }
     }
+    const receipt=hist.find(e=>e.kind==='bom_allocation_applied');
+    const transfer=receipt?.payload;
     const receipts=hist.flatMap(r=>r.payload.command&&r.payload.version?[{
       id:r.id,kind:r.kind,actor:r.actor_id,at:new Date(r.created_at).toISOString(),version:r.payload.version,
       command:r.payload.command,oldDue:r.payload.oldDue
@@ -123,6 +135,7 @@ async function queue(tx:Queryable,p:Principal,plan:ReviewPlan,id?:string):Promis
       reviewers:eligible.get(w.project_id)!.filter(x=>!people.has(x)),
       handoff:h?.payload.command?.action==='handoff'?{...h.payload.command,id:h.id,techOK:accepted('technical'),businessOK:accepted('business')}:null,
       projectBu:w.project_bu,updatedAt:new Date(w.updated_at).toISOString(),route:entry.route,domain:w.domain,
+      ...(receipt?.transfer_version&&transfer?.before&&transfer.after?{transfer:{version:receipt.transfer_version,from:transfer.before.lead_id,to:transfer.after.lead_id}}:{}),
       history:receipts.slice(0,20),receiptCount:receipts.length
     });
   }

@@ -8,8 +8,10 @@ import {assess,recommendations,summarize} from '../server/pm-insights';
 import {api} from './api';
 import css from './bom-progress.module.css';
 
+import type {HandoverView} from '../server/pm-handover';
+
 type Person={id:string;name:string};
-type Props={initial:ProgressItem[];people:Person[];viewer:string;today?:string};
+type Props={handover?:HandoverView|null;initial:ProgressItem[];people:Person[];viewer:string;today?:string};
 const day=(s:string|null)=>s?s.split('-').reverse().join('/'):'Chưa có hạn';
 const time=(s:string)=>new Date(s).toLocaleString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh'});
 const states={planned:'Kế hoạch',doing:'Đang làm',blocked:'Đang vướng',review:'Chờ nghiệm thu',done:'Đã nghiệm thu'};
@@ -43,7 +45,7 @@ function summary(c:ReviewCommand){
   }
 }
 
-export function ProgressWorkspace({initial,people,viewer,today=vnParts(new Date()).date}:Props){
+export function ProgressWorkspace({initial,people,viewer,handover,today=vnParts(new Date()).date}:Props){
   const [rows,setRows]=useState(initial),[bu,setBu]=useState(initial[0]?.bu??'');
   const [filter,setFilter]=useState<keyof typeof tabs>('all'),[q,search]=useState('');
   const [current,select]=useState(initial[0]?.id),[busy,setBusy]=useState(false);
@@ -83,6 +85,17 @@ export function ProgressWorkspace({initial,people,viewer,today=vnParts(new Date(
       <small>AiTogether · AI PM · {day(today)} · giờ Việt Nam</small>
       <h2>{bu} · {pm.total} việc trong quyền xem</h2>
       {scoped.some(r=>!r.domain)&&<p className={css.warn}>Miền báo cáo chưa xác nhận. Đây là danh sách theo BU của lô nhập. Bot đang giữ tin nhắc của BU này.</p>}
+      {bu==='IBS HI'&&handover===null&&<p className={css.warn}>Chưa xác minh được tuyến bàn giao. Kiểm lại cấu hình trước khi chuyển việc.</p>}
+      {bu==='IBS HI'&&handover&&scoped.some(r=>r.project===handover.project&&r.domain==='IBS_HI'&&r.code===handover.pilot)&&
+        <section aria-label="Bàn giao dự án" className={css.info}>
+          <strong>{handover.lead} điều phối và nhận báo cáo · {handover.support} hỗ trợ {handover.worker}</strong>
+          <p>{handover.pilot} · {!handover.assigned?'Chờ phiếu được duyệt 3/3':handover.confirmed?
+            'Đã chuyển và xác nhận người làm. Đối chiếu từng việc tiếp theo.':'Đã chuyển 3/3. Chờ chốt người làm và mốc tiếp theo.'}</p>
+          {!handover.eligible&&<p>Cần quyền kỹ sư tại dự án cho {handover.worker} trước khi giao việc.</p>}
+          {!handover.linked&&<p>{handover.worker} cần tự ghép Telegram. Khi chưa gửi được, {handover.lead} nhận cảnh báo.</p>}
+          <p>Còn {handover.remaining} việc mở đứng tên đầu mối cũ cần rà. Giữ riêng việc đã báo xong để kiểm bằng chứng.</p>
+          <small>Trạng thái lúc mở trang · <a href="/bom/progress">Cập nhật</a> · <a href="/bom">Mở phiếu 3/3</a></small>
+        </section>}
       <div className={css.metrics}>{metrics.map(k=><button key={k} disabled={busy} aria-pressed={filter===k}
         onClick={()=>{setFilter(k);search('');switchTo('');}}>
         <b>{pm.count(k)}</b>{tabs[k]}</button>)}</div>
