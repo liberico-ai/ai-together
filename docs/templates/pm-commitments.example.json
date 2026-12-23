@@ -7,6 +7,8 @@
       "side": "worker",
       "name": "Kỹ sư mẫu"
     },
+    "status": "open",
+    "closedOn": null,
     "due": "2026-11-10",
     "moves": 0,
     "changedOn": "2026-11-07",
@@ -21,6 +23,8 @@
       "side": "requester",
       "name": "Điều phối mẫu"
     },
+    "status": "open",
+    "closedOn": null,
     "due": "2026-11-12",
     "moves": 1,
     "changedOn": "2026-11-08",

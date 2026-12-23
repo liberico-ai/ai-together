@@ -6,15 +6,25 @@ PARAMS = {"bu": "IBS HI", "date": "2026-12-18", "stats": "19,0,1,0,17,0,0,1,0,0,
 
 
 class PrivatePM(unittest.TestCase):
+    @patch.dict("os.environ", {"LIBETECH_PM_WEB_ORIGIN": "https://pm.example.test"})
     def test_private_digest_is_fixed_and_minimal(self):
         body = bridge.render("pm.digest", PARAMS)
         self.assertIn("17 thiếu hạn", body)
         self.assertIn("STT 44", body)
         self.assertIn("3/3", body)
-        self.assertIn("/bom/progress", body)
+        self.assertEqual(body.splitlines()[-1], "https://pm.example.test/bom/progress")
         mine = bridge.render("pm.digest", {"bu": "LBRC", "date": "2026-12-18", "missing": "5"})
         self.assertNotIn("IBS", mine)
-        self.assertNotIn("/bom/progress", mine)
+        self.assertEqual(mine.splitlines()[-1], "https://pm.example.test/")
+
+    def test_missing_origin_omits_link_for_both_audiences(self):
+        for env in ({}, {"LIBETECH_PM_WEB_ORIGIN": ""}):
+            with patch.dict("os.environ", env, clear=True):
+                for params in (PARAMS, {"bu": "LBRC", "date": PARAMS["date"], "missing": "5"}):
+                    self.assertTrue(bridge.render("pm.digest", params).endswith("trên LBROS."))
+        with patch.dict("os.environ", {"LIBETECH_PM_WEB_ORIGIN": "/relative"}):
+            with self.assertRaisesRegex(ValueError, "TEMPLATE_PARAMS_INVALID"):
+                bridge.render("pm.digest", PARAMS)
 
     def test_strict_shape(self):
         for change in [{"owner": "44,44"}, {"late": "44"}, {"bu": "FOO"}, {"date": "2026-02-30"},

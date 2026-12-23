@@ -11,11 +11,13 @@ import type {IdentityService} from './identity';
 
 const person=z.string().trim().min(1).max(80).regex(/^[\p{L}\p{M} .'-]+$/u)
   .transform(s=>s.normalize('NFC').replace(/ +/g,' '));
+const tracking=z.enum(['open','closed','cancelled']);
 const item=z.object({
   source:z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/),
   code:z.string().regex(/^[A-Z]{2,8}-[0-9]{1,6}$/),
   worker:person,
   holder:z.object({side:z.enum(['worker','requester']),name:person}).strict(),
+  status:tracking.optional(),closedOn:z.iso.date().nullable().default(null),
   due:z.iso.date(),changedOn:z.iso.date(),moves:z.number().int().min(0).max(9999).default(0),
   sourceUrl:z.string().url().max(400).refine(v=>{
     try{
@@ -26,7 +28,9 @@ const item=z.object({
   }),
   stt:z.number().int().positive().max(9999).nullable().default(null)
 }).strict();
-const revision=item.extend({version:z.number().int().positive()});
+// Earlier events predate tracking status. Read them as open without rewriting history.
+const revision=item.extend({status:tracking.default('open'),version:z.number().int().positive()})
+  .refine(r=>r.status==='open'?r.closedOn===null:r.closedOn!==null&&r.closedOn<=r.changedOn);
 export type Commitment=z.infer<typeof revision>;
 type Input=z.infer<typeof item>;
 const keyOf=(x:Input)=>x.source+'/'+x.code;
@@ -44,7 +48,7 @@ export function daysSince(date:string,today:string){
 }
 export function idleWork(rows:ProgressItem[],today:string,limit:number){
   return rows.flatMap(r=>{
-    if(r.state==='done'||r.card)return [];
+    if(r.state==='done'||r.card||r.external||r.route==='lbros'||r.reported==='Hoàn thành')return [];
     const days=daysSince(vnParts(new Date(r.updatedAt)).date,today);
     return days>limit?[r.stt+'='+days]:[];
   }).join(',');
@@ -61,12 +65,14 @@ async function latest(tx:Queryable,project:string){
 }
 
 export function nextRevision(current:Commitment|undefined,x:Input){
-  if(!current)return {...x,version:1};
-  invariant(x.changedOn>=current.changedOn,'STALE_EXTRACT','Ngày thay đổi lùi so với lịch sử.',409);
-  const moves=Math.max(x.moves,current.moves+Number(x.due>current.due));
-  const updated={...x,moves,version:current.version};
+  invariant(!current||x.changedOn>=current.changedOn,'STALE_EXTRACT','Ngày thay đổi lùi so với lịch sử.',409);
+  // A legacy extract must never silently reopen a closed or cancelled commitment.
+  invariant(!current||current.status==='open'||x.status!==undefined,'STATUS_REQUIRED','Cần ghi rõ trạng thái theo dõi.',422);
+  const moves=current?Math.max(x.moves,current.moves+Number(x.due>current.due)):x.moves;
+  const updated=revision.parse({...x,moves,version:current?.version??1});
+  if(!current)return updated;
   if(digest(JSON.stringify(updated))===digest(JSON.stringify(current)))return current;
-  return revision.parse({...updated,version:current.version+1});
+  return {...updated,version:current.version+1};
 }
 
 export class Commitments {
@@ -157,7 +163,8 @@ export async function watchProject(db:Database,p:Principal,identity:IdentityServ
   today:string,limit:number){
   invariant(p.tenantId===identity.tenantId&&p.projectIds.includes(project)&&work.every(r=>r.project===project),
     'SCOPE_DENIED','Ngoài phạm vi dự án.',403);
-  const commitments=await scoped(db,{...p,projectIds:[project]},tx=>latest(tx,project));
+  const records=await scoped(db,{...p,projectIds:[project]},tx=>latest(tx,project));
+  const commitments=records.filter(x=>x.status==='open');
   if(!commitments.length)return [];
   const people=await members(identity,project);
   return commitments.map(x=>({x,...classify(x,work,people,today,limit)}));

@@ -150,13 +150,14 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
         const contact=contacts.get(wanted);
         const seatRequired=action==='card'||action==='technical'||action==='output'||!recipient;
         let eligible=!!contact&&(!seatRequired||contact.seats.includes(row.project));
-        if(!seatRequired&&wanted!==lead&&!allowDm(row.project))eligible=false;
+        // A12 changes delivery only. Still check actual membership and Telegram linkage.
+        const policyHold=!seatRequired&&wanted!==lead&&!allowDm(row.project);
         if(handover&&wanted===handover.worker)
           eligible=eligible&&!seatRequired&&row.assignee===wanted&&allowed.has(row.code);
         if(eligible&&!contact!.projects.includes(row.project))
           eligible=(await principal(contact!)).projectIds.includes(row.project);
         if(!eligible&&!prior)result.unreachable++;
-        const target=eligible&&!prior?wanted:lead;
+        const target=eligible&&!prior&&!policyHold?wanted:lead;
         const reason=prior?(seatRequired?'authority':'owner'):eligible?action!:'access';
         const tasks=targets.get(target)??new Map<Advice,number[]>();
         tasks.set(reason,[...(tasks.get(reason)??[]),row.stt]);

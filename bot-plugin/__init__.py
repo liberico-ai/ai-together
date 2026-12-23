@@ -1244,8 +1244,9 @@ def _pm_render(params):
     origin = os.environ.get("LIBETECH_PM_WEB_ORIGIN", "")
     if origin and not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", origin):
         raise invalid
-    link = origin + "/" + ("bom/progress" if bom.intersection(params) else "")
-    lines += ["Việc nội bộ ghi một lần tại AiTogether. Việc BU chỉ cập nhật trên LBROS.", link]
+    lines.append("Việc nội bộ ghi một lần tại AiTogether. Việc BU chỉ cập nhật trên LBROS.")
+    if origin:
+        lines.append(origin + "/" + ("bom/progress" if bom.intersection(params) else ""))
     return "\n".join(lines)
 
 

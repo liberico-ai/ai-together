@@ -1,4 +1,7 @@
-import {readFile} from 'node:fs/promises';
+import {spawnSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {mapDomain} from './slice3-fixtures';
 import {IdentityService} from '../src/server/identity';
 import {OutboxService} from '../src/server/outbox';
@@ -7,7 +10,7 @@ import {planDigests,queueDigests,routesSchema,confirmPm} from '../src/server/pm-
 import {expect,test,vi} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {ids} from '../src/server/identities';
-import {openHarness} from './slice1-db';
+import {assertIsolated,type Harness,native,openHarness} from './slice1-db';
 import {pm,seedSlice1} from './slice1-fixtures';
 import {approver,reviewer,seedMembers} from './slice3-fixtures';
 import {envelope,projectIds,row8,seedImport,SHEET,SOURCE_KEY,tech} from './sheet-import-fixtures';
@@ -23,12 +26,11 @@ test('idle age uses local calendar, excludes done/linked, resets and only fires 
   expect(()=>idleThreshold('0')).toThrow();
   expect(idleWork([row],'2026-12-20',3)).toBe('');
   expect(idleWork([row],'2026-12-21',3)).toBe('7=4');
+  expect(idleWork([{...row,reported:'Hoàn thành'},{...row,route:'lbros'},{...row,external:true}],'2026-12-21',1)).toBe('');
   expect(idleWork([{...row,state:'done'},{...row,card:'ref'},{...row,updatedAt:'2026-12-21T00:30:00Z'}],'2026-12-21',1)).toBe('');
 });
 
-test('project commitments keep revisions, separate requester, recheck delivery and leave the source and assignments alone',async()=>{
-  const h=await openHarness();
-  try{
+async function seedCohort(h:Harness){
     await h.reset();await seedSlice1(h);await seedMembers(h);await seedImport(h);
     const seats=[pm,reviewer,approver];
     const projects=Object.entries({LBRC:projectIds.lbrc,XECA:projectIds.xeca,'IBS HI':projectIds.ibs}).map(([buLabel,projectId])=>({buLabel,projectId}));
@@ -75,7 +77,7 @@ test('project commitments keep revisions, separate requester, recheck delivery a
     const basic={LBRC:route(projectIds.lbrc),XECA:route(projectIds.xeca),'IBS HI':route(project)};
     const enabled={...basic,'IBS HI':{...basic['IBS HI'],workerDmProjects:[project]}};
     const run=(now=at,config=enabled)=>planDigests(h.db,identity,now,{plan,routes:routesSchema.parse(config)});
-    const silent=()=>planDigests(h.db,identity,at,{plan,routes:routesSchema.parse(basic)});
+    const silent=(now=at)=>planDigests(h.db,identity,now,{plan,routes:routesSchema.parse(basic)});
     expect(()=>routesSchema.parse({...basic,'IBS HI':{...route(project),workerDmProjects:[projectIds.lbrc]}})).toThrow();
     const x={source:'DEMO',code:'QA-001',worker:tech.name,holder:{side:'worker',name:tech.name},
       due:'2026-12-18',changedOn:'2026-12-16',sourceUrl:'https://docs.google.com/document/d/fixture-one',stt:31};
@@ -88,6 +90,15 @@ test('project commitments keep revisions, separate requester, recheck delivery a
       const preview=await ledger.import(actor,input,randomUUID(),enabled);
       return ledger.import(actor,{...input,expected:preview.snapshot,confirmLinks:true},randomUUID(),enabled);
     };
+    await h.operator.query("INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role) VALUES($1,$2,$3,'engineer')",[ids.tenant,tech.id,project]);
+    const find=(r:Awaited<ReturnType<typeof run>>,user:string)=>r.notes.find(n=>n.bu==='IBS HI'&&n.recipient===user);
+    return {actor,project,plan,at,tomorrow,ledger,basic,run,silent,x,requester,mismatch,batch,read,apply,source,before,identity,find,route};
+}
+
+test('project commitments keep revisions, separate requester, recheck delivery and leave the source and assignments alone',async()=>{
+  const h=await openHarness();
+  try{
+    const {actor,project,at,tomorrow,ledger,basic,run,silent,x,requester,mismatch,batch,read,apply,source,before,identity,find,route}=await seedCohort(h);
     await expect(ledger.list(tech,project)).rejects.toMatchObject({code:'SCOPE_DENIED'});
     await expect(read([{...x,content:'not a field'}])).rejects.toThrow();
     await expect(read([{...x,sourceUrl:'https://docs.google.com/test?data=1'}])).rejects.toThrow();
@@ -118,8 +129,6 @@ test('project commitments keep revisions, separate requester, recheck delivery a
     expect(await ledger.list(actor,projectIds.xeca)).toHaveLength(1);
     const fixture=JSON.parse(await readFile('docs/templates/pm-commitments.example.json','utf8'));
     expect((await read(fixture)).changes).toBe(2);
-    await h.operator.query("INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role) VALUES($1,$2,$3,'engineer')",[ids.tenant,tech.id,project]);
-    const find=(r:Awaited<ReturnType<typeof run>>,user:string)=>r.notes.find(n=>n.bu==='IBS HI'&&n.recipient===user);
     const restricted=await silent();
     expect(restricted.held).toEqual([]);
     expect(find(restricted,tech.id)).toBeUndefined();
@@ -165,7 +174,7 @@ test('project commitments keep revisions, separate requester, recheck delivery a
       const runAt=await run(day);
       const note=runAt.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
       expect(note.params.watch).toBeUndefined();
-      expect(note.params.idleDays).toMatch(/(?:^|,)16=\d+/);
+      expect(note.params.idleDays).toMatch(/^16=\d+$/);
       return {...runAt,notes:[note]};
     };
     const idleRun=await idleLead(future);
@@ -180,4 +189,157 @@ test('project commitments keep revisions, separate requester, recheck delivery a
     expect(await source()).toBe(before);
     expect((await h.operator.query('SELECT id FROM work_items WHERE assignee_id=$1',[tech.id])).rows).toHaveLength(48);
   }finally{vi.unstubAllEnvs();await h.reset();await h.close();}
+},60000);
+
+test('closing and cancelling stop alerts, keep history and require a fresh preview to reopen',async()=>{
+  const h=await openHarness();
+  try{
+    const {actor,project,at,tomorrow,ledger,run,x,read,apply,source,before,find}=await seedCohort(h);
+    const second={...x,code:'QA-005',stt:null};
+    // Read an event written before the status fields existed, without a migration.
+    await h.operator.query(`INSERT INTO registry_events
+      (tenant_id,project_id,entity_type,entity_id,actor_id,kind,command_key,payload)
+      VALUES($1,$2,'project_profile',$2,$3,'pm_commitment_revision',$4,$5)`,
+      [ids.tenant,project,actor.id,randomUUID(),JSON.stringify({...second,moves:0,version:1})]);
+    expect((await apply([x,second])).unchanged).toBe(1);
+    const initial=await run(),worker=find(initial,tech.id)!;
+    expect(worker.params.watch).toContain('QA-001:W:L:5:W');
+    const probe={recipient_user_id:worker.recipient,target_chat_id:worker.telegram,payload:{params:worker.params,pmRevision:worker.revision}};
+    expect(confirmPm(initial,probe,at)).toBe(true);
+    const end={changedOn:'2026-12-20',closedOn:'2026-12-20'};
+    const closed={...x,...end,status:'closed'},cancelled={...second,...end,status:'cancelled'};
+    const rows=[closed,cancelled];
+    for(const invalid of [{...closed,status:'open'},{...cancelled,closedOn:null},{...closed,closedOn:'2026-12-21'}])
+      await expect(read([invalid])).rejects.toThrow();
+    const preview=await read(rows);
+    expect(preview.preview.map(r=>[r.status,r.closedOn,r.version])).toEqual([['closed',end.closedOn,2],['cancelled',end.closedOn,2]]);
+    expect((await ledger.list(actor,project)).map(r=>r.status)).toEqual(['open','open']);
+    await expect(read(rows,{expected:preview.snapshot})).rejects.toMatchObject({code:'LINK_CONFIRM'});
+    await apply([{...second,changedOn:'2026-12-17'}]);
+    await expect(read(rows,{expected:preview.snapshot,confirmLinks:true})).rejects.toMatchObject({code:'REVISION_CONFLICT'});
+    expect((await apply(rows)).changes).toBe(2);
+    expect((await apply(rows)).unchanged).toBe(2);
+    expect((await ledger.list(actor,project)).map(r=>[r.status,r.version])).toEqual([['closed',2],['cancelled',3]]);
+    expect(confirmPm(await run(),probe,at)).toBe(false);
+    for(const day of [tomorrow,new Date('2027-01-20T01:30:00Z')]){
+      const stopped=await run(day);
+      expect(stopped.held).toEqual([]);
+      expect(find(stopped,pm.id)!.params.watch).toBeUndefined();
+      expect(find(stopped,tech.id)).toBeUndefined();
+    }
+    await expect(read([{...x,changedOn:'2026-12-21'}])).rejects.toMatchObject({code:'STATUS_REQUIRED'});
+    const reopen={...x,changedOn:'2026-12-21',status:'open',closedOn:null};
+    expect((await apply([reopen])).changes).toBe(1);
+    expect((await apply([reopen])).changes).toBe(0);
+    const resumed=await run(tomorrow);
+    for(const id of [tech.id,pm.id]){
+      const params=find(resumed,id)!.params;
+      expect(params.watch).toContain('QA-001:W:L:0:W');
+      expect(params.watch).not.toContain('QA-005');
+    }
+    const history=await h.operator.query(`SELECT payload->>'status' status FROM registry_events WHERE project_id=$1
+      AND kind='pm_commitment_revision' AND payload->>'code'='QA-001' ORDER BY (payload->>'version')::int`,[project]);
+    expect(history.rows.map(r=>r.status)).toEqual(['open','closed','open']);
+    expect(await source()).toBe(before);
+  }finally{await h.reset();await h.close();}
+},60000);
+
+async function actionable(h:Harness,project:string,due:string|null='2026-12-18'){
+  const changed=await h.operator.query<{id:string;version:number}>(`UPDATE work_items SET due_at=$2,
+    state='doing',version=version+1 WHERE project_id=$1 AND code IN ('TEST531','TEST532') RETURNING id,version`,[project,due&&due+'T10:00:00Z']);
+  expect(changed.rows).toHaveLength(2);
+  for(const row of changed.rows){
+    const command={action:'progress',state:'doing',due,reason:null,proof:null,ownerConfirmed:true};
+    await h.operator.query(`INSERT INTO audit_events(tenant_id,project_id,work_id,actor_id,kind,payload)
+      VALUES($1,$2,$3,$4,'bom_progress',$5)`,[ids.tenant,project,row.id,pm.id,JSON.stringify({version:row.version,command})]);
+  }
+}
+
+test('A12 reroutes overdue actions to the coordinator but still reports revoked access and a missing Telegram link',async()=>{
+  const h=await openHarness();
+  try{
+    const {project,run,silent,find}=await seedCohort(h);
+    await actionable(h,project);
+    const off=await silent(),on=await run();
+    for(const result of [off,on]){
+      expect(result.held).toEqual([]);
+      expect(result.unreachable).toBe(0);
+      expect(find(result,pm.id)!.params.access).toBeUndefined();
+    }
+    expect(find(off,tech.id)).toBeUndefined();
+    expect(find(off,pm.id)!.params.late).toBe('31,32');
+    expect(find(on,tech.id)!.params.late).toBe('31,32');
+    expect(find(on,pm.id)!.params.late).toBeUndefined();
+    await h.operator.query('DELETE FROM identity.tech_roster WHERE user_id=$1',[tech.id]);
+    const revoked=await silent();
+    await h.operator.query('INSERT INTO identity.tech_roster(tenant_id,user_id) VALUES($1,$2)',[ids.tenant,tech.id]);
+    await h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[tech.id]);
+    for(const result of [revoked,await silent(),await run()]){
+      expect(result.unreachable).toBeGreaterThanOrEqual(2);
+      expect(find(result,pm.id)!.params.access).toBe('31,32');
+      expect(find(result,pm.id)!.params.late).toBeUndefined();
+      expect(find(result,tech.id)).toBeUndefined();
+    }
+  }finally{await h.reset();await h.close();}
+},60000);
+
+test('A12 keeps the original due today, missing date and stale actions',async()=>{
+  const h=await openHarness();
+  try{
+    const {project,at,run,silent,find}=await seedCohort(h);
+    const later=new Date(Math.max(Date.now(),at.getTime())+14*86400000);
+    later.setUTCHours(1,30,0,0);
+    const future=new Date(later.getTime()+10*86400000).toISOString().slice(0,10);
+    for(const [action,due,when] of [['today','2026-12-21',at],['missing',null,at],['stale',future,later]] as const){
+      await actionable(h,project,due);
+      const off=await silent(when),on=await run(when);
+      expect(off.held).toEqual([]);
+      expect(off.unreachable).toBe(0);
+      expect(find(off,tech.id)).toBeUndefined();
+      expect(find(off,pm.id)!.params[action]).toBe('31,32');
+      expect(find(on,tech.id)!.params[action]).toBe('31,32');
+    }
+  }finally{await h.reset();await h.close();}
+},60000);
+
+test.skipIf(!native||!process.env.SLICE1_WEB_DATABASE_URL)('A12 preview and queue exit 0 with restricted PostgreSQL logins',async()=>{
+  const h=await openHarness();
+  const dir=await mkdtemp(join(tmpdir(),'pm-cli-'));
+  const role='pm_test_'+randomUUID().replaceAll('-','');
+  try{
+    const {project,plan,basic,at}=await seedCohort(h);
+    await actionable(h,project);
+    const web=process.env.SLICE1_WEB_DATABASE_URL!;
+    assertIsolated(process.env.SLICE1_TEST_DATABASE_URL!,web);
+    const auth=new URL(web);
+    auth.username=role;
+    auth.password=randomUUID();
+    await h.operator.query(`CREATE ROLE ${role} LOGIN NOINHERIT IN ROLE libetech_identity PASSWORD '${auth.password}'`);
+    const routesFile=join(dir,'routes.json'),planFile=join(dir,'plan.json');
+    await writeFile(routesFile,JSON.stringify(basic));
+    await writeFile(planFile,JSON.stringify(plan));
+    // Freeze only the child CLI's calendar. It can enqueue local rows but never starts a delivery worker.
+    const clock=`import {mock} from 'node:test';mock.timers.enable({apis:['Date'],now:${at.getTime()}})`;
+    for(const mode of ['--preview','--queue']){
+      const proc=spawnSync(process.execPath,['--import','tsx','--import','data:text/javascript,'+encodeURIComponent(clock),
+        'scripts/pm-digest.ts',mode],{encoding:'utf8',timeout:15000,env:{
+          NODE_ENV:'test',PATH:process.env.PATH,DATABASE_URL:web,IDENTITY_DATABASE_URL:auth.href,LIBETECH_TENANT_ID:ids.tenant,
+          LIBETECH_PM_SEND:'1',LIBETECH_PM_ROUTES_FILE:routesFile,LIBETECH_PM_ROUTES_SHA256:digest(JSON.stringify(basic)),
+          LIBETECH_BOM_PLAN_FILE:planFile,LIBETECH_BOM_PLAN_SHA256:digest(JSON.stringify(plan))
+        }});
+      expect(proc.status).toBe(0);
+      const result=JSON.parse(proc.stdout);
+      expect(result).toMatchObject({event:'pm_run',mode,unreachable:0,held:[]});
+      if(mode==='--preview')expect(result.queued).toBe(0);
+      else expect(result.queued).toBeGreaterThan(0);
+    }
+    const notes=await h.operator.query(`SELECT recipient_user_id,payload->'params' params FROM outbox_messages
+      WHERE template='pm.digest' AND payload->'params'->>'bu'='IBS HI'`);
+    expect(notes.rows).toHaveLength(1);
+    expect(notes.rows[0]).toMatchObject({recipient_user_id:pm.id,params:{late:'31,32'}});
+  }finally{
+    await h.operator.query('DROP ROLE IF EXISTS '+role);
+    await rm(dir,{recursive:true,force:true});
+    await h.reset();await h.close();
+  }
 },60000);
