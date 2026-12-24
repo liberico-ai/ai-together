@@ -23,6 +23,8 @@ const commandSchema=z.discriminatedUnion('kind',[
   z.object({kind:z.literal('propose_access_change'),...edit,grants:grantsSchema}).strict(),
   // Task 7c (OQ-36 d, OQ-49 a): close a coordinator's open access-change ballot of this account; the account itself is not changed
   z.object({kind:z.literal('cancel_access_change'),...edit,approvalId:z.uuid().transform(value=>value.toLowerCase())}).strict(),
+  z.object({kind:z.literal('propose_pilot_reissue'),...edit,reason:reason.max(450)}).strict(),
+  z.object({kind:z.literal('issue_pilot_reissue'),...edit,approvalId:z.uuid()}).strict(),
   z.object({kind:z.enum(['reissue','cancel','disable','enable','revoke_sessions','unlink_github']),...edit}).strict(),
   z.object({kind:z.literal('verify_github'),...edit,githubId:z.string().regex(/^[1-9][0-9]{0,19}$/),
     sourceId:z.url({protocol:/^https$/}).max(800).refine(value=>{
@@ -30,6 +32,7 @@ const commandSchema=z.discriminatedUnion('kind',[
       return !url.username&&!url.password&&!url.search&&!url.hash;
     })}).strict(),
 ]);
+export type PilotReissue={approvalId:string|null;state:'pending'|'approved'|null};
 type Account={id:string;username:string;name:string;active:boolean;activated:boolean;version:number};
 /** Task 7c: the open access-change ballot of an account, as the admin list shows it. Open = pending or approved, unexpired and frozen at the
  * account's current version (T7C-9). */
@@ -75,11 +78,12 @@ export class AccountService {
         AND NOT EXISTS (SELECT 1 FROM identity.memberships WHERE user_id=u.id AND NOT project_id=ANY($2::uuid[]))
         ORDER BY username LIMIT 200`,[p.id,[...scope]])).rows;
       // Task 7c: the open ballots are read one account at a time, before the Promise.all below, so this task issues no query on a busy client
+      const pilots=await this.pilotReissues(tx,p,rows.filter(u=>u.active&&!u.activated).map(u=>u.id));
       const changes=new Map<string,OpenAccessChange|null>();
       for(const user of rows) changes.set(user.id,await this.openAccessChange(tx,user));
       return Promise.all(rows.map(async user=>({...user,grants:await this.identity.grants(tx,user.id),
         githubId:(await tx.query<{github_id:string}>('SELECT github_id FROM identity.github_links WHERE user_id=$1 AND ended_at IS NULL',[user.id])).rows[0]?.github_id??null,
-        accessChange:changes.get(user.id)??null})));
+        pilotReissue:pilots.get(user.id)?.ballot??null,accessChange:changes.get(user.id)??null})));
     });
   }
 
@@ -145,30 +149,7 @@ export class AccountService {
         return {reviewed:true};
       }
       if(cmd.kind==='approve_registration') {
-        // Document approval is granted only to an activated account through an access-change ballot (OQ-31 b, S32).
-        invariant(!cmd.grants.some(grant=>grant.reportPermissions.some(permission=>permission.startsWith(DOC_APPROVAL_PREFIX))),
-          'DOC_APPROVAL_NEEDS_ACCESS_CHANGE','Quyền duyệt bản chuẩn chỉ cấp qua phiếu đổi quyền cho tài khoản đã kích hoạt.',422);
-        this.validate(cmd.grants,scope);
-        const traceId=randomUUID();
-        const seats=await verifiedApprovalSeats(tx,this.identity);
-        await tx.query(`UPDATE identity.account_approvals SET state='expired',updated_at=now()
-          WHERE registration_id=$1 AND state IN ('pending','approved') AND expires_at<=now()`,[req.id]);
-        const active=(await tx.query<{id:string}>(`SELECT id FROM identity.account_approvals
-          WHERE registration_id=$1 AND state IN ('pending','approved','issued')`,[req.id])).rows[0];
-        invariant(!active,'APPROVAL_PENDING','Đã có phiếu duyệt còn hiệu lực.',409);
-        const proposal=(await tx.query<{id:string}>(`INSERT INTO identity.account_approvals
-          (tenant_id,registration_id,proposer_id,grants,reason)
-          VALUES($1,$2,$3,$4,$5) RETURNING id`,[p.tenantId,req.id,p.id,
-          JSON.stringify(cmd.grants),cmd.reason])).rows[0];
-        for(const seat of seats) await tx.query(`INSERT INTO identity.account_approval_voters
-          (approval_id,tenant_id,seat,user_id) VALUES($1,$2,$3,$4)`,
-          [proposal.id,p.tenantId,seat.seat,seat.user_id]);
-        // SPEC-007 (a): one DM per frozen voter, in this same transaction.
-        await this.notify(tx,this.identity,proposal.id,seats,traceId);
-        await tx.query(`INSERT INTO identity.events(tenant_id,actor_id,kind,detail)
-          VALUES($1,$2,'account_approval_proposed',$3)`,[p.tenantId,p.id,
-          JSON.stringify({requestId:req.id,approvalId:proposal.id,grants:cmd.grants,reason:cmd.reason,traceId})]);
-        return {pendingTelegramApproval:true,approvalId:proposal.id,agreed:0,required:'chairman+1bom'};
+        return this.proposeRegistration(tx,p,scope,req.id,cmd.grants,cmd.reason);
       }
       const approvalId=(await tx.query<{id:string}>(`SELECT id FROM identity.account_approvals
         WHERE registration_id=$1 AND state='approved' ORDER BY created_at DESC LIMIT 1`,[req.id])).rows[0]?.id;
@@ -191,6 +172,56 @@ export class AccountService {
         {requestId:req.id,approvalId:approval.id,reason:cmd.reason,grants:approvedGrants});
       return {user,invitation};
     });
+  }
+
+  // The historic exception proves the link to an existing account only. It never authorizes a new invitation.
+  private async pilotReissues(tx:Queryable,p:Principal,ids:string[]) {
+    const result=new Map<string,{registrationId:string;ballot:PilotReissue}>();
+    if(!ids.length)return result;
+    const rows=await tx.query<PilotReissue & {user_id:string;registration_id:string}>(`
+      SELECT e.user_id,e.registration_id,a.id AS "approvalId",a.state
+      FROM identity.pilot_onboarding_exceptions e
+      JOIN identity.users u ON (u.tenant_id,u.id)=(e.tenant_id,e.user_id)
+      JOIN identity.registration_requests r ON (r.tenant_id,r.id,r.user_id)=(e.tenant_id,e.registration_id,u.id)
+      JOIN identity.invitations i ON (i.tenant_id,i.id,i.user_id)=(e.tenant_id,e.invitation_id,u.id)
+      LEFT JOIN identity.account_approvals a ON (a.tenant_id,a.registration_id)=(e.tenant_id,r.id)
+        AND a.state IN ('pending','approved') AND a.expires_at>clock_timestamp()
+      WHERE e.tenant_id=$1 AND e.authorized_by=$2 AND e.user_id=ANY($3::uuid[])
+        AND e.batch_key='pilot-20261111' AND e.expires_at<=clock_timestamp()
+        AND r.state='approved' AND r.username=u.username AND u.active AND u.password_hash IS NULL
+        AND i.issuer_id=$2 AND i.account_version=u.account_version AND i.consumed_at IS NULL
+        AND i.account_approval_id IS NULL AND i.expires_at<=clock_timestamp()`,[p.tenantId,p.id,ids]);
+    for(const {user_id,registration_id,approvalId,state} of rows.rows)
+      result.set(user_id,{registrationId:registration_id,ballot:{approvalId,state}});
+    return result;
+  }
+
+  private async proposeRegistration(tx:Queryable,p:Principal,scope:Set<string>,requestId:string,grants:ProjectGrant[],
+    reason:string,pilotVersion?:number) {
+    // Document approval is granted only to an activated account through an access-change ballot (OQ-31 b, S32).
+    invariant(!grants.some(grant=>grant.reportPermissions.some(permission=>permission.startsWith(DOC_APPROVAL_PREFIX))),
+      'DOC_APPROVAL_NEEDS_ACCESS_CHANGE','Quyền duyệt bản chuẩn chỉ cấp qua phiếu đổi quyền cho tài khoản đã kích hoạt.',422);
+    this.validate(grants,scope);
+    const traceId=randomUUID();
+    const seats=await verifiedApprovalSeats(tx,this.identity);
+    await tx.query(`UPDATE identity.account_approvals SET state='expired',updated_at=now()
+      WHERE registration_id=$1 AND state IN ('pending','approved') AND expires_at<=clock_timestamp()`,[requestId]);
+    const active=(await tx.query<{id:string}>(`SELECT id FROM identity.account_approvals
+      WHERE registration_id=$1 AND state IN ('pending','approved','issued')`,[requestId])).rows[0];
+    invariant(!active,'APPROVAL_PENDING','Đã có phiếu duyệt còn hiệu lực.',409);
+    const proposal=(await tx.query<{id:string}>(`INSERT INTO identity.account_approvals
+      (tenant_id,registration_id,proposer_id,grants,reason,subject_account_version)
+      VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,[p.tenantId,requestId,p.id,
+      JSON.stringify(grants),reason,pilotVersion??null])).rows[0];
+    for(const seat of seats) await tx.query(`INSERT INTO identity.account_approval_voters
+      (approval_id,tenant_id,seat,user_id) VALUES($1,$2,$3,$4)`,
+      [proposal.id,p.tenantId,seat.seat,seat.user_id]);
+    // SPEC-007 (a): one DM per frozen voter, in this same transaction.
+    await this.notify(tx,this.identity,proposal.id,seats,traceId);
+    await tx.query(`INSERT INTO identity.events(tenant_id,actor_id,kind,detail)
+      VALUES($1,$2,'account_approval_proposed',$3)`,[p.tenantId,p.id,
+      JSON.stringify({requestId,approvalId:proposal.id,grants,reason,traceId,pilotVersion})]);
+    return {pendingTelegramApproval:true,approvalId:proposal.id,agreed:0,required:'chairman+1bom'};
   }
 
   private async setGrants(tx:Queryable,userId:string,grants:ProjectGrant[]) {
@@ -231,6 +262,27 @@ export class AccountService {
       invariant(user.version===cmd.expectedVersion,'VERSION_CONFLICT','Tài khoản đã thay đổi. Tải lại trước khi lưu.',409);
       if(cmd.kind==='propose_access_change') return this.proposeAccessChange(tx,p,scope,user,before,cmd.grants,cmd.reason);
       if(cmd.kind==='cancel_access_change') return this.cancelAccessChange(tx,p,user,cmd.approvalId,cmd.reason);
+      let pilotApprovalId:string|undefined;
+      if(cmd.kind==='propose_pilot_reissue'||cmd.kind==='issue_pilot_reissue') {
+        const pilot=(await this.pilotReissues(tx,p,[user.id])).get(user.id);
+        invariant(pilot,'INVITATION_UNAVAILABLE','Không có lời mời thử hết hạn phù hợp với tài khoản này.',409);
+        if(cmd.kind==='propose_pilot_reissue') {
+          const ballot=await this.proposeRegistration(tx,p,scope,pilot.registrationId,grantsSchema.parse(before),
+            'Cấp lại lời mời, giữ nguyên quyền. '+cmd.reason,user.version);
+          return {user,invitation:undefined,...ballot};
+        }
+        invariant(pilot.ballot.approvalId===cmd.approvalId&&pilot.ballot.state==='approved',
+          'APPROVAL_NOT_READY','Cần đúng phiếu đã được Chairman và một thành viên BoM duyệt.',409);
+        const approval=await approvalReady(tx,this.identity,cmd.approvalId,'registration');
+        invariant(approval.registration_id===pilot.registrationId&&approval.proposer_id===p.id&&approval.subject_account_version===user.version,
+          'VERSION_CONFLICT','Phiếu không khớp với tài khoản. Tải lại để kiểm tra.',409);
+        const frozen=(await tx.query<{grants:unknown}>('SELECT grants FROM identity.account_approvals WHERE id=$1',[approval.id])).rows[0];
+        invariant(sameGrants(grantsSchema.parse(frozen.grants),before),'VERSION_CONFLICT','Phạm vi đã đổi. Cần trình lại.',409);
+        const issued=await tx.query(`UPDATE identity.account_approvals SET state='issued',updated_at=now()
+          WHERE id=$1 AND state='approved' AND expires_at>clock_timestamp() RETURNING id`,[approval.id]);
+        invariant(issued.rows.length,'APPROVAL_NOT_READY','Phiếu hết hạn. Cần trình lại.',409);
+        pilotApprovalId=approval.id;
+      }
       const nextVersion=user.version+1;
       let accessApprovalId:string|undefined;
       let proposerDetail:{proposedBy:string;proposerNoLongerCoordinator?:true}|undefined;
@@ -271,6 +323,12 @@ export class AccountService {
         await tx.query('UPDATE identity.sessions SET revoked_at=now(),updated_at=now() WHERE user_id=$1 AND revoked_at IS NULL',[user.id]);
       }
       if(!user.activated) {
+        // Consuming the old invite also closes its unissued ballot (e.g. disable/cancel during voting).
+        await tx.query(`UPDATE identity.account_approvals a SET state='expired',updated_at=now()
+          FROM identity.pilot_onboarding_exceptions e
+          WHERE (a.tenant_id,a.registration_id)=(e.tenant_id,e.registration_id)
+            AND e.tenant_id=$1 AND e.user_id=$2 AND a.subject_account_version=$3
+            AND a.kind='registration' AND a.state IN ('pending','approved')`,[p.tenantId,user.id,user.version]);
         await tx.query('UPDATE identity.invitations SET consumed_at=now(),updated_at=now() WHERE user_id=$1 AND consumed_at IS NULL',[user.id]);
       }
       if(cmd.kind==='reissue'||cmd.kind==='cancel')
@@ -293,9 +351,10 @@ export class AccountService {
       const approved=(await tx.query<{account_approval_id:string}>(`SELECT account_approval_id FROM identity.invitations
         WHERE user_id=$1 AND account_approval_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`,[user.id])).rows[0];
       if(cmd.kind==='reissue') invariant(approved,'TELEGRAM_APPROVAL_REQUIRED','Chưa có phiếu duyệt Telegram.',409);
-      const invitation=cmd.kind==='reissue'?await this.issue(tx,p,user.id,nextVersion,approved.account_approval_id):undefined;
+      const invitationApproval=pilotApprovalId??(cmd.kind==='reissue'?approved.account_approval_id:undefined);
+      const invitation=invitationApproval?await this.issue(tx,p,user.id,nextVersion,invitationApproval):undefined;
       await this.audit(tx,p,user.id,'account_'+cmd.kind,{
-        reason:cmd.reason,previousVersion:user.version,version:nextVersion,previousActive:user.active,active,
+        reason:cmd.reason,previousVersion:user.version,version:nextVersion,previousActive:user.active,active,...(pilotApprovalId?{approvalId:pilotApprovalId}:{}),
         ...(cmd.kind==='access'?{before,after:cmd.grants,...(accessApprovalId?{approvalId:accessApprovalId}:{}),...proposerDetail}:{}),
         ...(cmd.kind==='verify_github'?{githubId:cmd.githubId,sourceId:cmd.sourceId}:{}),
       });

@@ -2,14 +2,14 @@
 import { useState,type FormEvent } from 'react';
 import { api,ApiError } from './api';
 import type { GrantPermission,Project,ProjectGrant,ReportPermission } from '@/server/types';
-import type { OpenAccessChange } from '@/server/accounts';
+import type { OpenAccessChange,PilotReissue } from '@/server/accounts';
 import { DOC_APPROVAL_TYPES,docApprovalCode,widensAccess } from '../server/access-grants';
 import { PERMISSION_LABELS,ROLE_LABELS } from './grant-labels';
 import { TYPE_NAMES } from './documents-view';
 import { grantText } from './approvals';
 
 type Account={id:string;username:string;name:string;active:boolean;activated:boolean;version:number;grants:ProjectGrant[];githubId:string|null;
-  accessChange?:OpenAccessChange|null};
+  accessChange?:OpenAccessChange|null;pilotReissue?:PilotReissue|null};
 type Result={invitation?:{token:string;expiresInHours:number};pendingTelegramApproval?:boolean;approvalId?:string};
 type RegistrationRequest={id:string;username:string;name:string;project_interest:string;note:string;created_at:string;
   approval_id:string|null;approval_state:string|null;approval_agreed:number;chairman_agreed:boolean;bom_agreed:number;approval_grants:ProjectGrant[]|null};
@@ -110,22 +110,31 @@ export function readGrants(form:FormData,projects:Project[]):ProjectGrant[] {
  * before a VERSION_CONFLICT (code review M3): the reload remounts this form, which starts from it. */
 export function AccountForm({user,projects,busy,expands,onSubmit,onExpands,reason}:{user:Account;projects:Project[];busy:boolean;expands:boolean;
   onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onExpands:(expands:boolean)=>void;reason?:string}) {
+  const pilot=user.pilotReissue;
   return <form className="action-form" onSubmit={onSubmit}
     onChange={event=>onExpands(expandsAccess(user.grants,readGrants(new FormData(event.currentTarget),projects)))}>
     <button type="submit" disabled hidden/>
     <p>{!user.active?'Đã khóa':user.activated?'Đang hoạt động':'Chờ kích hoạt'}</p>
     <OpenBallot change={user.accessChange} projects={projects} busy={busy}/>
-    <Grants projects={projects} initial={user.grants} withDocApproval/>
+    {pilot?<div role="status">
+      <p>Lời mời thử đã hết hạn. Cấp lại cho chính tài khoản này và giữ nguyên quyền.</p>
+      <p>{grantText(user.grants.map(g=>({...g,name:projects.find(p=>p.id===g.projectId)?.name??'Dự án đã cấp'})),'Chưa có quyền')}</p>
+      {pilot.state==='pending'?<p>Chờ duyệt cấp lại. Chairman và một thành viên BoM cần <a href="/approvals">xác nhận</a>. Sau đó tải lại trang này.</p>:
+        pilot.state==='approved'?<p>Đã đủ xác nhận. Liên kết mới dùng một lần trong 24 giờ.</p>:
+        <p>Cần trình Chairman và một thành viên BoM duyệt trước khi cấp lại.</p>}
+    </div>:<Grants projects={projects} initial={user.grants} withDocApproval/>}
     {user.active&&user.activated&&<details><summary>Xác minh tài khoản GitHub</summary>
       <label>ID GitHub bất biến<input name="githubId" inputMode="numeric" defaultValue={user.githubId??''}/></label>
       <label>Đường dẫn căn cứ đã kiểm<input name="sourceId" type="url"/></label>
       <button type="submit" className="secondary" disabled={busy} value="verify_github">Xác nhận danh tính</button>
       {user.githubId&&<button type="submit" className="secondary" disabled={busy} value="unlink_github">Gỡ GitHub</button>}
     </details>}
-    <label>Lý do thay đổi<input name="reason" required minLength={5} maxLength={500} defaultValue={reason}/></label>
+    <label>Lý do thay đổi<input name="reason" required minLength={5} maxLength={pilot?450:500} defaultValue={reason}/></label>
     <div className="team-actions">
-      <AccessActions expands={expands} busy={busy}/>
-      {user.active&&!user.activated&&<><button className="secondary" disabled={busy} value="reissue">Cấp lại lời mời</button>
+      {!pilot&&<AccessActions expands={expands} busy={busy}/>}
+      {pilot&&pilot.state===null&&<button className="primary" disabled={busy} value="propose_pilot_reissue">Trình duyệt cấp lại</button>}
+      {pilot?.state==='approved'&&<button className="primary" disabled={busy} value="issue_pilot_reissue">Cấp lại lời mời đã duyệt</button>}
+      {!pilot&&user.active&&!user.activated&&<><button className="secondary" disabled={busy} value="reissue">Cấp lại lời mời</button>
         <button className="secondary" disabled={busy} value="cancel">Hủy lời mời</button></>}
       {user.active&&user.activated&&<button className="secondary" disabled={busy} value="revoke_sessions">Thu hồi phiên</button>}
       <button className="secondary" disabled={busy} value={user.active?'disable':'enable'}>{user.active?'Khóa tài khoản':'Mở khóa'}</button>
@@ -171,6 +180,7 @@ export function TeamAccounts({initial,requests:initialRequests,projects}:{initia
     const command=isNew?{kind,username:form.get('username'),name:form.get('name'),reason,grants}:
       onBallot&&user&&change?ballotCommand(kind,{id:user.id,version:user.version,accessChange:change},reason):
       {kind,userId:user?.id,expectedVersion:user?.version,reason,
+        ...(kind==='issue_pilot_reissue'?{approvalId:user?.pilotReissue?.approvalId}:{}),
         ...(kind==='access'||kind==='propose_access_change'?{grants}:{}),
         // T7C-11: the manual save also echoes the standing this page showed; the server reads it only when a coordinator ballot is applied
         ...(kind==='access'?standingEcho(user??{}):{}),
@@ -182,7 +192,9 @@ export function TeamAccounts({initial,requests:initialRequests,projects}:{initia
       setDraft(null);
       if(result.invitation) setInvitation(location.origin+'/activate#'+result.invitation.token);
       setAccounts(await api<Account[]>('/api/team/accounts'));
-      setNotice(kind==='propose_access_change'?'Đã trình phiếu đổi quyền. Cần ít nhất một thành viên BoM chọn Yes trên nền; quyền chưa đổi cho tới khi áp quyền đã được duyệt.':
+      setNotice(kind==='propose_pilot_reissue'?'Đã trình phiếu cấp lại lời mời. Chưa tạo liên kết mới.':
+        kind==='issue_pilot_reissue'?'Đã cấp lại lời mời. Gửi riêng liên kết cho đúng người.':
+        kind==='propose_access_change'?'Đã trình phiếu đổi quyền. Cần ít nhất một thành viên BoM chọn Yes trên nền; quyền chưa đổi cho tới khi áp quyền đã được duyệt.':
         kind==='cancel_access_change'?'Đã huỷ phiếu. Phiên bản tài khoản và phiên đăng nhập của thành viên không đổi.':'Đã lưu thay đổi tài khoản.');
       if(isNew) element.reset();
     } catch(error) {
