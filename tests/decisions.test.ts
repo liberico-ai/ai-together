@@ -386,11 +386,11 @@ describe('W9 the decision list says when its review cards were cut',()=>{
  });
 });
 
-// Follow-up to DELIVERY-012 gap 44 (reviewer P2): the 3/3 cards were the newest 30 proposals of the project, closed ones included, with no word that the list was cut.
+// Follow-up to DELIVERY-012 gap 44 (reviewer P2): the reassignment cards were the newest 30 proposals of the project, closed ones included, with no word that the list was cut.
 // «Live» below is the rule of the vote command: stored `pending` and not past `expires_at`. Every row is synthetic and written by the operational login.
 // OQ-47 (b), Chairman 16/11/2026: the ballots that are no longer live follow by closing time, most recently closed first. A ballot past its expiry that nobody closed has no
 // closing time; this session ranks it by its expiry (a ruling of the session, not of the Chairman).
-describe('P2 the 3/3 cards keep live ballots ahead of the cap and say when they were cut',()=>{
+describe('P2 the reassignment cards keep live ballots ahead of the cap and say when they were cut',()=>{
  const full=(p:Principal)=>new DecisionService(h.db).list(p,{projectId:ids.sales});
  let seats:Awaited<ReturnType<typeof seedBom>>;
  /** One proposal through the service, moved back in time so that every copy below is newer. */

@@ -24,7 +24,7 @@ const listSchema = z.object({ projectId: uuid }).strict();
 const TERMINAL = ['rejected', 'revise', 'cancelled', 'expired', 'reconcile'] as const;
 
 /** The three events «enough votes», «applied» and «receipt» stay separate facts. `applied` needs all three: the stored state `applied`, a receipt and one agreeing
- * votes. A stored `applied` with anything missing is an inconsistent row and reads `reconcile`; `quorum_met` is only a stored `pending` with all three legacy votes and no
+ * vote. A stored `applied` with anything missing is an inconsistent row and reads `reconcile`; `quorum_met` is only a stored `pending` with all three legacy votes and no
  * receipt; a receipt on any other stored state, or an unknown stored state, reads `reconcile` (fail closed), never `applied`. */
 export function reassignmentState(i: { state: string; agree: number; hasReceipt: boolean }): ReassignmentCard['state'] {
   if (i.state === 'applied') return i.hasReceipt && i.agree >= 1 ? 'applied' : 'reconcile';

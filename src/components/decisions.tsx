@@ -36,8 +36,8 @@ function ReviewBody({ card, people }: { card: ReviewCard; people: Person[] }) {
 }
 
 function ReassignmentBody({ card, people, busy, error, onVote, note = '', onNote, reloadable, onReload }: CardProps & { card: ReassignmentCard }) {
-  // «đủ phiếu» and «đã áp dụng» are two facts. A stored `applied` with no receipt, or with fewer than three agreeing votes, can never be shown as applied: it reads like the service's own fail-closed state.
-  const shown = card.state === 'applied' && (card.appliedReceipt === null || card.quorum.have < 3) ? 'reconcile' : card.state;
+  // «đủ phiếu» and «đã áp dụng» are two facts. A stored `applied` with no receipt, or without a valid agreement, can never be shown as applied: it reads like the service's own fail-closed state.
+  const shown = card.state === 'applied' && (card.appliedReceipt === null || card.quorum.have < card.quorum.needed) ? 'reconcile' : card.state;
   const block = voteBlockCopy(card.actorEligibility.reason);
   return <>
     <h3 className="decision-title" dir="auto">{card.workCode} · {card.title}</h3>

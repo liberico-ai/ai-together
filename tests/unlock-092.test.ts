@@ -46,7 +46,7 @@ beforeEach(async()=>{
   await user(offRoster.id,'gv7-off-roster',offRoster.name,'viewer');await grant(offRoster.id,ids.sales,'viewer');
   await user(rosterNoGrant,'gv7-roster-nogrant','Tech chưa có dự án thử','viewer');await roster(rosterNoGrant);
   await user(offRosterNoGrant,'gv7-off-nogrant','Người chưa có dự án thử','viewer');
-  // the three BoM seats of sales, each with Telegram linked (the 3/3 ballot needs it)
+  // the three BoM seats of sales, each with Telegram linked (the project decision needs it)
   for(const [i,p] of [pm,reviewer,approver].entries())
     await h.operator.query('INSERT INTO identity.telegram_links(tenant_id,user_id,telegram_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[ids.tenant,p.id,String(930100+i)]);
   await h.operator.query('INSERT INTO bom_scopes(tenant_id,project_id,seat_ids,enabled) VALUES($1,$2,$3,true)',[ids.tenant,ids.sales,[pm.id,reviewer.id,approver.id]]);
@@ -175,8 +175,8 @@ describe('M3 · at approval the seat may change a proposed person',()=>{
   });
 });
 
-describe('M4 · work approved from a request can be reassigned by the 3/3 ballot',()=>{
-  test('M4 approval writes a source row that points at the request; the 3/3 ballot then moves the performer and grants access',async()=>{
+describe('M4 · work approved from a request can be reassigned by the project decision',()=>{
+  test('M4 approval writes a source row that points at the request; the project decision then moves the performer and grants access',async()=>{
     const r=await file();
     const done=await approve(pm,r.id,{assigneeId:member.id});
     const w=(done as {value:{work:{id:string;version:number}}}).value.work;
@@ -451,7 +451,7 @@ describe('Sau soát · phạm vi, quyền cấp và chạy lại',()=>{
     expect(await grants(w.id)).toHaveLength(1);
   });
   test('revise a coordinator makes a roster member with no membership the assignee of a new revision: the grant is written and traced',async()=>{
-    // a project outside BoM control (the 3/3 ballot would own the assignee otherwise): sales with its scope switched off, and its two demo acceptors
+    // a project outside BoM control (the project decision would own the assignee otherwise): sales with its scope switched off, and its two demo acceptors
     await h.operator.query('UPDATE bom_scopes SET enabled=false WHERE project_id=$1',[ids.sales]);
     const before=(await rows<{version:number}>('SELECT version FROM work_items WHERE id=$1',[ids.pilot]))[0];
     const revised=await attempt(()=>work().command(pm,ids.pilot,{kind:'revise',expectedVersion:before.version,sourceSha:SHA,criteria:'Đạt khi có biên bản kiểm thử.',
@@ -462,7 +462,7 @@ describe('Sau soát · phạm vi, quyền cấp và chạy lại',()=>{
     const me=await sessionOf(rosterNoGrant);
     expect((me as {value:Principal}).value.projectIds).toEqual([ids.sales]);
   });
-  test('live a grant counts at sign-in only while its member holds the work: the 3/3 ballot moving the work away takes the project away',async()=>{
+  test('live a grant counts at sign-in only while its member holds the work: the project decision moving the work away takes the project away',async()=>{
     const r=await file();
     const done=await approve(pm,r.id,{assigneeId:tech.id});
     const w=(done as {value:{work:{id:string;version:number}}}).value.work;
