@@ -144,7 +144,8 @@ def profile_home(intake=True,bot=True,**intake_fields):
         for name,content,wanted in (('intake.json',{'key':INTAKE_KEY}|intake_fields,intake),('bridge.json',{'key':BOT_KEY},bot)):
             if wanted:
                 (runtime/name).write_text(json.dumps(content));os.chmod(runtime/name,0o600)
-        with patch.object(bridge,'EXPECTED_HOME',home):
+        # This fixture represents the main unit. Authority failures have separate tests.
+        with patch.object(bridge,'EXPECTED_HOME',home), patch.object(bridge,'_gateway_main_pid',side_effect=lambda:os.getpid()):
             yield home
 
 def spool_lines(home):
@@ -1856,6 +1857,105 @@ class PoolChatTests(unittest.TestCase):
             config=bridge._intake_config(home)
             self.assertEqual(config['poolChats'],frozenset([POOL]))
             self.assertEqual(config['chats'],frozenset([GROUP]))
+
+
+class GatewayReceiptOwnerTests(unittest.TestCase):
+    """Only the current user service's main process can advertise the live bridge."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.runtime = self.home / 'runtime/libetech-ai-os'
+        self.runtime.mkdir(parents=True)
+        self.target = self.runtime / 'plugin-runtime.json'
+        home = patch.object(bridge, 'EXPECTED_HOME', self.home)
+        home.start()
+        self.addCleanup(home.stop)
+        manager = patch.object(bridge.subprocess, 'run')
+        self.show = manager.start()
+        self.addCleanup(manager.stop)
+        self.show.return_value = self.pid_result(os.getpid())
+
+    @staticmethod
+    def pid_result(pid):
+        return SimpleNamespace(stdout=f'{pid}\n'.encode('ascii'))
+
+    def snapshot(self):
+        st = self.target.stat()
+        return (self.target.read_bytes(), st.st_ino, st.st_mtime_ns, stat.S_IMODE(st.st_mode))
+
+    def test_only_main_writes_with_bounded_manager_query_and_private_environment(self):
+        with patch.dict(os.environ, {'UNRELATED_VALUE': 'synthetic'}):
+            register_with(self.home)
+        self.assertEqual(self.show.call_count, 2)
+        for call in self.show.call_args_list:
+            self.assertEqual(call.args[0], ['/usr/bin/systemctl', '--user', '--no-pager', 'show',
+                                            'hermes-gateway.service', '--property=MainPID', '--value'])
+            self.assertEqual(set(call.kwargs['env']), {'XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','LC_ALL'})
+            self.assertEqual(call.kwargs['env']['XDG_RUNTIME_DIR'], f'/run/user/{os.getuid()}')
+            self.assertTrue(call.kwargs['check'])
+            self.assertLessEqual(call.kwargs['timeout'], 2)
+        data, _, _, mode = self.snapshot()
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(json.loads(data)['profiles'][0]['gatewayPid'], os.getpid())
+
+    def test_cron_worker_before_gateway_does_not_create_receipt_or_lock(self):
+        self.show.return_value = self.pid_result(os.getpid()+1)
+        registered, _ = register_with(self.home)
+        self.assertEqual(len(registered), 7)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+    def test_worker_after_gateway_cannot_replace_or_flag_gateway(self):
+        register_with(self.home)
+        before = self.snapshot()
+        self.show.return_value = self.pid_result(os.getpid()+1)
+        register_with(self.home)
+        with patch.object(bridge, '_detect_sibling_bridge_modules', return_value=[{}]):
+            bridge._flag_sibling_duplicate_if_detected(self.home)
+        self.assertEqual(before, self.snapshot())
+
+    def test_authority_changes_while_waiting_for_lock(self):
+        register_with(self.home)
+        before = self.snapshot()
+        for second in (self.pid_result(os.getpid()+1), self.pid_result(0),
+                       bridge.subprocess.TimeoutExpired('systemctl', 1)):
+            self.show.side_effect = [self.pid_result(os.getpid()), second]
+            with self.assertLogs(bridge.LOG.name, level='WARNING') as logs:
+                registered, _ = register_with(self.home)
+            self.assertIn('GATEWAY_IDENTITY_UNVERIFIED', ' '.join(logs.output))
+            self.assertEqual(len(registered), 7)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_unavailable_or_ambiguous_owner_never_falls_back_to_last_receipt(self):
+        register_with(self.home)
+        before = self.snapshot()
+        for failure in (FileNotFoundError(), PermissionError(), bridge.subprocess.TimeoutExpired('systemctl',1),
+                        bridge.subprocess.CalledProcessError(1, 'systemctl'), b'', b'0\n', b'1\n',
+                        b'2147483648\n', b'0008', b'-3', b'999\n999\n', b' \n', b'\xff',
+                        f'{os.getpid()}\n\n'.encode(), f'MainPID={os.getpid()}'.encode()):
+            with self.subTest(failure=failure):
+                self.show.side_effect = failure if isinstance(failure, Exception) else None
+                self.show.return_value = SimpleNamespace(stdout=failure)
+                with self.assertLogs(bridge.LOG.name, level='WARNING'):
+                    registered, _ = register_with(self.home)
+                self.assertEqual(len(registered), 7)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_pid_reuse_discards_only_previous_generation(self):
+        with patch.object(bridge, '_process_start_time', return_value=100):
+            bridge._record_plugin_runtime_receipt(self.home,version='0.3.2',loaded_path='/old')
+        with patch.object(bridge, '_process_start_time', return_value=200):
+            register_with(self.home)
+        rows = json.loads(self.target.read_text())['profiles']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['gatewayStartTime'], 200)
+        self.assertFalse(rows[0]['duplicateDetected'])
+
+    def test_other_profile_never_attempts_to_read_manager(self):
+        register_with(self.home / 'other')
+        self.show.assert_not_called()
+        self.assertFalse(self.target.exists())
 
 
 class V3TelemetryReceiptTests(unittest.TestCase):
