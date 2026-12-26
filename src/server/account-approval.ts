@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {bomSeats} from './account-seats';
 import type {IdentityService} from './identity';
 import {invariant} from './errors';
 import {enqueueDm} from './outbox';
@@ -6,8 +7,6 @@ import type {Queryable} from './db';
 import type {Principal} from './types';
 
 export const approvalChoice=z.enum(['agree','reject']);
-const bomSeats=['bom_chu','bom_quan','bom_phuong'] as const;
-export {bomSeats};
 type Seat={seat:string;user_id:string;telegram_id:string|null;active:boolean;activated:boolean};
 type VerifiedSeat=Seat&{telegram_id:string};
 type Voter={seat:string;user_id:string};

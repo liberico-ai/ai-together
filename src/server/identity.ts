@@ -3,7 +3,7 @@ import { hash, verify } from '@node-rs/argon2';
 import { z } from 'zod';
 import { pooledDatabase, type Database, type Queryable } from './db';
 import { invariant } from './errors';
-import { bomSeats } from './account-approval';
+import { bomSeats } from './account-seats';
 import type { GrantPermission, Principal, ProjectGrant, Role } from './types';
 
 export const SESSION_COOKIE='libetech_session';
