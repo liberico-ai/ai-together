@@ -1,3 +1,4 @@
+import {legacyRegistration} from './legacy-approval';
 import {afterEach,beforeEach,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {renderToStaticMarkup} from 'react-dom/server';
@@ -41,28 +42,19 @@ const member=async()=>(await accounts.list(admin)).find(u=>u.id===userId)!;
 const form=async()=>renderToStaticMarkup(<AccountForm user={await member()} projects={[]} expands={false} busy={false} onExpands={()=>{}} onSubmit={()=>{}}/>);
 const edit=(kind:string,extra={})=>({kind,userId,expectedVersion:1,reason,...extra});
 const propose=async()=>{
- const result=await accounts.command(admin,edit('propose_pilot_reissue'));
- if(!('approvalId' in result)||!result.approvalId)throw Error('missing approval');
+ const pilot=(await h.operator.query<{registration_id:string}>('SELECT registration_id FROM identity.pilot_onboarding_exceptions WHERE user_id=$1',[userId])).rows[0];
+ const result=await legacyRegistration(identity,admin,{requestId:pilot.registration_id,grants:(await member()).grants,reason},undefined,1);
  return result.approvalId;
 };
 const vote=(id:string,who='900001',choice='agree')=>new AccountApprovalService(identity).vote(who,who,'private',id,choice);
 const issue=(approvalId:string)=>accounts.command(admin,edit('issue_pilot_reissue',{approvalId}));
 
-test('expired pilot requires both votes, preserves the same user and grants and issues a single-use invitation',async()=>{
+test('expired pilot requires one active seat, preserves the same user and grants and issues a single-use invitation',async()=>{
  const before=await member();
  expect(await form()).toContain('value="propose_pilot_reissue"');
  await expect(accounts.command(admin,edit('reissue'))).rejects.toMatchObject({code:'TELEGRAM_APPROVAL_REQUIRED'});
- const id=await propose();
- const pending=await new AccountApprovalService(identity).pendingForPrincipal(admin);
- expect(pending).toContainEqual(expect.objectContaining({id,reason:expect.stringContaining('Cấp lại lời mời'),grants:before.grants}));
- expect((await member()).version).toBe(1);
- expect(await form()).toContain('Chờ duyệt cấp lại');
- await expect(issue(id)).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
- await vote(id,'900002');
- await expect(issue(id)).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
- await vote(id);
- expect(await form()).toContain('value="issue_pilot_reissue"');
- const result=await issue(id);
+ const seat=await identity.telegramPrincipal('900002');
+ const result=await accounts.command(seat,edit('propose_pilot_reissue'));
  expect(result.user.id).toBe(userId);
  expect(result.invitation?.expiresInHours).toBe(24);
  expect(await member()).toMatchObject({version:2,activated:false,grants:before.grants});
@@ -76,16 +68,11 @@ test('expired pilot requires both votes, preserves the same user and grants and 
 });
 
 test('two simultaneous submissions produce one ballot, then one new invitation',async()=>{
- const proposals=await Promise.allSettled([propose(),propose()]);
- expect(proposals.filter(p=>p.status==='fulfilled')).toHaveLength(1);
- expect(proposals).toContainEqual(expect.objectContaining({reason:expect.objectContaining({code:'APPROVAL_PENDING'})}));
- const id=(await member()).pilotReissue!.approvalId!;
- await vote(id);
- await expect(issue(id)).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
- await vote(id,'900002');
- const issued=await Promise.allSettled([issue(id),issue(id)]);
+ const seat=await identity.telegramPrincipal('900002');
+ const issued=await Promise.allSettled([admin,seat].map(actor=>accounts.command(actor,edit('propose_pilot_reissue'))));
  expect(issued.filter(p=>p.status==='fulfilled')).toHaveLength(1);
  expect(issued).toContainEqual(expect.objectContaining({reason:expect.objectContaining({code:'VERSION_CONFLICT'})}));
+ const id=(issued.find(p=>p.status==='fulfilled') as PromiseFulfilledResult<{approvalId:string}>).value.approvalId;
  const rows=await h.operator.query('SELECT account_approval_id FROM identity.invitations WHERE user_id=$1 AND consumed_at IS NULL',[userId]);
  expect(rows.rows).toEqual([{account_approval_id:id}]);
 });
@@ -95,21 +82,21 @@ test('a rejected or expired ballot cannot issue, even after a later approval',as
  await vote(rejected,'900001','reject');
  await expect(issue(rejected)).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
  const expired=await propose();
- await vote(expired);await vote(expired,'900002');
+ await vote(expired);
  await h.operator.query("UPDATE identity.account_approvals SET expires_at=now()-interval '1 minute' WHERE id=$1",[expired]);
  await expect(issue(expired)).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
  const fresh=await propose();
- await vote(fresh);await vote(fresh,'900002');
+ await vote(fresh);
  await expect(issue(expired)).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
  expect((await issue(fresh)).invitation).toBeDefined();
 });
 
-test('only the admin may propose, the client cannot add grants and the approved scope is checked again',async()=>{
+test('only an account operator may propose, the client cannot add grants and the approved scope is checked again',async()=>{
  await expect(accounts.command({...admin,tenantId:randomUUID()},edit('propose_pilot_reissue'))).rejects.toMatchObject({code:'ACCOUNT_ADMIN_REQUIRED'});
  await expect(accounts.command({...admin,id:randomUUID()},edit('propose_pilot_reissue'))).rejects.toMatchObject({code:'ACCOUNT_ADMIN_REQUIRED'});
  await expect(accounts.command(admin,edit('propose_pilot_reissue',{grants:admin.grants}))).rejects.toMatchObject({name:'ZodError'});
  const id=await propose();
- await vote(id);await vote(id,'900002');
+ await vote(id);
  await h.operator.query("UPDATE identity.memberships SET project_role='engineer' WHERE user_id=$1",[userId]);
  await expect(issue(id)).rejects.toMatchObject({code:'VERSION_CONFLICT'});
  expect((await member()).version).toBe(1);
@@ -117,11 +104,11 @@ test('only the admin may propose, the client cannot add grants and the approved 
 
 test('no recovery for a still usable, consumed or cancelled historical invitation',async()=>{
  await h.operator.query("UPDATE identity.invitations SET expires_at=now()+interval '1 hour' WHERE user_id=$1",[userId]);
- await expect(propose()).rejects.toMatchObject({code:'INVITATION_UNAVAILABLE'});
+ await expect(accounts.command(admin,edit('propose_pilot_reissue'))).rejects.toMatchObject({code:'INVITATION_UNAVAILABLE'});
  expect(await form()).not.toContain('pilot_reissue');
  await h.operator.query("UPDATE identity.invitations SET expires_at=now()-interval '1 hour' WHERE user_id=$1",[userId]);
  const id=await propose();
- await vote(id);await vote(id,'900002');
+ await vote(id);
  await accounts.command(admin,edit('cancel'));
  await expect(accounts.command(admin,edit('issue_pilot_reissue',{approvalId:id,expectedVersion:2}))).rejects.toMatchObject({code:'INVITATION_UNAVAILABLE'});
  expect(await form()).not.toContain('pilot_reissue');

@@ -19,8 +19,8 @@ test('seedBom builds an enabled three-seat scope and a first proposal reaches pe
   expect([...scope.seat_ids].sort()).toEqual(s.roster.map(p=>p.id).sort());
   const bom=new BomService(h.db);
   const sent=await bom.command(s.roster[1],{action:'propose',workId:s.workId,expectedVersion:1,allocation:s.selection,reason:'Phân công mô phỏng trong bản thử'},randomUUID());
-  expect(sent.proposal.state).toBe('pending');
-  expect(sent.votes).toEqual([]);
+  expect(sent.proposal.state).toBe('applied');
+  expect(sent.votes).toHaveLength(1);
 });
 
 test('recordingDb records rows from query and from transaction',async()=>{

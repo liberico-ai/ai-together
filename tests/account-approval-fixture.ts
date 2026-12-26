@@ -35,13 +35,8 @@ export async function approvedRegistration(
  await identity.requestRegistration({username,name:username,projectInterest:'Team Tech',note:''});
  const request=(await accounts.pendingRegistrations(admin)).find(row=>row.username===username);
  if(!request) throw new Error('registration not found');
- const proposed=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
+ const issued=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
   grants,reason:'Đã kiểm danh tính Team Tech'});
- if(!('approvalId' in proposed)||!proposed.approvalId) throw new Error('approval not proposed');
- const service=new AccountApprovalService(identity);
- for(const voter of voters.slice(0,2)) await service.vote(voter.telegram,voter.telegram,'private',proposed.approvalId,'agree');
- const issued=await accounts.registrationDecision(admin,{kind:'issue_approved_registration',requestId:request.id,
-  reason:'Đủ xác nhận của Chairman và một thành viên BoM'});
  if(!('invitation' in issued)||!issued.invitation||!('user' in issued)||!issued.user)
   throw new Error('invitation not issued');
  return issued;

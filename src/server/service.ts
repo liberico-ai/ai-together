@@ -170,7 +170,7 @@ export class WorkService {
           invariant(p.role === 'manager','MANAGER_REQUIRED','Chỉ điều phối được mở phiên bản mới.',403);
           const controlled=(await tx.query('SELECT 1 FROM bom_scopes WHERE project_id=$1 AND enabled',[work.project_id])).rows.length;
           invariant(!controlled || cmd.assigneeId === work.assignee_id,
-            'BOM_REQUIRED','Dùng phiếu BoM 3/3 để đổi người thực hiện.',409);
+            'BOM_REQUIRED','Dùng phiếu BoM để đổi người thực hiện.',409);
           invariant(cmd.assigneeId!==cmd.technicalId && cmd.assigneeId!==cmd.businessId,
             'SELF_ACCEPTANCE','Người thực hiện phải khác người nghiệm thu. Chọn người nghiệm thu khác.',422);
           // a Team Tech member may stay or become the assignee without a membership (M2); the acceptors keep the role rule

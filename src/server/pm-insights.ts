@@ -3,7 +3,7 @@ import type {ProgressItem} from './bom-progress';
 import {addDays, vnParts, weekdayOf} from './meeting-times';
 
 export const recommendations = {
-  owner: 'Chốt người nhận, nơi nghiệm thu và mốc tiếp theo. Đổi người cần phiếu 3/3.',
+  owner: 'Chốt người nhận, nơi nghiệm thu và mốc tiếp theo. Đổi người cần phiếu BoM.',
   blocked: 'Gỡ vướng hoặc chọn đầu mối hỗ trợ. Chốt mốc xem lại.',
   card: 'Tìm đúng thẻ LBROS và gắn mã một lần. Không nhập lại tiến độ.',
   technical: 'Kiểm bằng chứng kỹ thuật trên phiên bản đã trình.',
@@ -11,7 +11,7 @@ export const recommendations = {
   authority: 'Rà lại thẩm quyền và người kiểm độc lập trước khi trình tiếp.',
   evidence: 'Đối chiếu kết quả và bằng chứng bàn giao trước khi công nhận hoàn thành.',
   classify: 'Chốt nơi nghiệm thu. Nếu BU nhận, tìm thẻ LBROS. Nếu nội bộ, ghi một lần tại đây.',
-  late: 'Chốt phương án bù tiến độ và mốc mới. Nếu cần đổi người, đề xuất BoM 3/3.',
+  late: 'Chốt phương án bù tiến độ và mốc mới. Nếu cần đổi người, đề xuất BoM.',
   today: 'Kiểm kết quả đến hạn hôm nay và báo vướng mắc nếu có.',
   missing: 'Chốt mốc tiếp theo hoặc lý do chưa có hạn với BoM.',
   follow: 'Xem lại lý do chưa có hạn cùng BoM và chốt bước tiếp theo.',

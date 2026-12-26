@@ -194,6 +194,7 @@ test('(6b) 0.9.2: the seat fills empty slots and may change a proposed person (M
   expect(await n('work_items WHERE code LIKE \'WR-%\'')).toBe(0);
   expect(await n(`audit_events WHERE payload->>'requestId'='${r.id}'`)).toBe(0);
   // M3: a person the requester proposed may be changed by the seat, here to another seat of the project (M1); the change is recorded
+  await rows('UPDATE bom_scopes SET seat_ids=$1 WHERE project_id=$2',[[reviewer.id,approver.id],ids.sales]);
   const p=await file({assigneeId:member.id},pm);
   const changed=await svc().decide(reviewer,p.id,decision({assigneeId:approver.id}),k());
   expect(changed.work).toMatchObject({assignee_id:approver.id});
@@ -224,18 +225,18 @@ test('a BoM seat rejects with a note; no work item is made; the approval needs a
   expect(await row(s.id)).toMatchObject({state:'pending',version:1});
 });
 
-test('(7) a seat does not decide its own request; the database refuses it too',async()=>{
+test('(7) the creating seat already decided and cannot decide again; a non-seat cannot self-decide',async()=>{
   const r=await file({},pm);
   await expect(svc().decide(pm,r.id,decision(),k())).rejects.toMatchObject({code:'SELF_APPROVAL',status:403,message:'Người tạo việc không tự duyệt việc của mình. Nhờ một BoM Tech khác hoặc một ghế BoM khác của dự án duyệt.'});
   await expect(svc().decide(pm,r.id,decision({decision:'reject'}),k())).rejects.toMatchObject({code:'SELF_APPROVAL'});
-  expect(await row(r.id)).toMatchObject({state:'pending',version:1});
+  expect(await row(r.id)).toMatchObject({state:'approved',version:2,decided_by:pm.id});
   // the requester who is not a seat is not told anything about the row: the same answer as for an id that does not exist
   const t=await file();
   await expect(svc().decide(tech,t.id,decision(),k())).rejects.toMatchObject({code:'NOT_FOUND',status:404});
   // written straight to the database as an already decided row: the CHECK of the table holds even for the operational login
-  await expect(raw({state:'rejected',by:tech.id,at:'2026-01-02T10:00:00Z',decider:tech.name,note:'Tự từ chối thử'})).rejects.toThrow(/check constraint|violates/i);
+  await expect(raw({state:'rejected',by:tech.id,at:'2026-01-02T10:00:00Z',decider:tech.name,note:'Tự từ chối thử'})).rejects.toThrow(/check constraint|violates|A filing seat/i);
   // and an UPDATE by anybody who is not a seat is stopped by the trigger, the operational login included
-  await expect(rows(`UPDATE work_requests SET state='rejected',decided_by=requester_id,decided_at=now(),decider_name=requester_name,decision_note='Tự từ chối thử',version=2 WHERE id=$1`,[t.id])).rejects.toThrow(/Only a BoM seat/);
+  await expect(rows(`UPDATE work_requests SET state='rejected',decided_by=requester_id,decided_at=now(),decider_name=requester_name,decision_note='Tự từ chối thử',version=2 WHERE id=$1`,[t.id])).rejects.toThrow(/Only a BoM seat|A filing seat/);
   expect(await row(t.id)).toMatchObject({state:'pending',version:1});
   // and the runtime role: a member of the project who holds no seat does not even see the row, so the UPDATE reaches nothing
   expect(await scoped(h.db,member,async tx=>{
@@ -247,7 +248,7 @@ test('(7) a seat does not decide its own request; the database refuses it too',a
   await expect(scoped(h.db,pm,async tx=>{
     await tx.query("SELECT set_config('app.person_id',$1,true)",[pm.id]);
     await tx.query(`UPDATE work_requests SET state='rejected',decided_by=$2,decided_at=now(),decider_name='x',decision_note='Ghi tên người khác',version=2,updated_at=now() WHERE id=$1`,[t.id,tech.id]);
-  })).rejects.toThrow(/check constraint|Only a BoM seat/);
+  })).rejects.toThrow(/check constraint|Only a BoM seat|A filing seat/);
   expect(await row(t.id)).toMatchObject({state:'pending',version:1});
 });
 
@@ -396,10 +397,11 @@ test('(11b) filing at the table: a project grant alone files nothing (bot, viewe
   expect(await n('work_requests')).toBe(2);
 });
 
-test('(12) an approved work item carries the proposed assignee, and changing it later still needs the 3/3 BoM receipt',async()=>{
-  // the manager of sales sees its members and proposes them; another seat approves
+test('(12) an approved work item carries the proposed assignee, and changing it later still needs the one-seat BoM receipt',async()=>{
+  // The manager creates it and decides in the same transaction.
   const r=await file({assigneeId:member.id,technicalId:reviewer.id,businessId:approver.id},pm);
-  const {work}=await svc().decide(reviewer,r.id,decision({assigneeId:null}),k());
+  expect(r).toMatchObject({state:'approved',decided_by:pm.id});
+  const work=(await new WorkService(h.db).detail(pm,r.work_id!)).work;
   expect(work).toMatchObject({assignee_id:member.id,technical_id:reviewer.id,business_id:approver.id});
   const detail=await new WorkService(h.db).detail(pm,work!.id);
   await expect(new WorkService(h.db).command(pm,work!.id,{kind:'revise',expectedVersion:detail.work.version,sourceSha:'a'.repeat(40),criteria:'Tiêu chí mới đủ dài để nhận.',specUrl:'https://example.com/spec',dueAt:null,

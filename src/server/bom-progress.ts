@@ -93,7 +93,7 @@ export async function progressInScope(tx:Queryable,p:Principal,plan:ReviewPlan,i
         AND b.id::text=e.payload->>'proposalId' AND b.state='applied'
         AND b.before_assignment=e.payload->'before' AND b.proposed_assignment=e.payload->'after'
         AND (SELECT count(DISTINCT v.voter_id) FROM bom_votes v WHERE v.proposal_id=b.id
-          AND v.choice='agree' AND v.voter_id=ANY(b.seat_ids))=3
+          AND v.choice='agree' AND v.voter_id=ANY(b.seat_ids))>=1
     ) END AS transfer_version FROM audit_events e
     WHERE work_id=ANY($1::uuid[]) AND kind=ANY($2::text[]) ORDER BY created_at DESC,id DESC`,
     [entries.map(x=>x.w.id),actions])).rows;

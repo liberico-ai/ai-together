@@ -5,7 +5,7 @@ import { statusLabel, variantOf, inboxState, commandErrorMessage, initialDraft, 
 import { Inbox, InboxBody, IntakeCard, CardView, CardDetailView, SourceList, FailureList, GatewayHash } from '../src/components/inbox';
 import { api, ApiError } from '../src/components/api';
 import { ApprovalItem } from '../src/components/approvals';
-import { PoolItemView, PoolList, POOL_NOTE } from '../src/components/inbox-pool';
+import { PoolItemContent, PoolItemView, PoolList, POOL_NOTE } from '../src/components/inbox-pool';
 import { WorkRequests } from '../src/components/work-requests';
 import type { PoolCard } from '../src/server/intake-pool';
 import { AccessActions, expandsAccess } from '../src/components/team-accounts';
@@ -405,7 +405,7 @@ describe('inbox UI', () => {
     expect(screen).not.toMatch(/prior\.reportPermissions\.includes/);
   });
 
-  it('team accounts offer Trình phiếu đổi quyền only when access expands', () => {
+  it('team accounts offer Duyệt và áp quyền only when access expands', () => {
     const before = [{ projectId: 'a', role: 'viewer' as const, reportPermissions: [] as never[] }];
     expect(expandsAccess(before, [{ projectId: 'a', role: 'engineer', reportPermissions: [] }])).toBe(true);
     expect(expandsAccess(before, [...before, { projectId: 'b', role: 'viewer', reportPermissions: [] }])).toBe(true);
@@ -414,13 +414,13 @@ describe('inbox UI', () => {
     expect(expandsAccess(before, before)).toBe(false);
     expect(expandsAccess([{ projectId: 'a', role: 'manager', reportPermissions: [] }], [{ projectId: 'a', role: 'viewer', reportPermissions: [] }])).toBe(false);
     const widen = renderToStaticMarkup(<AccessActions expands busy={false} />);
-    expect(widen).toContain('Trình phiếu đổi quyền');
+    expect(widen).toContain('Duyệt và áp quyền');
     expect(widen).toContain('value="propose_access_change"');
     expect(widen).not.toContain('>Lưu quyền<');
     const narrow = renderToStaticMarkup(<AccessActions expands={false} busy={false} />);
     expect(narrow).toContain('>Lưu quyền<');
     expect(narrow).toContain('value="access"');
-    expect(narrow).not.toContain('Trình phiếu đổi quyền');
+    expect(narrow).not.toContain('Duyệt và áp quyền');
   });
 });
 
@@ -544,13 +544,21 @@ describe('trail, pool and request origin (GIAO VIỆC 5 B)', () => {
     expect(html).not.toMatch(/\d+ \/ \d+|t\.me|https?:/);
     expect(renderToStaticMarkup(<PoolItemView card={poolCard()} projects={projects} />)).not.toMatch(/t\.me|-100\d|href=/);
   });
+  it('a direct inbox action offers a service and an assignee for the selected project', () => {
+    const direct = [{...projects[0], direct:true, services:[{id:'service',name:'Sample service'}], performers:[{id:'person',name:'Sample performer'}]}];
+    const out = renderToStaticMarkup(<PoolItemView card={poolCard()} projects={direct} onCommand={noop} />);
+    expect(out).toContain('Sample service');
+    expect(out).toContain('Sample performer');
+    expect(out).toContain('>Tạo việc<');
+    expect(out).not.toContain('Tạo yêu cầu chờ BoM duyệt');
+  });
   it('(28) the button pressed decides the command: «Liên kết việc đã có» sends link_work with the work id, «Tạo yêu cầu…» sends file_request', () => {
     const sent: Record<string, unknown>[] = [];
     const values: Record<string, string> = { projectId: pid, classification: 'request', title: 'Việc thử từ tin nhóm', criteria: '', priority: 'normal', workId: ' 44444444-4444-4444-8444-444444444444 ' };
     // a browser leaves the submit button out of new FormData(form); the stub does the same, so the handler has to take the button from the submit event (Codex, PR B)
     vi.stubGlobal('FormData', class { get(k: string) { return k in values ? values[k] : null; } });
     try {
-      const form = hosts(<PoolItemView card={poolCard()} projects={projects} onCommand={c => { sent.push(c); }} />).find(h => h.type === 'form')!;
+      const form = hosts(<PoolItemContent selected={pid} setSelected={noop} card={poolCard()} projects={projects} onCommand={c => { sent.push(c); }} />).find(h => h.type === 'form')!;
       const submit = (value: string) => (form.props.onSubmit as (e: unknown) => void)({ preventDefault() {}, currentTarget: {}, nativeEvent: { submitter: { name: 'mode', value } } });
       submit('link');
       submit('file');

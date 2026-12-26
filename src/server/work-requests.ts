@@ -8,20 +8,20 @@ export { performersAmong } from './service';
 import { projectRole } from './types';
 import type { Principal, Project, Work } from './types';
 
-// Team Tech files a work request; one of the three BoM Tech, or a BoM seat of the project, other than the requester, approves or rejects it (migrations 024, 028).
+// Team Tech files a work request; a BoM Tech or project seat approves or rejects it (migrations 024, 028).
 // Identity and tenant come from the principal only. Every transaction runs as libetech_runtime with app.person_id set (the convention of inbox.ts run()).
 // Approval creates the work_items row in the same transaction, with the final assignee and acceptors (the initial assignment, as WorkService.create allowed),
-// the source row the 3/3 ballot needs (bom_sources, 'work_request:<id>') and, for a Team Tech member with no membership in the project, a traced access grant.
-// Later changes of the assignee need the 3/3 ballot (bom_guard_assignment).
+// the source row the project decision needs (bom_sources, 'work_request:<id>') and, for a Team Tech member with no membership in the project, a traced access grant.
+// Later changes of the assignee need the project decision (bom_guard_assignment).
 const uuid = z.string().uuid();
 const code = z.string().regex(/^[A-Z0-9][A-Z0-9-]{2,39}$/);
 export const submitSchema = z.object({
-  projectId: uuid, requestKey: uuid, code: code.nullable(), title: z.string().trim().min(5).max(200), priority: z.enum(['normal', 'high']),
+  projectId: uuid, serviceId: uuid.optional(), requestKey: uuid, code: code.nullable(), title: z.string().trim().min(5).max(200), priority: z.enum(['normal', 'high']),
   dueAt: z.string().datetime().nullable(), criteria: z.string().max(3000), specUrl: httpsUrl.nullable(),
   assigneeId: uuid.nullable(), technicalId: uuid.nullable(), businessId: uuid.nullable(),
 }).strict();
 // On approval the decider may fill the people the request left empty and change the people it proposed (M3, 0.9.2): proposed, final and who changed are recorded.
-// A null leaves the slot as proposed. Changing the assignee after approval is the 3/3 ballot.
+// A null leaves the slot as proposed. Changing the assignee after approval is the project decision.
 const decisionSchema = z.object({
   decision: z.enum(['approve', 'reject']), expectedVersion: z.number().int().positive(), serviceId: uuid.nullable(), code: code.nullable(), note: z.string().trim().min(5).max(2000),
   assigneeId: uuid.nullable().default(null), technicalId: uuid.nullable().default(null), businessId: uuid.nullable().default(null),
@@ -133,6 +133,15 @@ export async function fileRequestIn(tx: Queryable, p: Principal, input: SubmitIn
   }
   await tx.query(`INSERT INTO work_request_events(tenant_id,project_id,request_id,requester_id,actor_id,kind,payload) VALUES($1,$2,$3,$4,$4,'submitted',$5)`,
     [p.tenantId, made.project_id, made.id, p.id, JSON.stringify({ origin: opts.origin, title: made.title })]);
+  // Only the original insert can decide its own filing. An old request or a retry returns above.
+  if ((await tx.query<{ok:boolean}>('SELECT public.work_request_seat($1) AS ok',[made.project_id])).rows[0].ok) {
+    const decision = decisionSchema.parse({decision:'approve',expectedVersion:made.version,serviceId:input.serviceId ?? null,
+      assigneeId:made.assignee_id ?? p.id, code:null,note:'BoM tạo và duyệt công việc trong cùng giao dịch.'});
+    const priorScope=(await tx.query<{ids:string}>("SELECT current_setting('app.project_ids',true) AS ids")).rows[0].ids;
+    const result = await decideLocked(tx,p,made.id,decision,'filing-'+made.id,{filing:made.id},true);
+    await tx.query("SELECT set_config('app.project_ids',$1,true)",[priorScope]);
+    return {request:result.request,replayed:false};
+  }
   return { request: made, replayed: false };
 }
 
@@ -141,6 +150,17 @@ export class WorkRequestService {
   constructor(private db: Database) {}
   private run<T>(p: Principal, fn: (tx: Queryable) => Promise<T>): Promise<T> {
     return requestScope(this.db, p, fn);
+  }
+
+  // A BoM Tech may choose a service for a filing without gaining project access.
+  async creation(p:Principal) {
+    const items=await this.catalog(p);
+    return this.run(p,async tx=>{
+      const direct=(await tx.query<{id:string}>('SELECT id FROM unnest($1::uuid[]) id WHERE public.work_request_seat(id)',[items.map(i=>i.id)])).rows.map(r=>r.id);
+      await decidingIn(tx,p,direct);
+      const services=(await tx.query<{id:string;project_id:string;name:string}>('SELECT id,project_id,name FROM services WHERE project_id=ANY($1::uuid[]) ORDER BY name,id',[direct])).rows;
+      return items.map(i=>({...i,direct:direct.includes(i.id),services:services.filter(s=>s.project_id===i.id)}));
+    });
   }
 
   /** Every project for a Team Tech member or a BoM Tech; for anybody else, the projects they manage. */
@@ -251,14 +271,18 @@ export class WorkRequestService {
   }
 
   private decideIn(p: Principal, id: string, input: DecisionInput, key: string, replay: unknown): Promise<{ request: WorkRequest; work: Work | null }> {
-    return this.run(p, async tx => {
+    return this.run(p, tx => decideLocked(tx,p,id,input,key,replay));
+  }
+}
+
+async function decideLocked(tx:Queryable,p:Principal,id:string,input:DecisionInput,key:string,replay:unknown,direct=false) {
       // Lock first, then check from locked rows. Row level security shows the request only to its requester, its decider and a decider of the project, so a
       // person who is none of them gets the same 404 as for an id that does not exist.
       const request = (await tx.query<WorkRequest>('SELECT * FROM work_requests WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (!request) throw NOT_FOUND();
-      invariant(request.requester_id !== p.id, 'SELF_APPROVAL', 'Người tạo việc không tự duyệt việc của mình. Nhờ một BoM Tech khác hoặc một ghế BoM khác của dự án duyệt.', 403);
+      invariant(request.requester_id !== p.id || (direct && request.origin!=='import' && input.decision==='approve'), 'SELF_APPROVAL', 'Người tạo việc không tự duyệt việc của mình. Nhờ một BoM Tech khác hoặc một ghế BoM khác của dự án duyệt.', 403);
       const project = request.project_id;
-      // the standing is read under share locks (the BoM Tech row; the scope row, then users and memberships, as the 3/3 vote does): a change waits for this decision
+      // the standing is read under share locks (the BoM Tech row; the scope row, then users and memberships, as the allocation decision does): a change waits for this decision
       const bomTech = (await tx.query<{ ok: boolean }>('SELECT public.tech_bom_standing(true) AS ok')).rows[0].ok === true;
       // a BoM Tech decides in a project they hold no membership in: this transaction alone reads and writes that one project
       if (bomTech) await decidingIn(tx, p, [project]);
@@ -277,6 +301,10 @@ export class WorkRequestService {
         let record: Record<string, unknown> = {};
         let grantTo: string | null = null;
         if (input.decision === 'approve') {
+          if (direct && !input.serviceId) {
+            const only=await tx.query<{id:string}>('SELECT id FROM services WHERE project_id=$1 LIMIT 2',[project]);
+            if (only.rows.length===1) input.serviceId=only.rows[0].id;
+          }
           invariant(input.serviceId, 'SERVICE_REQUIRED', 'Chọn hệ thống để tạo việc.', 422);
           invariant((await tx.query('SELECT id FROM services WHERE id=$1 AND project_id=$2', [input.serviceId, project])).rows.length, 'SCOPE_DENIED', 'Hệ thống không thuộc dự án của yêu cầu. Chọn hệ thống khác.', 404);
           // M3: the decider fills an empty slot or changes a proposed person; both are recorded with what was proposed
@@ -284,7 +312,7 @@ export class WorkRequestService {
           const final: People = { assigneeId: input.assigneeId ?? proposed.assigneeId, technicalId: input.technicalId ?? proposed.technicalId, businessId: input.businessId ?? proposed.businessId };
           const filledBySeat = SLOTS.filter(s => !proposed[s] && final[s]);
           const changedBySeat = SLOTS.filter(s => proposed[s] && final[s] !== proposed[s]);
-          // work without an assignee could never be given one: in a project under BoM control the 3/3 ballot only moves an existing assignee (bom.ts)
+          // work without an assignee could never be given one: in a project under BoM control the project decision only moves an existing assignee (bom.ts)
           const a = final.assigneeId;
           invariant(a, 'ASSIGNEE_REQUIRED', 'Chọn người thực hiện trước khi duyệt.', 422);
           invariant(a !== final.technicalId && a !== final.businessId, 'SELF_ACCEPTANCE', 'Người thực hiện phải khác người nghiệm thu. Chọn người nghiệm thu khác.', 422);
@@ -314,7 +342,7 @@ export class WorkRequestService {
         await tx.query('INSERT INTO work_request_events(tenant_id,project_id,request_id,requester_id,actor_id,kind,payload) VALUES($1,$2,$3,$4,$5,$6,$7)',
           [p.tenantId, project, id, request.requester_id, p.id, state, JSON.stringify({ note: input.note, workId: work?.id ?? null, ...record })]);
         if (work) {
-          // M4: the source the 3/3 ballot reads, pointing at this request and its hash, valid for ever (the guard of migration 028 checks it)
+          // M4: the source the project decision reads, pointing at this request and its hash, valid for ever (the guard of migration 028 checks it)
           await tx.query(`INSERT INTO bom_sources(work_id,tenant_id,project_id,source_ref,fingerprint,checked_at,valid_until) VALUES($1,$2,$3,$4,$5,now(),'infinity')`,
             [work.id, p.tenantId, project, 'work_request:' + id, request.request_hash]);
           if (grantTo) await tx.query(`INSERT INTO work_access_grants(tenant_id,project_id,work_id,user_id,source_kind,source_id,granted_by) VALUES($1,$2,$3,$4,'work_request',$5,$6)`,
@@ -323,6 +351,4 @@ export class WorkRequestService {
         }
         return { request: updated, work };
       });
-    });
-  }
 }

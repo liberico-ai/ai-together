@@ -61,7 +61,7 @@ export function BomWorkspace({works,people,viewerId}:{works:{id:string;code:stri
   </>;
 
   return <main className="team-page"><a href="/">← Không gian làm việc</a><h1>Phân công BoM Tech</h1><a href="/bom/progress">Tiến độ và nghiệm thu BoM →</a>
-    <p>Ba thành viên xác nhận trên cùng một phiếu. Phân công mới có hiệu lực trong AI OS khi đủ 3/3.</p>
+    <p>Một ghế BoM của dự án xác nhận. Phân công có hiệu lực ngay khi lưu.</p>
     {works.length>0?<label>Đầu việc<select disabled={busy} onChange={event=>void select(event.target.value)}>
       <option value="">Chọn việc…</option>
       {works.map(work=><option value={work.id} key={work.id}>{work.code} · {work.title}</option>)}
@@ -76,7 +76,7 @@ export function BomWorkspace({works,people,viewerId}:{works:{id:string;code:stri
         <p>Nghiệm thu kỹ thuật · {name(view.work.technical_id)}<br/>Nghiệm thu nghiệp vụ · {name(view.work.business_id)}</p>
         {view.source?<p>Nguồn · {view.source.source_ref}<br/>Đối soát · {localTime(view.source.checked_at)}</p>
           :<p>Chờ đối soát lại nguồn.</p>}
-        {!view.enabled&&<p>Chờ mở phạm vi và đủ ba ghế BoM đã xác minh.</p>}
+        {!view.enabled&&<p>Chờ mở phạm vi và xác minh ghế BoM của bạn.</p>}
       </section>
       {view.enabled&&view.source&&view.allocation.lead_id&&view.work.state!=='done'&&
         <form className="panel action-form" style={{padding:20}} onSubmit={propose} key={view.work.id+'-'+priorId+'-'+view.cards[0]?.proposal.id}>
@@ -96,17 +96,17 @@ export function BomWorkspace({works,people,viewerId}:{works:{id:string;code:stri
           </fieldset>)}
           <button type="button" disabled={parts.length>=20||busy} onClick={()=>setParts(list=>[...list,{...blankPart(),key:crypto.randomUUID()}])}>Thêm phần việc</button>
           <label>Lý do<textarea name="reason" minLength={5} maxLength={2000} required/></label>
-          <button className="primary" disabled={busy}>Gửi phiếu 0/3</button>
+          <button className="primary" disabled={busy}>Xác nhận và chuyển việc</button>
         </form>}
       {view.cards.map(({proposal,votes,receipt})=>{
         const state=proposal.state==='pending'&&Date.parse(proposal.expires_at)<=Date.now()?'expired':proposal.state;
         return <section className="panel" style={{padding:20}} key={proposal.id}>
-          <h2>{stateLabels[state]} · {votes.filter(vote=>vote.choice==='agree').length}/3</h2>
+          <h2>{stateLabels[state]} · {votes.filter(vote=>vote.choice==='agree').length} phiếu đồng ý</h2>
           <p>{name(proposal.proposer_id)} · {localTime(proposal.created_at)} · Dựa trên phiên bản việc {proposal.work_version}</p>
           <p>{proposal.reason}</p>
           <h3>Trước</h3>{show(proposal.before_assignment)}
           <h3>Đề xuất</h3>{show(proposal.proposed_assignment)}
-          <ul>{proposal.seat_ids.map(id=>{
+          <ul>{proposal.seat_ids.filter(id=>state==='pending'||votes.some(v=>v.voter_id===id)).map(id=>{
             const vote=votes.find(item=>item.voter_id===id);
             return <li key={id}>{name(id)} · {vote?choices[vote.choice]+' · '+localTime(vote.created_at):'Chưa xác nhận'}</li>;
           })}</ul>

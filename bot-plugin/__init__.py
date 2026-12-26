@@ -1153,7 +1153,7 @@ def _reminder_value(template, name, value):
     return None
 
 _PM_ACTIONS = {
-    "owner": "BoM đối chiếu người nhận và mốc mới, đổi người cần phiếu 3/3",
+    "owner": "BoM đối chiếu người nhận và mốc mới, đổi người cần một ghế BoM dự án xác nhận",
     "blocked": "BoM gỡ vướng và hẹn mốc kiểm lại",
     "card": "Tìm đúng thẻ LBROS và gắn mã một lần",
     "technical": "Kiểm kỹ thuật phiên bản đã trình",

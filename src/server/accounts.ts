@@ -4,7 +4,7 @@ import { invariant } from './errors';
 import { digest, IdentityService, secret } from './identity';
 import type { Queryable } from './db';
 import type { GrantPermission, Principal, ProjectGrant } from './types';
-import {approvalReady,notifyVoters,verifiedApprovalSeats} from './account-approval';
+import {approvalReady,decideNow,verifiedApprovalSeats} from './account-approval';
 import {DOC_APPROVAL_PREFIX,DOC_APPROVAL_TYPES,docApprovalCode,docApprovalDelta,widensAccess} from './access-grants';
 
 // The three report permissions and the eight doc_approve codes (OQ-31 b). Duplicate values are handled exactly as before: not refused here.
@@ -54,12 +54,16 @@ export function sameGrants(a:ProjectGrant[],b:ProjectGrant[]) {
 }
 
 export class AccountService {
-  // notify is replaceable only so tests can fail a proposal right after its DMs are queued; production uses notifyVoters.
-  constructor(private identity:IdentityService,private notify:typeof notifyVoters=notifyVoters) {}
+  constructor(private identity:IdentityService) {}
 
   private async operator(tx:Queryable,p:Principal) {
-    invariant(p.tenantId===this.identity.tenantId && p.role!=='bot' && p.id===this.identity.adminId,
+    invariant(p.tenantId===this.identity.tenantId && p.role!=='bot' && (p.id===this.identity.adminId || await this.identity.isAccountBom(tx,p.id)),
       'ACCOUNT_ADMIN_REQUIRED','Cần quyền quản trị tài khoản.',403);
+    // Match the existing coordinator lock order. Serializing before locking the
+    // actor avoids two operators holding different voter rows during FK checks.
+    // This lock does not depend on the administrator being online or active.
+    if (p.id!==this.identity.adminId && this.identity.adminId)
+      await tx.query('SELECT id FROM identity.users WHERE id=$1 FOR UPDATE',[this.identity.adminId]);
     const active=await tx.query('SELECT id FROM identity.users WHERE id=$1 AND active AND password_hash IS NOT NULL FOR UPDATE',[p.id]);
     invariant(active.rows.length,'ACCOUNT_ADMIN_REQUIRED','Cần quyền quản trị tài khoản.',403);
     return new Set((await this.identity.grants(tx,p.id)).map(grant=>grant.projectId));
@@ -73,14 +77,17 @@ export class AccountService {
   async list(p:Principal) {
     return this.identity.scope(async tx=>{
       const scope=await this.operator(tx,p);
-      const rows=(await tx.query<Account>(`SELECT ${summary} FROM identity.users u WHERE id<>$1
+      const rows=(await tx.query<Account>(`SELECT ${summary} FROM identity.users u WHERE id<>$1 AND id IS DISTINCT FROM $3::uuid
         AND EXISTS (SELECT 1 FROM identity.memberships WHERE user_id=u.id)
         AND NOT EXISTS (SELECT 1 FROM identity.memberships WHERE user_id=u.id AND NOT project_id=ANY($2::uuid[]))
-        ORDER BY username LIMIT 200`,[p.id,[...scope]])).rows;
+        ORDER BY username LIMIT 200`,[p.id,[...scope],this.identity.adminId])).rows;
       // Task 7c: the open ballots are read one account at a time, before the Promise.all below, so this task issues no query on a busy client
       const pilots=await this.pilotReissues(tx,p,rows.filter(u=>u.active&&!u.activated).map(u=>u.id));
       const changes=new Map<string,OpenAccessChange|null>();
-      for(const user of rows) changes.set(user.id,await this.openAccessChange(tx,user));
+      for(const user of rows) {
+        const change=await this.openAccessChange(tx,user);
+        changes.set(user.id,change?.grants.every(g=>scope.has(g.projectId))?change:null);
+      }
       return Promise.all(rows.map(async user=>({...user,grants:await this.identity.grants(tx,user.id),
         githubId:(await tx.query<{github_id:string}>('SELECT github_id FROM identity.github_links WHERE user_id=$1 AND ended_at IS NULL',[user.id])).rows[0]?.github_id??null,
         pilotReissue:pilots.get(user.id)?.ballot??null,accessChange:changes.get(user.id)??null})));
@@ -111,7 +118,7 @@ export class AccountService {
 
   async pendingRegistrations(p:Principal) {
     return this.identity.scope(async tx=>{
-      await this.operator(tx,p);
+      const scope=await this.operator(tx,p);
       return (await tx.query<{id:string;username:string;name:string;project_interest:string;note:string;created_at:string;
         approval_id:string|null;approval_state:string|null;approval_agreed:number;chairman_agreed:boolean;bom_agreed:number;approval_grants:ProjectGrant[]|null}>(`
         SELECT r.id,r.username,r.name,r.project_interest,r.note,r.created_at,
@@ -127,7 +134,9 @@ export class AccountService {
         FROM identity.registration_requests r
         LEFT JOIN LATERAL (SELECT id,state,grants FROM identity.account_approvals
           WHERE registration_id=r.id ORDER BY created_at DESC LIMIT 1) a ON true
-        WHERE r.state='pending' ORDER BY r.created_at LIMIT 100`)).rows;
+        WHERE r.state='pending' AND r.user_id IS NULL AND NOT EXISTS(
+          SELECT 1 FROM jsonb_array_elements(a.grants) g WHERE NOT ((g->>'projectId')::uuid=ANY($1::uuid[])))
+        ORDER BY r.created_at LIMIT 100`,[[...scope]])).rows;
     });
   }
 
@@ -136,9 +145,12 @@ export class AccountService {
     return this.identity.scope(async tx=>{
       const scope=await this.operator(tx,p);
       const req=(await tx.query<{id:string;username:string;name:string}>(`
-        SELECT id,username,name FROM identity.registration_requests WHERE id=$1 AND state='pending' FOR UPDATE`,
+        SELECT id,username,name FROM identity.registration_requests WHERE id=$1 AND state='pending' AND user_id IS NULL FOR UPDATE`,
         [cmd.requestId])).rows[0];
       invariant(req,'REGISTRATION_NOT_PENDING','Yêu cầu đã xử lý hoặc ngoài phạm vi.',409);
+      const prior=await tx.query<{grants:ProjectGrant[]}>(`SELECT grants FROM identity.account_approvals
+        WHERE registration_id=$1 AND state IN ('pending','approved') FOR UPDATE`,[req.id]);
+      for(const ballot of prior.rows) this.validate(grantsSchema.parse(ballot.grants),scope);
       if(cmd.kind==='reject_registration') {
         await tx.query(`UPDATE identity.account_approvals SET state='rejected',updated_at=now()
           WHERE registration_id=$1 AND state IN ('pending','approved')`,[req.id]);
@@ -149,11 +161,12 @@ export class AccountService {
         return {reviewed:true};
       }
       if(cmd.kind==='approve_registration') {
-        return this.proposeRegistration(tx,p,scope,req.id,cmd.grants,cmd.reason);
+        const staged=await this.proposeRegistration(tx,p,scope,req.id,cmd.grants,cmd.reason);
+        await decideNow(tx,p,staged.approvalId);
       }
       const approvalId=(await tx.query<{id:string}>(`SELECT id FROM identity.account_approvals
         WHERE registration_id=$1 AND state='approved' ORDER BY created_at DESC LIMIT 1`,[req.id])).rows[0]?.id;
-      invariant(approvalId,'APPROVAL_NOT_READY','Chưa có đủ xác nhận của anh và một thành viên BoM.',409);
+      invariant(approvalId,'APPROVAL_NOT_READY','Cần một người duyệt.',409);
       const approval=await approvalReady(tx,this.identity,approvalId,'registration');
       const approvedGrants=grantsSchema.parse((await tx.query<{grants:ProjectGrant[]}>(
         'SELECT grants FROM identity.account_approvals WHERE id=$1',[approval.id])).rows[0].grants);
@@ -164,14 +177,19 @@ export class AccountService {
       invariant(user,'ACCOUNT_EXISTS','Tên đăng nhập đã có; xử lý trùng trước khi cấp lời mời.',409);
       await this.setGrants(tx,user.id,approvedGrants);
       const invitation=await this.issue(tx,p,user.id,user.version,approval.id);
-      await tx.query(`UPDATE identity.account_approvals SET state='issued',updated_at=now()
-        WHERE id=$1`,[approval.id]);
+      await this.markIssued(tx,approval.id);
       await tx.query(`UPDATE identity.registration_requests SET state='approved',reviewed_by=$2,
         reviewed_at=now(),user_id=$3,updated_at=now() WHERE id=$1`,[req.id,p.id,user.id]);
       await this.audit(tx,p,user.id,'registration_approved',
-        {requestId:req.id,approvalId:approval.id,reason:cmd.reason,grants:approvedGrants});
-      return {user,invitation};
+        {requestId:req.id,approvalId:approval.id,reason:cmd.reason,proposedBy:approval.proposer_id,decidedBy:approval.decidedBy,issuedBy:p.id,before:[],after:approvedGrants,grants:approvedGrants,version:user.version});
+      return {user,invitation,approvalId:approval.id};
     });
+  }
+
+  private async markIssued(tx:Queryable,id:string) {
+    const issued=await tx.query(`UPDATE identity.account_approvals SET state='issued',updated_at=clock_timestamp()
+       WHERE id=$1 AND state='approved' AND expires_at>clock_timestamp() RETURNING id`,[id]);
+    invariant(issued.rows.length,'APPROVAL_NOT_READY','Phiếu hết hạn. Cần trình lại.',409);
   }
 
   // The historic exception proves the link to an existing account only. It never authorizes a new invitation.
@@ -190,7 +208,7 @@ export class AccountService {
         AND e.batch_key='pilot-20261111' AND e.expires_at<=clock_timestamp()
         AND r.state='approved' AND r.username=u.username AND u.active AND u.password_hash IS NULL
         AND i.issuer_id=$2 AND i.account_version=u.account_version AND i.consumed_at IS NULL
-        AND i.account_approval_id IS NULL AND i.expires_at<=clock_timestamp()`,[p.tenantId,p.id,ids]);
+        AND i.account_approval_id IS NULL AND i.expires_at<=clock_timestamp()`,[p.tenantId,this.identity.adminId,ids]);
     for(const {user_id,registration_id,approvalId,state} of rows.rows)
       result.set(user_id,{registrationId:registration_id,ballot:{approvalId,state}});
     return result;
@@ -216,12 +234,10 @@ export class AccountService {
     for(const seat of seats) await tx.query(`INSERT INTO identity.account_approval_voters
       (approval_id,tenant_id,seat,user_id) VALUES($1,$2,$3,$4)`,
       [proposal.id,p.tenantId,seat.seat,seat.user_id]);
-    // SPEC-007 (a): one DM per frozen voter, in this same transaction.
-    await this.notify(tx,this.identity,proposal.id,seats,traceId);
     await tx.query(`INSERT INTO identity.events(tenant_id,actor_id,kind,detail)
       VALUES($1,$2,'account_approval_proposed',$3)`,[p.tenantId,p.id,
       JSON.stringify({requestId,approvalId:proposal.id,grants,reason,traceId,pilotVersion})]);
-    return {pendingTelegramApproval:true,approvalId:proposal.id,agreed:0,required:'chairman+1bom'};
+    return {approvalId:proposal.id};
   }
 
   private async setGrants(tx:Queryable,userId:string,grants:ProjectGrant[]) {
@@ -251,44 +267,55 @@ export class AccountService {
     return this.identity.scope(async tx=>{
       const scope=await this.operator(tx,p);
       if(cmd.kind==='invite'){
-        invariant(false,'TELEGRAM_APPROVAL_REQUIRED','Thành viên mới cần đăng ký và xác nhận của Chairman cùng một thành viên BoM.',409);
+        invariant(false,'TELEGRAM_APPROVAL_REQUIRED','Thành viên mới cần đăng ký và được duyệt.',409);
       }
 
-      invariant(cmd.userId!==p.id,'ACCOUNT_SCOPE_DENIED','Tài khoản quản trị được quản lý riêng.',403);
+      invariant(p.id===this.identity.adminId||['propose_access_change','access','propose_pilot_reissue','issue_pilot_reissue','reissue'].includes(cmd.kind),
+        'ACCOUNT_ADMIN_REQUIRED','Cần quyền quản trị tài khoản.',403);
+      invariant(cmd.userId.toLowerCase()!==p.id.toLowerCase() && cmd.userId.toLowerCase()!==this.identity.adminId?.toLowerCase(),'ACCOUNT_SCOPE_DENIED','Tài khoản quản trị được quản lý riêng.',403);
       const user=(await tx.query<Account>(`SELECT ${summary} FROM identity.users WHERE id=$1 FOR UPDATE`,[cmd.userId])).rows[0];
       invariant(user,'ACCOUNT_SCOPE_DENIED','Tài khoản ngoài phạm vi được cấp.',404);
       const before=await this.identity.grants(tx,user.id);
       this.validate(before,scope);
       invariant(user.version===cmd.expectedVersion,'VERSION_CONFLICT','Tài khoản đã thay đổi. Tải lại trước khi lưu.',409);
-      if(cmd.kind==='propose_access_change') return this.proposeAccessChange(tx,p,scope,user,before,cmd.grants,cmd.reason);
+      let directAccess:string|undefined;
+      let decision={proposedBy:p.id,decidedBy:p.id};
+      if(cmd.kind==='propose_access_change') {
+        const staged=await this.proposeAccessChange(tx,p,scope,user,before,cmd.grants,cmd.reason);
+        directAccess=staged.approvalId;
+        await decideNow(tx,p,directAccess);
+      }
       if(cmd.kind==='cancel_access_change') return this.cancelAccessChange(tx,p,user,cmd.approvalId,cmd.reason);
       let pilotApprovalId:string|undefined;
       if(cmd.kind==='propose_pilot_reissue'||cmd.kind==='issue_pilot_reissue') {
         const pilot=(await this.pilotReissues(tx,p,[user.id])).get(user.id);
         invariant(pilot,'INVITATION_UNAVAILABLE','Không có lời mời thử hết hạn phù hợp với tài khoản này.',409);
+        let ballotId:string;
         if(cmd.kind==='propose_pilot_reissue') {
           const ballot=await this.proposeRegistration(tx,p,scope,pilot.registrationId,grantsSchema.parse(before),
             'Cấp lại lời mời, giữ nguyên quyền. '+cmd.reason,user.version);
-          return {user,invitation:undefined,...ballot};
+          await decideNow(tx,p,ballot.approvalId);
+          ballotId=ballot.approvalId;
+        } else {
+          invariant(pilot.ballot.approvalId===cmd.approvalId&&pilot.ballot.state==='approved',
+            'APPROVAL_NOT_READY','Cần đúng phiếu đã được duyệt.',409);
+          ballotId=cmd.approvalId;
         }
-        invariant(pilot.ballot.approvalId===cmd.approvalId&&pilot.ballot.state==='approved',
-          'APPROVAL_NOT_READY','Cần đúng phiếu đã được Chairman và một thành viên BoM duyệt.',409);
-        const approval=await approvalReady(tx,this.identity,cmd.approvalId,'registration');
-        invariant(approval.registration_id===pilot.registrationId&&approval.proposer_id===p.id&&approval.subject_account_version===user.version,
+        const approval=await approvalReady(tx,this.identity,ballotId,'registration');
+        invariant(approval.registration_id===pilot.registrationId&&approval.subject_account_version===user.version,
           'VERSION_CONFLICT','Phiếu không khớp với tài khoản. Tải lại để kiểm tra.',409);
         const frozen=(await tx.query<{grants:unknown}>('SELECT grants FROM identity.account_approvals WHERE id=$1',[approval.id])).rows[0];
         invariant(sameGrants(grantsSchema.parse(frozen.grants),before),'VERSION_CONFLICT','Phạm vi đã đổi. Cần trình lại.',409);
-        const issued=await tx.query(`UPDATE identity.account_approvals SET state='issued',updated_at=now()
-          WHERE id=$1 AND state='approved' AND expires_at>clock_timestamp() RETURNING id`,[approval.id]);
-        invariant(issued.rows.length,'APPROVAL_NOT_READY','Phiếu hết hạn. Cần trình lại.',409);
+        await this.markIssued(tx,approval.id);
+        decision={proposedBy:approval.proposer_id,decidedBy:approval.decidedBy};
         pilotApprovalId=approval.id;
       }
       const nextVersion=user.version+1;
       let accessApprovalId:string|undefined;
       let proposerDetail:{proposedBy:string;proposerNoLongerCoordinator?:true}|undefined;
-      if(cmd.kind==='access') {
-        invariant(user.activated,'TELEGRAM_APPROVAL_REQUIRED',
-          'Tài khoản chờ kích hoạt cần trình lại phạm vi qua Chairman và một thành viên BoM.',409);
+      if(cmd.kind==='access'||cmd.kind==='propose_access_change') {
+        invariant(user.activated && (user.active||p.id===this.identity.adminId),'TELEGRAM_APPROVAL_REQUIRED',
+          'Cần tài khoản đã kích hoạt.',409);
         this.validate(cmd.grants,scope);
         // Reducing access needs no ballot. Widening it needs an approved access-change ballot for this account, frozen at this
         // account version, whose grants are exactly these grants.
@@ -300,7 +327,7 @@ export class AccountService {
             &&sameGrants(grantsSchema.parse(ballot.previous_grants),before),
             'TELEGRAM_APPROVAL_REQUIRED','Mở rộng quyền cần phiếu duyệt Telegram mới.',409);
           // Task 7c: two checks for a ballot a project coordinator proposed only; a ballot the admin proposed goes on exactly as before.
-          if(ballot.proposer_id!==this.identity.adminId?.toLowerCase()) {
+          if(ballot.id!==directAccess&&ballot.proposer_id!==this.identity.adminId?.toLowerCase()) {
             // (1) S1 of the old gate: a coordinator ballot adds doc_approve:* codes to one project and nothing else
             const delta=docApprovalDelta(grantsSchema.parse(ballot.previous_grants),grantsSchema.parse(ballot.grants));
             invariant(delta,'TELEGRAM_APPROVAL_REQUIRED','Mở rộng quyền cần phiếu duyệt Telegram mới.',409);
@@ -310,16 +337,17 @@ export class AccountService {
             // `operator` locked the admin row. Under READ COMMITTED (a plain BEGIN, db.ts) this is the committed value. Under REPEATABLE READ
             // the snapshot would predate that lock, so this read would have to lock, or the echo could match a stale value.
             const actual=(await this.identity.activeProjectRole(tx,ballot.proposer_id,delta.projectId))==='manager';
-            invariant(cmd.proposerIsCoordinator===actual,'VERSION_CONFLICT','Tình trạng người trình đã đổi. Tải lại để xem trước khi áp.',409);
+            invariant(cmd.kind==='access'&&cmd.proposerIsCoordinator===actual,'VERSION_CONFLICT','Tình trạng người trình đã đổi. Tải lại để xem trước khi áp.',409);
             proposerDetail={proposedBy:ballot.proposer_id,...(actual?{}:{proposerNoLongerCoordinator:true as const})};
           }
           const approval=await approvalReady(tx,this.identity,ballot.id,'access_change');
-          await tx.query(`UPDATE identity.account_approvals SET state='issued',updated_at=now() WHERE id=$1`,[approval.id]);
+          await this.markIssued(tx,approval.id);
+          decision={proposedBy:approval.proposer_id,decidedBy:approval.decidedBy};
           accessApprovalId=approval.id;
         }
         await this.setGrants(tx,user.id,cmd.grants);
       }
-      if(cmd.kind==='disable'||cmd.kind==='access'||cmd.kind==='revoke_sessions'){
+      if(cmd.kind==='disable'||cmd.kind==='access'||cmd.kind==='propose_access_change'||cmd.kind==='revoke_sessions'){
         await tx.query('UPDATE identity.sessions SET revoked_at=now(),updated_at=now() WHERE user_id=$1 AND revoked_at IS NULL',[user.id]);
       }
       if(!user.activated) {
@@ -333,7 +361,7 @@ export class AccountService {
       }
       if(cmd.kind==='reissue'||cmd.kind==='cancel')
         invariant(user.active&&!user.activated,'INVITATION_UNAVAILABLE','Tài khoản không còn chờ kích hoạt.',409);
-      if(cmd.kind==='disable'||cmd.kind==='access'){
+      if(cmd.kind==='disable'||cmd.kind==='access'||cmd.kind==='propose_access_change'){
         await tx.query('UPDATE identity.telegram_codes SET consumed_at=now(),updated_at=now() WHERE user_id=$1 AND consumed_at IS NULL',[user.id]);
       }
       if(cmd.kind==='verify_github'||cmd.kind==='unlink_github'){
@@ -353,17 +381,18 @@ export class AccountService {
       if(cmd.kind==='reissue') invariant(approved,'TELEGRAM_APPROVAL_REQUIRED','Chưa có phiếu duyệt Telegram.',409);
       const invitationApproval=pilotApprovalId??(cmd.kind==='reissue'?approved.account_approval_id:undefined);
       const invitation=invitationApproval?await this.issue(tx,p,user.id,nextVersion,invitationApproval):undefined;
-      await this.audit(tx,p,user.id,'account_'+cmd.kind,{
+      const action=cmd.kind==='propose_access_change'?'access':cmd.kind==='propose_pilot_reissue'?'issue_pilot_reissue':cmd.kind;
+      await this.audit(tx,p,user.id,'account_'+action,{
+        ...decision,...(invitationApproval?{before,after:before,approvalId:invitationApproval}:{}),
         reason:cmd.reason,previousVersion:user.version,version:nextVersion,previousActive:user.active,active,...(pilotApprovalId?{approvalId:pilotApprovalId}:{}),
-        ...(cmd.kind==='access'?{before,after:cmd.grants,...(accessApprovalId?{approvalId:accessApprovalId}:{}),...proposerDetail}:{}),
+        ...(cmd.kind==='access'||cmd.kind==='propose_access_change'?{before,after:cmd.grants,...(accessApprovalId?{approvalId:accessApprovalId}:{}),...proposerDetail}:{}),
         ...(cmd.kind==='verify_github'?{githubId:cmd.githubId,sourceId:cmd.sourceId}:{}),
       });
-      return {user:updated,invitation};
+      return {user:updated,invitation,approvalId:invitationApproval??accessApprovalId};
     });
   }
 
-  /** SPEC-007 (b): freeze the account's current grants and version in a ballot that one BoM voter can approve (OQ-29). Memberships and the account
-   * version stay as they are; `access` applies the grants later, only with this approved ballot. */
+  /** Stage a decision for the current version. The caller votes and applies it before commit. */
   private async proposeAccessChange(tx:Queryable,p:Principal,scope:Set<string>,user:Account,before:ProjectGrant[],grants:ProjectGrant[],reason:string) {
     invariant(user.active&&user.activated,'ACCOUNT_INACTIVE','Cần tài khoản đang hoạt động.',409);
     this.validate(grants,scope);
@@ -383,11 +412,9 @@ export class AccountService {
       JSON.stringify(before),p.id,JSON.stringify(grants),reason])).rows[0];
     for(const seat of seats) await tx.query(`INSERT INTO identity.account_approval_voters
       (approval_id,tenant_id,seat,user_id) VALUES($1,$2,$3,$4)`,[proposal.id,p.tenantId,seat.seat,seat.user_id]);
-    await this.notify(tx,this.identity,proposal.id,seats,traceId);
     await this.audit(tx,p,user.id,'access_change_proposed',
       {approvalId:proposal.id,accountVersion:user.version,before,after:grants,reason,traceId,...(expired.length?{expiredApprovalIds:expired}:{})});
-    // Same {user,invitation} shape as every other command; the account itself is unchanged.
-    return {user,invitation:undefined,pendingTelegramApproval:true,approvalId:proposal.id,agreed:0,required:'1bom'};
+    return {approvalId:proposal.id};
   }
 
   /** Task 7c, OQ-36 (d), OQ-49 (a), OQ-51 (b): the account admin closes an open access-change ballot of this account that a project coordinator

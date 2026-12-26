@@ -1,3 +1,4 @@
+import {legacyAllocation,historicalVote} from './legacy-allocation';
 import {afterEach,beforeEach,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {openHarness,type Harness} from './slice1-db';
@@ -27,13 +28,14 @@ const agree=(bom:BomService,id:string,p:Principal,requestKey=key())=>
 const reviseCommand=(assigneeId:string)=>({kind:'revise',expectedVersion:1,assigneeId,technicalId:demoProfiles.technical.id,businessId:demoProfiles.business.id,
   sourceSha:sha,criteria:'Tiêu chí thử nghiệm đủ dài',specUrl:'https://example.com/spec',dueAt:null,note:'Thử ghi theo đường tắt'});
 
-test('DOC-09/T06 two agrees change nothing: assignment, version and receipts stay',async()=>{
+test('DOC-09/T06 two legacy agrees change nothing: assignment, version and receipts stay',async()=>{
   const s=await seedBom(h);
   const bom=new BomService(h.db),work=new WorkService(h.db);
   const before=(await work.detail(pm,s.workId)).work;
-  const {proposal:{id}}=await propose(bom,s);
-  await agree(bom,id,s.roster[0]);
-  const second=await agree(bom,id,s.roster[1]);
+  const {proposal:{id}}=await legacyAllocation(h.operator,s.workId,pm,s.selection);
+  await historicalVote(h.operator,id,s.roster[0]);
+  await historicalVote(h.operator,id,s.roster[1]);
+  const second=(await bom.read(pm,s.workId,[])).cards[0];
   expect(second).toMatchObject({proposal:{state:'pending'},receipt:null});
   expect(second.votes).toHaveLength(2);
   expect((await work.detail(pm,s.workId)).work).toEqual(before);
@@ -46,8 +48,8 @@ test('DOC-09/T07 the third agree applies once with exactly one receipt',async()=
   const s=await seedBom(h);
   const bom=new BomService(h.db),work=new WorkService(h.db);
   const before=(await work.detail(pm,s.workId)).work;
-  const {proposal:{id}}=await propose(bom,s);
-  await agree(bom,id,s.roster[0]);await agree(bom,id,s.roster[1]);
+  const {proposal:{id}}=await legacyAllocation(h.operator,s.workId,pm,s.selection);
+  await historicalVote(h.operator,id,s.roster[0]);await historicalVote(h.operator,id,s.roster[1]);
   const lastKey=key();
   const final=await agree(bom,id,s.roster[2],lastKey);
   expect(final).toMatchObject({proposal:{state:'applied'},receipt:{proposal_id:id,work_version:2}});
@@ -70,47 +72,47 @@ test('PM-05 reject and revise end the round; a changed source or a revoked link 
   const same=async()=>{expect((await work.detail(pm,s.workId)).work).toEqual(before);expect(await n('bom_receipts')).toBe(0);};
   const vote=(id:string,choice:'reject'|'revise')=>bom.command(s.roster[2],{action:'vote',proposalId:id,choice,note:'Cần xem lại phương án'},key());
   // 1 reject
-  const rejected=(await propose(bom,s)).proposal.id;
-  await agree(bom,rejected,s.roster[1]);
+  const rejected=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
+  await historicalVote(h.operator,rejected,s.roster[1]);
   expect(await vote(rejected,'reject')).toMatchObject({proposal:{state:'rejected'},receipt:null});
   await expect(agree(bom,rejected,s.roster[0])).rejects.toMatchObject({code:'PROPOSAL_CLOSED'});
   await same();
   // 2 revise
-  const revised=(await propose(bom,s)).proposal.id;
-  await agree(bom,revised,s.roster[1]);
+  const revised=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
+  await historicalVote(h.operator,revised,s.roster[1]);
   expect(await vote(revised,'revise')).toMatchObject({proposal:{state:'revise'},receipt:null});
   await expect(agree(bom,revised,s.roster[0])).rejects.toMatchObject({code:'PROPOSAL_CLOSED'});
   await same();
   // 3 source changed after 2/3
-  const drift=(await propose(bom,s)).proposal.id;
-  await agree(bom,drift,s.roster[0]);await agree(bom,drift,s.roster[1]);
+  const drift=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
+  await historicalVote(h.operator,drift,s.roster[0]);await historicalVote(h.operator,drift,s.roster[1]);
   await h.operator.query("UPDATE bom_sources SET fingerprint=$1 WHERE work_id=$2",['f'.repeat(64),s.workId]);
   expect(await agree(bom,drift,s.roster[2])).toMatchObject({proposal:{state:'reconcile'},receipt:null});
   await same();
   // 4 Telegram link revoked after 2/3 (the source was changed above, so the next proposal records the changed fingerprint)
-  const revoked=(await propose(bom,s)).proposal.id;
-  await agree(bom,revoked,s.roster[0]);await agree(bom,revoked,s.roster[1]);
-  await h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[member.id]);
-  expect(await agree(bom,revoked,s.roster[2])).toMatchObject({proposal:{state:'reconcile'},receipt:null});
+  const revoked=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
+  await historicalVote(h.operator,revoked,s.roster[0]);await historicalVote(h.operator,revoked,s.roster[1]);
+  await h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[s.roster[2].id]);
+  await expect(agree(bom,revoked,s.roster[2])).rejects.toMatchObject({code:'SCOPE_DENIED'});
   await same();
   expect(await n("bom_proposals WHERE state='applied'")).toBe(0);
 });
 
-test('PM-05/T15 every shortcut around 3/3 is refused',async()=>{
+test('PM-05/T15 every shortcut around a fresh decision is refused',async()=>{
   const s=await seedBom(h);
   const bom=new BomService(h.db),work=new WorkService(h.db);
   const before=(await work.detail(pm,s.workId)).work;
   const third=s.roster[2];
   await expect(work.command(pm,s.workId,reviseCommand(third.id),key())).rejects.toMatchObject({code:'BOM_REQUIRED'});
   await expect(scoped(h.db,pm,tx=>tx.query('UPDATE work_items SET assignee_id=$2 WHERE id=$1',[s.workId,third.id])))
-    .rejects.toThrow('BoM receipt with 3/3 votes required');
+    .rejects.toThrow('Current BoM decision and matching receipt required');
   // a runtime-written receipt for a proposal with only two agrees does not unlock the guard
-  const {proposal:{id}}=await propose(bom,s);
-  await agree(bom,id,s.roster[0]);await agree(bom,id,s.roster[1]);
+  const {proposal:{id}}=await legacyAllocation(h.operator,s.workId,pm,s.selection);
+  await historicalVote(h.operator,id,s.roster[0]);await historicalVote(h.operator,id,s.roster[1]);
   await expect(scoped(h.db,pm,async tx=>{
     await tx.query('INSERT INTO bom_receipts(proposal_id,tenant_id,project_id,work_id,work_version,source_checked_at) VALUES($1,$2,$3,$4,2,now())',[id,ids.tenant,ids.sales,s.workId]);
     await tx.query('UPDATE work_items SET assignee_id=$2,version=2 WHERE id=$1',[s.workId,pm.id]);
-  })).rejects.toThrow('BoM receipt with 3/3 votes required');
+  })).rejects.toThrow('Current BoM decision and matching receipt required');
   for(const cmd of [
     {action:'propose',workId:s.workId,expectedVersion:1,allocation:s.selection,reason:'Bot thử đề xuất phân công'},
     {action:'vote',proposalId:id,choice:'agree',note:'Bot thử bỏ phiếu'},
@@ -147,11 +149,11 @@ test('PM-06 technical and business acceptance are separate events by different p
   expect(both.events.filter(e=>e.kind==='close_ticket')).toHaveLength(1);
 });
 
-test('DOC-08/T17 the implementer cannot accept own work, also after reassignment through 3/3',async()=>{
+test('DOC-08/T17 the implementer cannot accept own work, also after reassignment through a BoM decision',async()=>{
   const s=await seedBom(h);
   const bom=new BomService(h.db),work=new WorkService(h.db);
-  const {proposal:{id}}=await propose(bom,s);
-  for(const seat of [s.roster[1],s.roster[0],s.roster[2]]) await agree(bom,id,seat);
+  const {proposal:{id}}=await legacyAllocation(h.operator,s.workId,pm,s.selection);
+  await agree(bom,id,s.roster[1]);
   // revision:1 and the random evidenceId are never reached: the self-acceptance refusal comes before either is checked
   const accept=(kind:'technical_accept'|'business_accept')=>({kind,expectedVersion:2,sourceSha:sha,revision:1,evidenceId:randomUUID(),confirmed:true,note:'Thử nghiệm thu sau khi đổi vai'});
   expect((await work.detail(pm,s.workId)).work).toMatchObject({assignee_id:pm.id,version:2});

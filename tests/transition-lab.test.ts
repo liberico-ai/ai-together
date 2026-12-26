@@ -1,3 +1,4 @@
+import {takeOffAbove,putBack} from './migration-stack';
 import {handoverStatus} from '../src/server/pm-handover';
 import {BomService} from '../src/server/bom';
 import {member} from './slice1-fixtures';
@@ -22,7 +23,9 @@ test('project handover preserves all seats and requires a verified pilot before 
   try{
     await h.reset();await seedSlice1(h);await seedMembers(h);await seedImport(h);
     const sql=(filename:string)=>readFile('migrations/'+filename+'.sql','utf8');
+    const later=await takeOffAbove(h,34);
     for(const dir of ['rollback/','rollback/','',''])await h.exec(await sql(dir+'034_pm_digest'));
+    await putBack(h,later);
 
     const seats=[pm,reviewer,approver];
     const projects=Object.entries({LBRC:projectIds.lbrc,XECA:projectIds.xeca,'IBS HI':projectIds.ibs}).map(([buLabel,projectId])=>({buLabel,projectId}));
@@ -121,12 +124,8 @@ test('project handover preserves all seats and requires a verified pilot before 
     const evidence=await byStt(23);
     const wave=async(n:number)=>{
       const b=await ballot(n,C);
-      const vote=(id:string)=>bom.command(act(id),{action:'vote',proposalId:b.proposal.id,choice:'agree',note:'Test fixture'},randomUUID());
-      await vote(P);const second=await vote(Q);
-      expect(second.votes.length).toBe(2);expect(second.receipt).toBeNull();
-      expect((await byStt(n)).assignee).toBe(A);
-      const third=await vote(A);
-      expect(third.votes.length).toBe(3);expect(third.receipt).toBeTruthy();
+      expect(b.votes).toHaveLength(1);
+      expect(b.receipt).toBeTruthy();
       const transferred=await byStt(n);
       expect(transferred).toMatchObject({assignee:C,ownerCheck:true,transfer:{from:A,to:C}});
       expect(transferred.reviewers.sort()).toEqual([P,Q].sort());

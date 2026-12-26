@@ -46,7 +46,7 @@ beforeEach(async()=>{
   await user(offRoster.id,'gv7-off-roster',offRoster.name,'viewer');await grant(offRoster.id,ids.sales,'viewer');
   await user(rosterNoGrant,'gv7-roster-nogrant','Tech chưa có dự án thử','viewer');await roster(rosterNoGrant);
   await user(offRosterNoGrant,'gv7-off-nogrant','Người chưa có dự án thử','viewer');
-  // the three BoM seats of sales, each with Telegram linked (the 3/3 ballot needs it)
+  // the three BoM seats of sales, each with Telegram linked (the project decision needs it)
   for(const [i,p] of [pm,reviewer,approver].entries())
     await h.operator.query('INSERT INTO identity.telegram_links(tenant_id,user_id,telegram_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[ids.tenant,p.id,String(930100+i)]);
   await h.operator.query('INSERT INTO bom_scopes(tenant_id,project_id,seat_ids,enabled) VALUES($1,$2,$3,true)',[ids.tenant,ids.sales,[pm.id,reviewer.id,approver.id]]);
@@ -88,12 +88,12 @@ describe('M1 · a BoM seat may be the performer',()=>{
     const other=await approve(pm,s.id,{assigneeId:reviewer.id});
     expect(other).toMatchObject({ok:true,value:{work:{assignee_id:reviewer.id}}});
   });
-  test('M1 the creator still never approves, and the performer still differs from each acceptor',async()=>{
+  test('M1 a BoM creation needs no second decision, and the performer still differs from each acceptor',async()=>{
     const r=await file({},pm);
     expect(await approve(pm,r.id)).toMatchObject({ok:false,code:'SELF_APPROVAL'});
     const s=await file();
     expect(await approve(pm,s.id,{assigneeId:reviewer.id,technicalId:reviewer.id})).toMatchObject({ok:false,code:'SELF_ACCEPTANCE'});
-    expect((await rows('SELECT 1 FROM work_requests WHERE id=ANY($1::uuid[]) AND state=$2',[[r.id,s.id],'pending'])).length).toBe(2);
+    expect((await rows('SELECT 1 FROM work_requests WHERE id=ANY($1::uuid[]) AND state=$2',[[r.id,s.id],'pending'])).length).toBe(1);
   });
 });
 
@@ -162,7 +162,7 @@ describe('M2 · every Team Tech member may be the performer, in every project',(
 
 describe('M3 · at approval the seat may change a proposed person',()=>{
   test('M3 proposed, final and who changed are stored',async()=>{
-    const r=await file({assigneeId:member.id},pm);
+    const r=await file({assigneeId:member.id},rosterTechnical);
     const done=await approve(reviewer,r.id,{assigneeId:tech.id,technicalId:reviewer.id});
     expect(done).toMatchObject({ok:true,value:{work:{assignee_id:tech.id,technical_id:reviewer.id}}});
     const ev=(await rows<{actor_id:string;payload:R}>("SELECT actor_id,payload FROM work_request_events WHERE request_id=$1 AND kind='approved'",[r.id]))[0];
@@ -175,8 +175,8 @@ describe('M3 · at approval the seat may change a proposed person',()=>{
   });
 });
 
-describe('M4 · work approved from a request can be reassigned by the 3/3 ballot',()=>{
-  test('M4 approval writes a source row that points at the request; the 3/3 ballot then moves the performer and grants access',async()=>{
+describe('M4 · work approved from a request can be reassigned by the project decision',()=>{
+  test('M4 approval writes a source row that points at the request; the project decision then moves the performer and grants access',async()=>{
     const r=await file();
     const done=await approve(pm,r.id,{assigneeId:member.id});
     const w=(done as {value:{work:{id:string;version:number}}}).value.work;
@@ -184,9 +184,9 @@ describe('M4 · work approved from a request can be reassigned by the 3/3 ballot
     expect(await rows('SELECT source_ref,fingerprint,valid_until=$2::timestamptz AS forever FROM bom_sources WHERE work_id=$1',[w.id,'infinity'])).toEqual([{source_ref:'work_request:'+r.id,fingerprint:hash,forever:true}]);
     const bom=new BomService(h.db);
     const card=await attempt(()=>bom.command(pm,{action:'propose',workId:w.id,expectedVersion:w.version,allocation:{lead_id:tech.id,parts:[]},reason:'Chia lại cho thành viên Team Tech.'},k()));
-    expect(card).toMatchObject({ok:true,value:{proposal:{state:'pending'}}});
+    expect(card).toMatchObject({ok:true,value:{proposal:{state:'applied'}}});
     const proposalId=(card as {value:{proposal:{id:string}}}).value.proposal.id;
-    for(const seat of [pm,reviewer,approver]) expect(await attempt(()=>bom.command(seat,{action:'vote',proposalId,choice:'agree',note:'Đồng ý chia lại.'},k())),seat.name).toMatchObject({ok:true});
+    expect((await rows("SELECT voter_id FROM bom_votes WHERE proposal_id=$1",[proposalId]))).toEqual([{voter_id:pm.id}]);
     expect((await rows('SELECT assignee_id FROM work_items WHERE id=$1',[w.id]))[0]).toEqual({assignee_id:tech.id});
     expect((await grants(w.id)).map(g=>[g.user_id,g.source_kind,g.source_id])).toEqual([[tech.id,'bom_allocation',proposalId]]);
   });
@@ -216,22 +216,24 @@ describe('M5 · no request waits forever',()=>{
     expect(await approve(bomA,t.id,{serviceId:ids.transportService,assigneeId:tech.id})).toMatchObject({ok:true,value:{request:{decided_by:bomA.id},work:{project_id:ids.transport,assignee_id:tech.id}}});
     expect(await approve(bomA,s.id)).toMatchObject({ok:true,value:{request:{decided_by:bomA.id},work:{project_id:ids.sales}}});
   });
-  test('M5 a BoM Tech does not approve their own request; another BoM Tech does',async()=>{
-    const r=await file({projectId:ids.transport},bomA);
+  test('M5 BoM may create immediately across projects for others only',async()=>{
+    await expect(file({projectId:ids.transport},bomA)).rejects.toMatchObject({code:'SELF_GRANT'});
+    const r=await file({projectId:ids.transport,assigneeId:tech.id},bomA);
     expect(await approve(bomA,r.id,{serviceId:ids.transportService,assigneeId:tech.id})).toMatchObject({ok:false,code:'SELF_APPROVAL'});
-    expect(await approve(bomB,r.id,{serviceId:ids.transportService,assigneeId:tech.id})).toMatchObject({ok:true,value:{request:{decided_by:bomB.id}}});
+    expect(r).toMatchObject({state:'approved',decided_by:bomA.id});
+    expect(await approve(bomB,r.id,{serviceId:ids.transportService,assigneeId:tech.id})).toMatchObject({ok:false,code:'REQUEST_DECIDED'});
   });
-  test('M5 a project seat approves on the web without a Telegram link; the 3/3 ballot still needs every seat linked',async()=>{
+  test('M5 an unrelated unlinked seat does not prevent a linked seat from reallocating',async()=>{
     await h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[approver.id]);
     const r=await file();
     const done=await approve(approver,r.id);
     expect(done).toMatchObject({ok:true,value:{request:{decided_by:approver.id}}});
     const w=(done as {value:{work:{id:string;version:number}}}).value.work;
     const propose=await attempt(()=>new BomService(h.db).command(pm,{action:'propose',workId:w.id,expectedVersion:w.version,allocation:{lead_id:tech.id,parts:[]},reason:'Chia lại thử khi thiếu ghép.'},k()));
-    expect(propose).toMatchObject({ok:false,code:'BOM_UNAVAILABLE'});
+    expect(propose).toMatchObject({ok:true,value:{proposal:{state:'applied'}}});
   });
   test('M5 a roster member who is not BoM Tech, and a member who holds no seat, decide nothing',async()=>{
-    const r=await file({projectId:ids.transport},bomA);
+    const r=await file({projectId:ids.transport},tech);
     for(const who of [tech,member,offRoster]) expect(await approve(who,r.id,{serviceId:ids.transportService,assigneeId:tech.id}),who.name).toMatchObject({ok:false,code:'NOT_FOUND'});
     expect((await rows('SELECT state FROM work_requests WHERE id=$1',[r.id]))[0]).toEqual({state:'pending'});
   });
@@ -300,7 +302,7 @@ describe('M6 · a roster member with no membership signs in',()=>{
 
 describe('M7 · many requests in one approval',()=>{
   test('M7 each request keeps its own event and approver; a failing row does not stop the others; a replay writes nothing new',async()=>{
-    const a=await file({assigneeId:member.id},pm);
+    const a=await file({assigneeId:member.id},rosterTechnical);
     const b=await file();
     const c=await file();
     await approve(reviewer,c.id);
@@ -321,7 +323,7 @@ describe('M7 · many requests in one approval',()=>{
   test('M7 a project with one service needs no choice; a project with several asks for one, row by row',async()=>{
     await h.operator.query(`INSERT INTO services(tenant_id,project_id,name,owner,repository,environment) VALUES($1,$2,'Hệ thống thứ hai','Đội thử','demo/second','Môi trường thử')`,[ids.tenant,ids.sales]);
     const t=await file({projectId:ids.transport,assigneeId:null});
-    const s=await file({assigneeId:null},pm);
+    const s=await file({assigneeId:null},rosterTechnical);
     const out=await attempt(()=>svc().decideMany(bomA,{requestIds:[t.id,s.id],services:[],note:NOTE,assigneeId:tech.id},k()));
     expect(out).toMatchObject({ok:true,value:{results:[{id:t.id,ok:true},{id:s.id,ok:false,code:'SERVICE_REQUIRED'}]}});
   });
@@ -449,7 +451,7 @@ describe('Sau soát · phạm vi, quyền cấp và chạy lại',()=>{
     expect(await grants(w.id)).toHaveLength(1);
   });
   test('revise a coordinator makes a roster member with no membership the assignee of a new revision: the grant is written and traced',async()=>{
-    // a project outside BoM control (the 3/3 ballot would own the assignee otherwise): sales with its scope switched off, and its two demo acceptors
+    // a project outside BoM control (the project decision would own the assignee otherwise): sales with its scope switched off, and its two demo acceptors
     await h.operator.query('UPDATE bom_scopes SET enabled=false WHERE project_id=$1',[ids.sales]);
     const before=(await rows<{version:number}>('SELECT version FROM work_items WHERE id=$1',[ids.pilot]))[0];
     const revised=await attempt(()=>work().command(pm,ids.pilot,{kind:'revise',expectedVersion:before.version,sourceSha:SHA,criteria:'Đạt khi có biên bản kiểm thử.',
@@ -460,7 +462,7 @@ describe('Sau soát · phạm vi, quyền cấp và chạy lại',()=>{
     const me=await sessionOf(rosterNoGrant);
     expect((me as {value:Principal}).value.projectIds).toEqual([ids.sales]);
   });
-  test('live a grant counts at sign-in only while its member holds the work: the 3/3 ballot moving the work away takes the project away',async()=>{
+  test('live a grant counts at sign-in only while its member holds the work: the project decision moving the work away takes the project away',async()=>{
     const r=await file();
     const done=await approve(pm,r.id,{assigneeId:tech.id});
     const w=(done as {value:{work:{id:string;version:number}}}).value.work;
@@ -470,14 +472,14 @@ describe('Sau soát · phạm vi, quyền cấp và chạy lại',()=>{
     // a part owner of the applied receipt still holds the work
     const kept=await attempt(()=>bom.command(pm,{action:'propose',workId:w.id,expectedVersion:w.version,allocation:{lead_id:member.id,parts:[part]},reason:'Chia phần cho thành viên Team Tech.'},k()));
     const keptId=(kept as {value:{proposal:{id:string}}}).value.proposal.id;
-    for(const seat of [pm,reviewer,approver]) expect(await attempt(()=>bom.command(seat,{action:'vote',proposalId:keptId,choice:'agree',note:'Đồng ý chia phần.'},k())),seat.name).toMatchObject({ok:true});
+    expect(kept).toMatchObject({ok:true,value:{receipt:{proposal_id:keptId}}});
     expect((await rows('SELECT assignee_id FROM work_items WHERE id=$1',[w.id]))[0]).toEqual({assignee_id:member.id});
     expect(((await sessionOf(tech.id)) as {value:Principal}).value.projectIds).toContain(ids.sales);
     // the next ballot gives the work to the member alone: the grant stays as history and no longer opens the project
     const v=(await rows<{version:number}>('SELECT version FROM work_items WHERE id=$1',[w.id]))[0].version;
     const moved=await attempt(()=>bom.command(pm,{action:'propose',workId:w.id,expectedVersion:v,allocation:{lead_id:member.id,parts:[]},reason:'Thu lại phần đã chia.'},k()));
     const movedId=(moved as {value:{proposal:{id:string}}}).value.proposal.id;
-    for(const seat of [pm,reviewer,approver]) expect(await attempt(()=>bom.command(seat,{action:'vote',proposalId:movedId,choice:'agree',note:'Đồng ý thu lại.'},k())),seat.name).toMatchObject({ok:true});
+    expect(moved).toMatchObject({ok:true,value:{receipt:{proposal_id:movedId}}});
     expect(await grants(w.id)).not.toHaveLength(0);
     const after=((await sessionOf(tech.id)) as {value:Principal}).value;
     expect(after.projectIds).toEqual([ids.transport]);
@@ -507,7 +509,7 @@ describe('Sau soát · phạm vi, quyền cấp và chạy lại',()=>{
     expect(await rows('SELECT 1 FROM bom_sources WHERE work_id=$1',[ids.pilot])).toEqual([]);
   });
   test('M7 the same bulk call again gets the stored answers even when the services of the project changed in between',async()=>{
-    const a=await file({assigneeId:member.id},pm);
+    const a=await file({assigneeId:member.id},rosterTechnical);
     const body={requestIds:[a.id],services:[],note:NOTE};
     const key=k();
     expect(await attempt(()=>svc().decideMany(reviewer,body,key))).toMatchObject({ok:true,value:{results:[{id:a.id,ok:true}]}});
@@ -524,8 +526,8 @@ describe('Sau cổng Codex · BoM Tech gửi yêu cầu',()=>{
     expect(s).toMatchObject({ok:true,value:{id:bomC.id,projectIds:[],techMember:false,techBom:true}});
     const me=(s as {value:Principal}).value;
     for(const projectId of [ids.sales,ibs.project]) {
-      const filed=await attempt(()=>svc().submit(me,input({projectId})));
-      expect(filed).toMatchObject({ok:true,value:{request:{requester_id:bomC.id,project_id:projectId,state:'pending'}}});
+      const filed=await attempt(()=>svc().submit(me,input({projectId,assigneeId:tech.id})));
+      expect(filed).toMatchObject({ok:true,value:{request:{requester_id:bomC.id,project_id:projectId,state:'approved'}}});
     }
     const mine=await attempt(()=>svc().list(me,{}));
     expect(mine).toMatchObject({ok:true});

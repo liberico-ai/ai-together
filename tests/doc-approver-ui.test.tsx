@@ -70,7 +70,7 @@ describe('document approval on the team screen', () => {
     const request = { id: 'r1', username: 'dang.ky', name: 'Người đăng ký', project_interest: 'Dự án Bán hàng', note: '', created_at: '2026-11-15T00:00:00Z',
       approval_id: null, approval_state: null, approval_agreed: 0, chairman_agreed: false, bom_agreed: 0, approval_grants: null };
     const screen = renderToStaticMarkup(<TeamAccounts initial={[]} requests={[request]} projects={projects} />);
-    expect(screen).toContain('Trình duyệt');
+    expect(screen).toContain('Duyệt và tạo lời mời');
     expect(screen).toContain('Phạm vi dự án');
     expect(screen).not.toContain('doc_approve:');
     expect(screen).not.toContain('Duyệt bản chuẩn');
@@ -82,7 +82,7 @@ describe('document approval on the team screen', () => {
     expect(source).not.toContain('dangerouslySetInnerHTML');
   });
 
-  it('ticking a document type is a widening and offers Trình phiếu đổi quyền; unticking offers Lưu quyền', () => {
+  it('ticking a document type is a widening and offers Duyệt và áp quyền; unticking offers Lưu quyền', () => {
     const none = held([]);
     const untouched = submitted(accountForm(none));
     expect(readGrants(untouched, projects)).toEqual(none);
@@ -91,7 +91,7 @@ describe('document approval on the team screen', () => {
     expect(afterTick).toEqual(held([design]));
     expect(expandsAccess(none, afterTick)).toBe(true);
     const widen = renderToStaticMarkup(<AccessActions expands={expandsAccess(none, afterTick)} busy={false} />);
-    expect(widen).toContain('Trình phiếu đổi quyền');
+    expect(widen).toContain('Duyệt và áp quyền');
     expect(widen).toContain('value="propose_access_change"');
     // an account that holds the code: unticking that box alone is a reduction
     const have = held([design, plan]);
@@ -100,7 +100,7 @@ describe('document approval on the team screen', () => {
     expect(expandsAccess(have, afterUntick)).toBe(false);
     const narrow = renderToStaticMarkup(<AccessActions expands={expandsAccess(have, afterUntick)} busy={false} />);
     expect(narrow).toContain('>Lưu quyền<');
-    expect(narrow).not.toContain('Trình phiếu đổi quyền');
+    expect(narrow).not.toContain('Duyệt và áp quyền');
     // a box ticked on a project where no role is chosen is not a grant at all: readGrants skips that project
     const other = readGrants(retick(submitted(accountForm(have)), 'p-transport-report', design, true), projects);
     expect(other).toEqual(held([design, plan]));
@@ -245,7 +245,7 @@ describe('open ballots on the team screen', () => {
     expect(withValue(html, 'apply_frozen')).toHaveLength(1);
     expect(withValue(html, 'apply_frozen')[0]).toContain('type="submit"');
     expect(html).toContain('>Áp đúng bộ quyền đã được duyệt</button>');
-    expect(html).not.toContain('Đang có phiếu đổi quyền chờ một thành viên BoM.');
+    expect(html).not.toContain('Đang có phiếu đổi quyền chờ một người có quyền duyệt.');
     // F10: no previous grants; a project that is not in the list is shown by its id
     expect(ballot(change({ previousGrants: [] }))).toContain('Quyền hiện tại: chưa có quyền nào');
     const elsewhere = ballot(change({ grants: [{ projectId: 'p-elsewhere', role: 'engineer', reportPermissions: [design] }], previousGrants: [{ projectId: 'p-elsewhere', role: 'engineer', reportPermissions: [] }] }));
@@ -256,7 +256,7 @@ describe('open ballots on the team screen', () => {
   it('a pending ballot shows that it waits for a BoM member and offers no apply button', () => {
     for (const via of [true, false]) {
       const html = ballot(change({ state: 'pending', viaProjectManager: via, proposerIsCoordinator: via ? true : null }));
-      expect(html, String(via)).toContain('Đang có phiếu đổi quyền chờ một thành viên BoM.');
+      expect(html, String(via)).toContain('Đang có phiếu đổi quyền chờ một người có quyền duyệt.');
       expect(html, String(via)).not.toContain('Phiếu đổi quyền đã đủ xác nhận.');
       expect(withValue(html, 'apply_frozen'), String(via)).toHaveLength(0);
       expect(html, String(via)).not.toContain('Áp đúng bộ quyền đã được duyệt');
@@ -320,7 +320,10 @@ describe('open ballots on the team screen', () => {
     expect(ballot(null)).toBe('');
     expect(ballot(undefined)).toBe('');
     const source = await readFile('src/components/team-accounts.tsx', 'utf8');
-    expect(source).toContain('<OpenBallot change={user.accessChange}');
+    expect(source).toContain('<OpenBallot admin={admin} change={user.accessChange}');
+    const scoped = renderToStaticMarkup(<OpenBallot admin={false} change={change({state:'approved'})} projects={projects} busy={false} />);
+    expect(scoped).toContain('value="apply_frozen"');
+    expect(scoped).not.toContain('value="cancel_access_change"');
     expect(source).not.toContain('dangerouslySetInnerHTML');
   });
 

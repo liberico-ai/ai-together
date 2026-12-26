@@ -363,7 +363,7 @@ describe('review UI', () => {
     for (const other of ['Hướng dẫn', 'Kiểm chứng', 'Yêu cầu', 'Mục lục dự án', 'Phiếu thay đổi']) expect(out).not.toContain(other);
     expect(out).not.toContain('Chờ xác định người duyệt');
     expect(drivePanel({ canDesignate: false, approvers: [] }).html()).toContain('Chờ xác định người duyệt');
-    expect(out).toContain('Quyền duyệt bản chuẩn không chỉ định ở đây: quyền này cấp qua phiếu đổi quyền, cần một thành viên BoM đồng ý, ở trang Quản trị tài khoản.');
+    expect(out).toContain('Quyền duyệt bản chuẩn không chỉ định ở đây: quyền này cấp qua phiếu đổi quyền, cần Chairman hoặc một BoM đồng ý, ở trang Quản trị tài khoản.');
   });
 
   it('OQ-34 only a project manager sees Thu hồi, and a revoke needs a basis', () => {

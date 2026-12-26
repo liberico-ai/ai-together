@@ -1,3 +1,4 @@
+import {legacyAdminProposal} from './legacy-approval';
 import {afterEach,beforeEach,describe,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {ZodError} from 'zod';
@@ -25,7 +26,7 @@ const CLOSED={code:'APPROVAL_CLOSED',status:409,message:'Phiếu đã kết thú
 const ADMIN_ONLY={code:'ACCOUNT_ADMIN_REQUIRED',status:403,message:'Cần quyền quản trị tài khoản.'};
 const NOT_AUTHORIZED={code:'APPROVER_NOT_AUTHORIZED',status:403};
 // the detail keys of an `account_access` event that applies an admin ballot, exactly as before this task
-const ADMIN_KEYS=['active','after','approvalId','before','previousActive','previousVersion','reason','version'];
+const ADMIN_KEYS=['active','after','approvalId','before','decidedBy','previousActive','previousVersion','proposedBy','reason','version'];
 const APPLY='Áp đúng bộ quyền đã được duyệt';
 const g=(projectId:string,role:ProjectGrant['role'],...perms:string[]):ProjectGrant=>({projectId,role,reportPermissions:perms as ProjectGrant['reportPermissions']});
 const dp=(t:DocApprovalType)=>docApprovalCode(t);
@@ -93,7 +94,7 @@ describe('the admin applies a coordinator ballot',()=>{
     expect(await openOf(w.subject.id)).toBeNull();
     const event=await applyEvent(made.approvalId);
     expect(event).toMatchObject({user_id:w.subject.id,actor_id:w.admin.id});
-    expect(event.detail).toMatchObject({approvalId:made.approvalId,proposedBy:w.coordinator.id,before:[g(S,'engineer')],after:[g(S,'engineer',dp('design'))]});
+    expect(event.detail).toMatchObject({approvalId:made.approvalId,proposedBy:w.coordinator.id,decidedBy:w.approvers[2].id,before:[g(S,'engineer')],after:[g(S,'engineer',dp('design'))]});
     // only now the member approves the frozen revision, and the canonical pointer moves to it
     const detail=await decide();
     expect(detail.item.decision).toMatchObject({result:'approved',decidedBy:w.subject.id,revisionId:frozen.revisionId});
@@ -148,7 +149,7 @@ describe('the admin applies a coordinator ballot',()=>{
       expect(await stateOf(control.approvalId),name).toBe('issued');
       const kept=(await applyEvent(control.approvalId)).detail;
       expect(kept.proposedBy,name).toBe(w.coordinator.id);
-      expect(Object.keys(kept).sort(),name).toEqual([...ADMIN_KEYS,'proposedBy'].sort());
+      expect(Object.keys(kept).sort(),name).toEqual([...ADMIN_KEYS].sort());
       // the proposer loses the standing; the list says so
       await change();
       expect(await openOf(w.subject.id),name).toMatchObject({approvalId:made.approvalId,viaProjectManager:true,proposerIsCoordinator:false});
@@ -159,7 +160,7 @@ describe('the admin applies a coordinator ballot',()=>{
       const event=await applyEvent(made.approvalId);
       expect(event.user_id,name).toBe(w.subject.id);
       expect(event.detail,name).toMatchObject({proposedBy:w.coordinator.id,proposerNoLongerCoordinator:true});
-      expect(Object.keys(event.detail).sort(),name).toEqual([...ADMIN_KEYS,'proposedBy','proposerNoLongerCoordinator'].sort());
+      expect(Object.keys(event.detail).sort(),name).toEqual([...ADMIN_KEYS,'proposerNoLongerCoordinator'].sort());
     }
   });
 
@@ -187,7 +188,7 @@ describe('the admin applies a coordinator ballot',()=>{
   test('the admin list shows the open ballot of each account and nothing for an account without one',async()=>{
     const made=await propose(w,w.coordinator);
     // the admin's own ballot for reviewer, through the admin path
-    const adminBallot=((await w.accounts.command(w.admin,{kind:'propose_access_change',userId:reviewer.id,expectedVersion:await versionOf(reviewer.id),
+    const adminBallot=((await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:reviewer.id,expectedVersion:await versionOf(reviewer.id),
       reason:'Quản trị trình phiếu thuần duyệt',grants:[g(S,'technical',dp('design'))]})) as {approvalId:string}).approvalId;
     // withdrawn, cancelled, rejected, past the deadline
     const withdrawn=await propose(w,w.coordinator,{userId:approver.id});
@@ -230,9 +231,9 @@ describe('the admin applies a coordinator ballot',()=>{
       // an ordinary widening: one more project, one more report permission
       const before=(await listed(userId) as unknown as {grants:ProjectGrant[]}).grants;
       const after=[...before.map(grant=>grant.projectId===S?{...grant,reportPermissions:[...grant.reportPermissions,'people_read' as const]}:grant),g(T,'engineer')];
-      const made=((await w.accounts.command(w.admin,{kind:'propose_access_change',userId,expectedVersion:await versionOf(userId),
+      const made=((await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId,expectedVersion:await versionOf(userId),
         reason:'Quản trị trình mở rộng thường',grants:after})) as {approvalId:string}).approvalId;
-      await say(w,2,made);
+      await say(w,0,made);
       expect(await openOf(userId),String(i)).toMatchObject({approvalId:made,state:'approved',viaProjectManager:false,proposerIsCoordinator:null});
       const version=await versionOf(userId);
       await expect(applyFrozen(w,userId,fields[i]),String(i)).resolves.toHaveProperty('user.id',userId);
@@ -297,7 +298,7 @@ describe('the admin applies a coordinator ballot',()=>{
     const narrowed=await eventsOf(subjectReason);
     expect(narrowed).toHaveLength(1);
     expect(Object.keys(narrowed[0].detail).sort()).toEqual(ADMIN_KEYS.filter(key=>key!=='approvalId'));
-    expect(narrowed[0].detail).not.toHaveProperty('proposedBy');
+    expect(narrowed[0].detail).toHaveProperty('proposedBy',w.admin.id);
     // a widening without an approved ballot: refused exactly as today, whatever the field says
     const before=await snapshot(w);
     for(const standing of [true,false])
@@ -319,7 +320,7 @@ describe('the admin applies a coordinator ballot',()=>{
     expect(found).toHaveLength(1);
     const event=found[0].detail;
     expect(Object.keys(event).sort()).toEqual(ADMIN_KEYS.filter(key=>key!=='approvalId'));
-    expect(event).not.toHaveProperty('proposedBy');
+    expect(event).toHaveProperty('proposedBy',w.admin.id);
     expect(event).not.toHaveProperty('proposerNoLongerCoordinator');
     // the ballot is now frozen at an older version, as today: still pending in the table, gone from the list
     expect(await stateOf(made.approvalId)).toBe('pending');

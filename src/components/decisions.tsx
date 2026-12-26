@@ -36,12 +36,12 @@ function ReviewBody({ card, people }: { card: ReviewCard; people: Person[] }) {
 }
 
 function ReassignmentBody({ card, people, busy, error, onVote, note = '', onNote, reloadable, onReload }: CardProps & { card: ReassignmentCard }) {
-  // «đủ phiếu» and «đã áp dụng» are two facts. A stored `applied` with no receipt, or with fewer than three agreeing votes, can never be shown as applied: it reads like the service's own fail-closed state.
-  const shown = card.state === 'applied' && (card.appliedReceipt === null || card.quorum.have < 3) ? 'reconcile' : card.state;
+  // «đủ phiếu» and «đã áp dụng» are two facts. A stored `applied` with no receipt, or without a valid agreement, can never be shown as applied: it reads like the service's own fail-closed state.
+  const shown = card.state === 'applied' && (card.appliedReceipt === null || card.quorum.have < card.quorum.needed) ? 'reconcile' : card.state;
   const block = voteBlockCopy(card.actorEligibility.reason);
   return <>
     <h3 className="decision-title" dir="auto">{card.workCode} · {card.title}</h3>
-    <p className="decision-meta">Phiếu chia lại việc 3/3 · dựa trên phiên bản việc {card.revision.workVersion} · hết hạn {formatTime(card.expiresAt)}</p>
+    <p className="decision-meta">Chia lại việc · dựa trên phiên bản việc {card.revision.workVersion} · hết hạn {formatTime(card.expiresAt)}</p>
     {card.summary && <p className="decision-text" dir="auto">{card.summary}</p>}
     <p className="decision-line" data-line="quorum">{reassignmentLabel(shown, card.quorum.have)}</p>
     <p className="decision-line" data-line="applied">{card.appliedReceipt === null ? 'Chưa áp dụng' : shown === 'applied' ? 'Đã áp dụng · biên nhận lúc ' + formatTime(card.appliedReceipt.at) + ' · phiên bản việc ' + card.appliedReceipt.workVersion : RECEIPT_MISMATCH_COPY}</p>
@@ -87,7 +87,7 @@ export function DecisionsBody({ state, cards, error, people, truncated, onRetry,
 
 // ---------- stateful screen ----------
 type VoteItemProps = { card: ReassignmentCard; people: Person[]; onDone: () => Promise<void> };
-/** Holds the typed note and the send state of one 3/3 card. The note survives every error; it is cleared only when the vote was recorded. */
+/** Holds the typed note and the send state of one reassignment card. The note survives every error; it is cleared only when the vote was recorded. */
 function VoteItem({ card, people, onDone }: VoteItemProps) {
   const [note, setNote] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState(''), [reloadable, setReloadable] = useState(false);
   const keys = useRef<KeyStore>({ current: null });
@@ -110,7 +110,7 @@ function VoteItem({ card, people, onDone }: VoteItemProps) {
     reloadable={reloadable} onReload={() => void onDone()} />;
 }
 
-/** What the service returns for one project. The two flags are separate facts (review cards cut at 200 documents, 3/3 cards cut at 30 ballots); the screen says one sentence for either. */
+/** What the service returns for one project. The two flags are separate facts (review cards cut at 200 documents, một phiếu cards cut at 30 ballots); the screen says one sentence for either. */
 export type DecisionsResult = { cards: DecisionCard[]; reviewCardsTruncated?: boolean; reassignmentCardsTruncated?: boolean };
 export type DecisionsProps = { projects: { id: string; name: string }[]; projectId: string | null; initial: DecisionsResult | null; denied: boolean; people: Person[] };
 

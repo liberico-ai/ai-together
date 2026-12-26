@@ -1,3 +1,4 @@
+import {legacyAdminProposal} from './legacy-approval';
 import {afterEach,beforeEach,describe,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {ZodError} from 'zod';
@@ -91,7 +92,7 @@ describe('propose',()=>{
     const votersA=await rows<{seat:string;user_id:string}>(w,'SELECT seat,user_id FROM identity.account_approval_voters WHERE approval_id=$1 ORDER BY seat',[a.approvalId]);
     await w.h.operator.query("UPDATE identity.account_approvals SET state='expired' WHERE id=$1",[a.approvalId]);
     const listed=(await w.accounts.list(w.admin)).find(r=>r.id===w.subject.id)!;
-    const proposed=await w.accounts.command(w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:listed.version,reason:'Quản trị trình cùng thay đổi',grants:rowA.grants});
+    const proposed=await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:listed.version,reason:'Quản trị trình cùng thay đổi',grants:rowA.grants});
     const b=(proposed as {approvalId:string}).approvalId;
     const rowB=await ballotRow(b);
     for(const col of ['kind','subject_user_id','subject_account_version','previous_grants','grants','state']) expect(rowB[col],col).toEqual(rowA[col]);
@@ -108,7 +109,7 @@ describe('propose',()=>{
     const rowA=await ballotRow(a.approvalId);
     await w.h.operator.query("UPDATE identity.account_approvals SET state='expired' WHERE id=$1",[a.approvalId]);
     const listed=(await w.accounts.list(w.admin)).find(r=>r.id===w.subject.id)!;
-    const b=((await w.accounts.command(w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:listed.version,reason:'Quản trị trình cùng thay đổi',grants:rowA.grants})) as {approvalId:string}).approvalId;
+    const b=((await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:listed.version,reason:'Quản trị trình cùng thay đổi',grants:rowA.grants})) as {approvalId:string}).approvalId;
     const dms=(id:string)=>rows<Record<string,unknown>>(w,`SELECT template,payload,audience,recipient_user_id,target_chat_id,dedupe_key FROM outbox_messages
      WHERE dedupe_key LIKE $1 ORDER BY recipient_user_id`,['account_approval.pending:'+id+':%']);
     const [da,db]=[await dms(a.approvalId),await dms(b)];
@@ -121,12 +122,12 @@ describe('propose',()=>{
     }
   });
 
-  test("same tally, same deadline: one BoM agreeing approves, the Chairman alone does not, the Chairman's rejection closes",async()=>{
+  test("same tally, same deadline: one BoM agreeing approves, the Chairman alone also does, the Chairman's rejection closes",async()=>{
     const one=await propose(w,w.coordinator);
     const two=await propose(w,w.coordinator,{userId:reviewer.id});
     const three=await propose(w,w.coordinator,{userId:approver.id});
     await say(w,0,one.approvalId);                       // Chairman alone
-    expect((await ballotRow(one.approvalId)).state).toBe('pending');
+    expect((await ballotRow(one.approvalId)).state).toBe('approved');
     await say(w,2,two.approvalId);                       // one BoM seat
     expect((await ballotRow(two.approvalId)).state).toBe('approved');
     await say(w,0,three.approvalId,'reject');            // the Chairman rejects
@@ -149,7 +150,7 @@ describe('propose',()=>{
   });
 
   test('OQ-35 when the proposer is the only BoM seat able to vote, no ballot opens and the answer is the same for every subject',async()=>{
-    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[2].id,w.approvers[3].id]]);
+    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[0].id,w.approvers[2].id,w.approvers[3].id]]);
     const before=await snapshot(w);
     const results=[await refusal(propose(w,w.seatCoordinator)),await refusal(propose(w,w.seatCoordinator,{userId:w.transportMember.id})),
       await refusal(propose(w,w.seatCoordinator,{userId:randomUUID()}))];
@@ -159,6 +160,7 @@ describe('propose',()=>{
   });
 
   test("OQ-35 when removing the proposer's and the subject's seats leaves no BoM seat, no ballot opens and the answer does not tell who holds a seat",async()=>{
+    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[w.admin.id]);
     await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[w.approvers[3].id]);
     await setProjectRole(w,w.approvers[2].id,S,'engineer');
     const before=await snapshot(w);
@@ -170,6 +172,7 @@ describe('propose',()=>{
   });
 
   test('a subject who holds the only other BoM seat gets the same answer as any ineligible member',async()=>{
+    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[w.admin.id]);
     await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[1].id,w.approvers[3].id]]);
     await setProjectRole(w,w.approvers[2].id,S,'engineer');
     const seatSubject=await refusal(propose(w,w.coordinator,{userId:w.approvers[2].id}));
@@ -315,7 +318,7 @@ describe('propose',()=>{
     const padded=await propose(w,w.coordinator,{userId:reviewer.id,reason:' '+'a'.repeat(298)+' '});
     expect((await ballotRow(padded.approvalId)).reason).toBe(reasonPrefix(w.coordinator.name,false)+'a'.repeat(298));
     // an open ballot of the account admin for that person
-    await w.accounts.command(w.admin,{kind:'propose_access_change',userId:approver.id,expectedVersion:1,reason:'Quản trị trình trước',grants:[g(S,'business','quality_review')]});
+    await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:approver.id,expectedVersion:1,reason:'Quản trị trình trước',grants:[g(S,'business','quality_review')]});
     const clash=await refusal(propose(w,w.coordinator,{userId:approver.id}));
     expect(clash).toEqual({code:'APPROVAL_PENDING',status:409,message:PENDING});
   });
@@ -458,11 +461,12 @@ describe('propose',()=>{
     await run('P9',c,true,()=>propose(w,c,{expectedTypes:['plan']}));
     await grantDocApproval(w.h,reviewer.id,S,['design']);
     await run('P10',c,true,()=>propose(w,c,{userId:reviewer.id,expectedTypes:['design']}));
-    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[2].id,w.approvers[3].id]]);
+    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[0].id,w.approvers[2].id,w.approvers[3].id]]);
     await run('P7',w.seatCoordinator,true,()=>propose(w,w.seatCoordinator));
     await w.h.operator.query('INSERT INTO identity.telegram_links(tenant_id,user_id,telegram_id) VALUES($1,$2,$3),($1,$4,$5)',
       [ids.tenant,w.approvers[2].id,w.approvers[2].telegram,w.approvers[3].id,w.approvers[3].telegram]);
     await propose(w,c);
+    await w.h.operator.query('INSERT INTO identity.telegram_links(tenant_id,user_id,telegram_id) VALUES($1,$2,$3)',[ids.tenant,w.admin.id,w.approvers[0].telegram]);
     await resetThrottle(w);
     const beforeResend=await snapshot(w);
     expect((await propose(w,c)).replayed).toBe(true);
@@ -482,7 +486,7 @@ describe('propose',()=>{
     await w.h.operator.query("UPDATE identity.account_approvals SET created_at=created_at-interval '1 minute' WHERE id=$1",[a.approvalId]);
     await propose(w,w.coManager,{userId:approver.id});                                  // someone else's
     const adminTarget=await newMember('admin-target');
-    await w.accounts.command(w.admin,{kind:'propose_access_change',userId:adminTarget,expectedVersion:1,reason:'Quản trị trình phiếu thuần duyệt',grants:[g(S,'engineer',dp('design'))]});
+    await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:adminTarget,expectedVersion:1,reason:'Quản trị trình phiếu thuần duyệt',grants:[g(S,'engineer',dp('design'))]});
     const rejected=await propose(w,w.coordinator,{userId:await newMember('rejected')});
     await say(w,0,rejected.approvalId,'reject');
     const overdue=await propose(w,w.coordinator,{userId:await newMember('overdue')});

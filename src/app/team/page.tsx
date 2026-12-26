@@ -17,10 +17,10 @@ export default async function TeamPage() {
     if(error instanceof AppError && error.status===401) redirect('/login');
     return <main className="failure"><h1>Chưa mở được tài khoản</h1><a href="/">Về trang chính</a></main>;
   }
-  if(!principal.accountAdmin) return <main className="failure"><h1>Cần quyền quản trị tài khoản</h1><a href="/">Về trang chính</a></main>;
+  if(!principal.accountAdmin&&!principal.accountOperator) return <main className="failure"><h1>Cần quyền quản trị tài khoản</h1><a href="/">Về trang chính</a></main>;
   const [accounts,requests,workspace]=await Promise.all([
     new AccountService(identity).list(principal),new AccountService(identity).pendingRegistrations(principal),
     new WorkService(await database()).workspace(principal),
   ]);
-  return <TeamAccounts initial={accounts} requests={requests} projects={workspace.projects}/>;
+  return <TeamAccounts admin={principal.accountAdmin===true} initial={accounts} requests={requests} projects={workspace.projects}/>;
 }

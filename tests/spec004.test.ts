@@ -1,3 +1,4 @@
+import {legacyAllocation,historicalVote} from './legacy-allocation';
 import { afterEach,beforeEach,expect,test } from 'vitest';
 import { createHash,randomUUID } from 'node:crypto';
 import { embeddedDatabase,pooledDatabase,scoped,type Database } from '../src/server/db';
@@ -21,8 +22,9 @@ let db:Database, operator:Database, bom:BomService, work:WorkService;
 const key=()=>randomUUID();
 const selection={lead_id:manager.id,parts:[{owner_id:quyen.id,output:'Hồ sơ bàn giao triển khai thử',
   criteria:'Có kết quả kiểm tra và mốc ghi nhận',dueAt:null,dependency:''}]};
-const submit=(allocation=selection,priorId?:string)=>bom.command(manager,
-  {action:'propose',workId:stt5,expectedVersion:1,allocation,reason:'Phân công mô phỏng trong bản thử',priorId},key());
+const legacy=()=>legacyAllocation(operator,stt5,manager,selection);
+const submit=(allocation=selection,priorId?:string,commandKey=key())=>bom.command(manager,
+  {action:'propose',workId:stt5,expectedVersion:1,allocation,reason:'Phân công mô phỏng trong bản thử',priorId},commandKey);
 const agree=(proposalId:string,p:Principal,requestKey=key())=>bom.command(p,
   {action:'vote',proposalId,choice:'agree',note:'Xác nhận bằng phiên thử nghiệm'},requestKey);
 
@@ -63,23 +65,15 @@ afterEach(async()=>{
   await operator.close();
 });
 
-test('STT 5 applies once at 3/3 and preserves the LBRC014 SHA and acceptance snapshot',async()=>{
+test('a proposing seat applies one allocation and preserves the original SHA and acceptance snapshot',async()=>{
   const original=(await work.detail(manager,stt5)).work;
   const reconciliation=(await work.workspace(manager)).reconciliations;
   expect(reconciliation[0]).toMatchObject({code:'LBRC014',source_sha:sha,result:{acceptedSha:null}});
-  const sent=await submit();
-  const id=sent.proposal.id;
-  expect(sent).toMatchObject({proposal:{source_ref:source,state:'pending'},votes:[],receipt:null});
-  await agree(id,quyen);
-  const second=await agree(id,manager);
-  expect(second).toMatchObject({proposal:{state:'pending'},receipt:null});
-  expect(second.votes).toHaveLength(2);
-  expect((await work.detail(manager,stt5)).work).toEqual(original);
-  const lastKey=key();
-  const final=await Promise.all([agree(id,third,lastKey),agree(id,third,lastKey)]);
-  expect(final[0]).toMatchObject({proposal:{state:'applied'},receipt:{proposal_id:id,work_version:2}});
-  expect(final[0].votes).toHaveLength(3);
-  expect(final[1].receipt).toEqual(final[0].receipt);
+  const commandKey=key();
+  const sent=await submit(selection,undefined,commandKey);
+  expect(sent).toMatchObject({proposal:{source_ref:source,state:'applied'},receipt:{proposal_id:sent.proposal.id,work_version:2}});
+  expect(sent.votes).toHaveLength(1);
+  expect((await submit(selection,undefined,commandKey)).receipt).toEqual(sent.receipt);
   const after=await work.detail(manager,stt5);
   expect(after.work).toMatchObject({assignee_id:manager.id,version:2,revision:original.revision,state:'doing',source_sha:null});
   expect(after.events.filter(event=>event.kind==='bom_allocation_applied')).toHaveLength(1);
@@ -89,30 +83,29 @@ test('STT 5 applies once at 3/3 and preserves the LBRC014 SHA and acceptance sna
 });
 
 test('two proposals at the same version create just one receipt',async()=>{
-  const candidates=await Promise.all([submit(),submit({...selection,lead_id:third.id})]);
-  for(const {proposal} of candidates) {await agree(proposal.id,quyen);await agree(proposal.id,manager);}
-  const outcomes=await Promise.all(candidates.map(({proposal})=>agree(proposal.id,third)));
-  expect(outcomes.map(item=>item.proposal.state).sort()).toEqual(['applied','reconcile']);
-  expect(outcomes.filter(item=>item.receipt)).toHaveLength(1);
+  const results=await Promise.allSettled([submit(),submit({...selection,lead_id:third.id})]);
+  expect(results.filter(r=>r.status==='fulfilled')).toHaveLength(1);
+  expect(results.find(r=>r.status==='rejected')).toMatchObject({reason:{code:'VERSION_CONFLICT'}});
+  expect((await operator.query('SELECT * FROM bom_receipts WHERE work_id=$1',[stt5])).rows).toHaveLength(1);
   expect((await work.detail(manager,stt5)).work.version).toBe(2);
 });
 
 test('source drift after 2/3 holds the work for reconciliation',async()=>{
-  const {proposal:{id}}=await submit();
-  await agree(id,quyen);await agree(id,manager);
+  const {proposal:{id}}=await legacy();
+  await historicalVote(operator,id,quyen);await historicalVote(operator,id,manager);
   await operator.query('UPDATE bom_sources SET fingerprint=$1 WHERE work_id=$2',[digest('nguồn đã thay đổi'),stt5]);
   expect(await agree(id,third)).toMatchObject({proposal:{state:'reconcile'},receipt:null});
   expect((await work.detail(manager,stt5)).work.version).toBe(1);
 });
 
-test('a revised proposal starts from 0/3 and keeps the previous decisions',async()=>{
-  const {proposal:{id}}=await submit();
-  await agree(id,manager);
+test('a revised proposal applies immediately and keeps the previous decisions',async()=>{
+  const {proposal:{id}}=await legacy();
+  await historicalVote(operator,id,manager);
   const revised=await bom.command(third,{action:'vote',proposalId:id,choice:'revise',note:'Điều chỉnh phần bàn giao'},key());
   expect(revised.proposal.state).toBe('revise');
   await expect(agree(id,quyen)).rejects.toMatchObject({code:'PROPOSAL_CLOSED'});
   const next=await submit({...selection,lead_id:third.id},id);
-  expect(next).toMatchObject({proposal:{prior_id:id,state:'pending'},votes:[],receipt:null});
+  expect(next).toMatchObject({proposal:{prior_id:id,state:'applied'},receipt:{work_version:2}});
   expect((await bom.read(manager,stt5,[])).cards.find(card=>card.proposal.id===id)?.votes).toHaveLength(2);
 });
 
@@ -129,14 +122,13 @@ test('cross-BU, cross-tenant, chair and forged actor cannot access decisions',as
   }
 });
 
-test('revise cannot bypass 3/3, and BoM vote never grants acceptance',async()=>{
+test('revise cannot bypass a decision, and BoM vote never grants acceptance',async()=>{
   await expect(work.command(manager,stt5,{kind:'revise',expectedVersion:1,assigneeId:third.id,
     technicalId:demo.technical.id,businessId:demo.business.id,sourceSha:sha,criteria:'Tiêu chí thử nghiệm',
     specUrl:'https://example.com/spec',dueAt:null,note:'Thử ghi theo API cũ'},key())).rejects.toMatchObject({code:'BOM_REQUIRED'});
   await expect(scoped(db,manager,tx=>tx.query('UPDATE work_items SET assignee_id=$2 WHERE id=$1',[stt5,third.id])))
-    .rejects.toThrow('BoM receipt with 3/3 votes required');
+    .rejects.toThrow('Current BoM decision and matching receipt required');
   const {proposal:{id}}=await submit();
-  await agree(id,manager);await agree(id,quyen);await agree(id,third);
   await expect(work.command(quyen,stt5,{kind:'technical_accept',expectedVersion:2,sourceSha:sha,
     revision:1,evidenceId:randomUUID(),confirmed:true,note:'Thử nghiệm thu sau khi đổi vai'},key()))
     .rejects.toMatchObject({code:'SELF_ACCEPTANCE'});
@@ -144,30 +136,30 @@ test('revise cannot bypass 3/3, and BoM vote never grants acceptance',async()=>{
 
 test('revoked Telegram and out-of-project recipients prevent application',async()=>{
   await expect(submit({...selection,lead_id:demo.customer.id})).rejects.toMatchObject({code:'INVALID_ASSIGNMENT'});
-  const {proposal:{id}}=await submit();
-  await agree(id,manager);await agree(id,quyen);
-  await operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[quyen.id]);
-  expect(await agree(id,third)).toMatchObject({proposal:{state:'reconcile'},receipt:null});
+  const {proposal:{id}}=await legacy();
+  await historicalVote(operator,id,manager);await historicalVote(operator,id,quyen);
+  await operator.query('DELETE FROM identity.telegram_links WHERE user_id=$1',[third.id]);
+  await expect(agree(id,third)).rejects.toMatchObject({code:'SCOPE_DENIED'});
   expect((await work.detail(manager,stt5)).work.version).toBe(1);
 });
 
 test('reject, cancel and expiry all preserve the original STT 5 assignment',async()=>{
-  const rejected=(await submit()).proposal.id;
-  await agree(rejected,manager);
+  const rejected=(await legacy()).proposal.id;
+  await historicalVote(operator,rejected,manager);
   expect(await bom.command(third,{action:'vote',proposalId:rejected,choice:'reject',note:'Cần xem lại phương án'},key()))
     .toMatchObject({proposal:{state:'rejected'},receipt:null});
-  const cancelled=(await submit()).proposal.id;
+  const cancelled=(await legacy()).proposal.id;
   expect(await bom.command(manager,{action:'cancel',proposalId:cancelled,note:'Rút phiếu thử nghiệm'},key()))
     .toMatchObject({proposal:{state:'cancelled'},receipt:null});
-  const expired=(await submit()).proposal.id;
+  const expired=(await legacy()).proposal.id;
   await operator.query("UPDATE bom_proposals SET expires_at=now()-interval '1 second' WHERE id=$1",[expired]);
   expect(await agree(expired,manager)).toMatchObject({proposal:{state:'expired'},votes:[],receipt:null});
   expect((await work.detail(manager,stt5)).work).toMatchObject({assignee_id:quyen.id,version:1,state:'doing'});
 });
 
 test('receipt write failure rolls back the third vote and assignment together',async()=>{
-  const {proposal:{id}}=await submit();
-  await agree(id,manager);await agree(id,quyen);
+  const {proposal:{id}}=await legacy();
+  await historicalVote(operator,id,manager);await historicalVote(operator,id,quyen);
   await operator.query(`CREATE OR REPLACE FUNCTION spec004_reject_receipt() RETURNS trigger
     LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture receipt failure'; END $$`);
   await operator.query(`CREATE TRIGGER spec004_reject_receipt BEFORE INSERT ON bom_receipts

@@ -77,7 +77,7 @@ export function ProgressWorkspace({initial,people,viewer,handover,today=vnParts(
     finally{setBusy(false);}
   }
   return <main className={css.page}>
-    <header><a href="/">← Không gian làm việc</a><a href="/bom">Chia lại việc · 3/3</a></header>
+    <header><a href="/">← Không gian làm việc</a><a href="/bom">Chia lại việc</a></header>
     <h1>Tiến độ và nghiệm thu BoM</h1>
     <p>Chọn BU để rà từng việc. Việc nội bộ cập nhật tại đây. Việc BU nghiệm thu chỉ gắn mã và mở thẻ LBROS.</p>
     <nav aria-label="Chọn BU">{[...new Set(rows.map(r=>r.bu))].map(x=><button key={x} disabled={busy} aria-pressed={bu===x}
@@ -94,19 +94,19 @@ export function ProgressWorkspace({initial,people,viewer,handover,today=vnParts(
       {bu==='IBS HI'&&handover&&scoped.some(r=>r.project===handover.project&&r.domain==='IBS_HI'&&r.code===handover.pilot)&&
         <section aria-label="Bàn giao dự án" className={css.info}>
           <strong>{handover.lead} điều phối và nhận báo cáo · {handover.support} hỗ trợ {handover.worker}</strong>
-          <p>{handover.pilot} · {!handover.assigned?'Chờ phiếu được duyệt 3/3':handover.confirmed?
-            'Đã chuyển và xác nhận người làm. Đối chiếu từng việc tiếp theo.':'Đã chuyển 3/3. Chờ chốt người làm và mốc tiếp theo.'}</p>
+          <p>{handover.pilot} · {!handover.assigned?'Chờ phiếu được duyệt':handover.confirmed?
+            'Đã chuyển và xác nhận người làm. Đối chiếu từng việc tiếp theo.':'Đã chuyển. Chờ chốt người làm và mốc tiếp theo.'}</p>
           {!handover.eligible&&<p>Cần quyền kỹ sư tại dự án cho {handover.worker} trước khi giao việc.</p>}
           {!handover.linked&&<p>{handover.worker} cần tự ghép Telegram. Khi chưa gửi được, {handover.lead} nhận cảnh báo.</p>}
           <p>Còn {handover.remaining} việc mở đứng tên đầu mối cũ cần rà. Giữ riêng việc đã báo xong để kiểm bằng chứng.</p>
-          <small>Trạng thái lúc mở trang · <a href="/bom/progress">Cập nhật</a> · <a href="/bom">Mở phiếu 3/3</a></small>
+          <small>Trạng thái lúc mở trang · <a href="/bom/progress">Cập nhật</a> · <a href="/bom">Mở phiếu BoM</a></small>
         </section>}
       <div className={css.metrics}>{metrics.map(k=><button key={k} disabled={busy} aria-pressed={filter===k}
         onClick={()=>{setFilter(k);search('');switchTo('');}}>
         <b>{pm.count(k)}</b>{tabs[k]}</button>)}</div>
       <p>{pm.count('evidence')} cần đối chiếu bằng chứng · {pm.count('review')} đang trình duyệt · {pm.count('done')} đủ hai chữ ký.</p>
       <small>Một việc có thể xuất hiện ở nhiều bộ lọc. Hạn và trạng thái của thẻ đã gắn chỉ xem tại LBROS.</small>
-      {pm.pressure.map(([id,n])=><p key={id}>{name(id)} có {n} việc quá hạn cần xử lý. BoM cân nhắc đổi thứ tự hoặc chia lại qua phiếu 3/3.</p>)}
+      {pm.pressure.map(([id,n])=><p key={id}>{name(id)} có {n} việc quá hạn cần xử lý. BoM cân nhắc đổi thứ tự hoặc chia lại qua phiếu BoM.</p>)}
       <h3>BoM nên xem trước</h3>
       {pm.actions.slice(0,3).map(({row,recipient,action,flags,due})=>
         <button className={css.advice} key={row.id} disabled={busy} onClick={()=>{setFilter('all');search('');switchTo(row.id);}}>
@@ -185,7 +185,7 @@ function Review({r,name,viewer,send,busy,advice}:{advice:ReturnType<typeof asses
           <label className={css.tick}><input required type="checkbox" key={vote}/>Tôi đã đối chiếu đúng phiên bản và có thẩm quyền cho quyết định này.</label>
           <button className={css.primary}>{vote==='return'?'Trả lại và giữ lịch sử':h.techOK?'Xác nhận đầu ra và hoàn tất':'Xác nhận đạt kỹ thuật'}</button>
         </>:<>
-          {r.ownerCheck&&!r.external&&<p className={css.warn}>{priority?'Người nhận và đầu mối BU cần xác nhận hiện trạng, vướng mắc và mốc tiếp theo. Chỉ một người dẫn nguồn kết luận tại đây. ':''}Tên đầu mối trên bảng khác người nhận hoặc còn trống. Nếu đổi người, dùng <a href="/bom">phiếu 3/3</a>.</p>}
+          {r.ownerCheck&&!r.external&&<p className={css.warn}>{priority?'Người nhận và đầu mối BU cần xác nhận hiện trạng, vướng mắc và mốc tiếp theo. Chỉ một người dẫn nguồn kết luận tại đây. ':''}Tên đầu mối trên bảng khác người nhận hoặc còn trống. Nếu đổi người, dùng <a href="/bom">phiếu BoM</a>.</p>}
           {!r.external&&<div className={css.filters}>
             <button type="button" aria-pressed={mode==='progress'} onClick={()=>setMode('progress')}>Xác nhận tiến độ</button>
             <button type="button" disabled={priority} aria-pressed={mode==='handoff'} onClick={()=>setMode('handoff')}>Trình nghiệm thu</button>

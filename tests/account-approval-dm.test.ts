@@ -1,3 +1,4 @@
+import {legacyRegistration} from './legacy-approval';
 import {afterEach,beforeEach,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {openHarness,type Harness} from './slice1-db';
@@ -41,8 +42,8 @@ async function request(username:string,name='Người đăng ký DM') {
  if(!found) throw new Error('registration not found');
  return found.id;
 }
-async function propose(requestId:string,service=accounts) {
- const result=await service.registrationDecision(admin,{kind:'approve_registration',requestId,grants,reason});
+async function propose(requestId:string,notify=notifyVoters) {
+ const result=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId,grants,reason},notify);
  if(!('approvalId' in result)||!result.approvalId) throw new Error('approval not proposed');
  return result.approvalId;
 }
@@ -81,7 +82,7 @@ test('a proposal that fails leaves no DM row',async()=>{
   await tx.query('INSERT INTO identity.account_approval_voters(approval_id,tenant_id,seat,user_id) VALUES($1,$2,$3,$4)',
    [approvalId,ids.tenant,'chairman',admin.id]);
  };
- await expect(propose(requestId,new AccountService(identity,failing))).rejects.toThrow();
+ await expect(propose(requestId,failing)).rejects.toThrow();
  expect(written).toBe(4);
  expect(await count('outbox_messages')).toBe(0);
  expect(await count('identity.account_approvals')).toBe(0);
@@ -122,10 +123,10 @@ test('the DM has a delivery receipt of its own, separate from the vote',async()=
  const before=await row(bom.telegram);
  expect(before).toMatchObject({state:'leased',delivered_at:null,acknowledged_at:null});
  const web=await identity.telegramPrincipal(bom.telegram);
- expect(await ballot.voteForPrincipal(web,approvalId,'agree')).toMatchObject({state:'approved'});
+ await expect(ballot.voteForPrincipal(web,approvalId,'agree')).rejects.toMatchObject({code:'APPROVAL_CLOSED'});
  const acked=await row(bom.telegram);
  expect(acked).toMatchObject({state:'leased',delivered_at:null,version:before.version});
- expect(acked.acknowledged_at).not.toBeNull();
+ expect(acked.acknowledged_at).toBeNull();
  expect(await count('delivery_receipts')).toBe(1);
  // the gateway receipt still lands on the acknowledged row, and the acknowledgement stays as it was
  expect(await outbox.report({receipts:[receipt(bom.telegram)]})).toMatchObject({accepted:1});
@@ -164,7 +165,7 @@ test('(6) a ballot tapped in a group, tapped again, or tapped on an old card rec
  await expect(ballot.vote(chair.telegram,'-1000000000001','group',approvalId,'agree')).rejects.toMatchObject({code:'PRIVATE_CHAT_REQUIRED'});
  expect(await votes()).toBe(0);
  expect(await ack(chair.id)).toBeNull();
- expect(await ballot.vote(chair.telegram,chair.telegram,'private',approvalId,'agree')).toMatchObject({state:'pending',replayed:false});
+ expect(await ballot.vote(chair.telegram,chair.telegram,'private',approvalId,'agree')).toMatchObject({state:'approved',replayed:false});
  const first=await ack(chair.id);
  expect(first).not.toBeNull();
  expect(await ballot.vote(chair.telegram,chair.telegram,'private',approvalId,'agree')).toMatchObject({replayed:true});
@@ -172,10 +173,10 @@ test('(6) a ballot tapped in a group, tapped again, or tapped on an old card rec
  expect(await ack(chair.id)).toEqual(first);
  await expect(ballot.vote(chair.telegram,chair.telegram,'private',approvalId,'reject')).rejects.toMatchObject({code:'VOTE_LOCKED'});
  expect(await votes()).toBe(1);
- expect(await ballot.vote(bom.telegram,bom.telegram,'private',approvalId,'agree')).toMatchObject({state:'approved'});
+ await expect(ballot.vote(bom.telegram,bom.telegram,'private',approvalId,'agree')).rejects.toMatchObject({code:'APPROVAL_CLOSED'});
  // an old card on a closed ballot
  await expect(ballot.vote(late.telegram,late.telegram,'private',approvalId,'agree')).rejects.toMatchObject({code:'APPROVAL_CLOSED'});
- expect(await votes()).toBe(2);
+ expect(await votes()).toBe(1);
  expect(await ack(late.id)).toBeNull();
  // an old card on an expired ballot
  const expired=await propose(await request('dm.expired'));

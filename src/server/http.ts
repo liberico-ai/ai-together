@@ -3,6 +3,7 @@ import { ZodError } from 'zod';
 import { AppError, invariant } from './errors';
 import { authenticatedPrincipal, checkOrigin } from './auth';
 import type { Database } from './db';
+import { identityService } from './identity';
 import { WorkService } from './service';
 import { WorkRequestService, publicPage, publicRequest } from './work-requests';
 import { readBoundedBytes, readBoundedText } from './request-body';
@@ -33,6 +34,11 @@ export async function handleApi(request:Request, parts:string[], db:Database) {
       if(parts.join('/')==='services') return success((await service.workspace(principal)).services);
       if(parts.join('/')==='work') return success((await service.workspace(principal)).work);
       if(parts.join('/')==='work-requests') return success(publicPage(await new WorkRequestService(db).list(principal,Object.fromEntries(new URL(request.url).searchParams)),principal.id));
+      if(parts.join('/')==='work-requests/creation') {
+        const projects=await new WorkRequestService(db).creation(principal);
+        const performers=projects.some(i=>i.direct)&&process.env.LIBETECH_DEMO!=='1'?await identityService().performers(principal):[];
+        return success({projects,performers});
+      }
       if(parts.join('/')==='work-requests/catalog') return success(await new WorkRequestService(db).catalog(principal));
       if(parts[0]==='work' && parts.length===2) return success(await service.detail(principal,parts[1]));
       if(parts.join('/')==='meetings') return success(await new MeetingService(db).list(principal));
