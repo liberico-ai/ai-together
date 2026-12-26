@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import time
 import unicodedata
@@ -1623,6 +1624,30 @@ def _flag_sibling_duplicate_if_detected(home):
     except Exception:
         pass
 
+def _gateway_main_pid():
+    """Only the user manager can identify the current gateway across restarts.
+
+    Cron/probe processes can inherit the profile, environment and service cgroup.
+    Do not infer ownership from those, from argv, or from the previous receipt.
+    """
+    runtime = f"/run/user/{os.getuid()}"
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "--user", "--no-pager", "show",
+             "hermes-gateway.service", "--property=MainPID", "--value"],
+            env={"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+                 "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=1.0, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not re.fullmatch(rb"[1-9][0-9]{0,9}\n?", result.stdout):
+        return None
+    pid = int(result.stdout)
+    return pid if 1 < pid <= 2**31 - 1 else None
+
+
 def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
     """Write atomic 0600 runtime/libetech-ai-os/plugin-runtime.json during register(ctx).
 
@@ -1630,12 +1655,17 @@ def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
     of this plugin (different version or path, or a sibling bridge module detected in sys.modules) exist
     inside the same gateway PID (27/11 incident), all entries remain with `duplicateDetected: True`.
     """
+    pid = os.getpid()
+    owner = _gateway_main_pid()
+    if owner is None:
+        raise ValueError("GATEWAY_IDENTITY_UNVERIFIED")
+    if owner != pid:
+        return  # A cron worker must not even touch the receipt lock.
     folder = _runtime_dir(home)
     target = folder / PLUGIN_RUNTIME_FILE
     if target.is_symlink():
         raise ValueError("RUNTIME_FILE_PERMISSIONS")
     now_iso = _now()
-    pid = os.getpid()
     start_time = _process_start_time()
     siblings = _detect_sibling_bridge_modules()
     resolved_path = str(loaded_path if loaded_path is not None else Path(__file__).resolve().parent)[:240]
@@ -1654,6 +1684,9 @@ def _record_plugin_runtime_receipt(home, *, loaded_path=None, version=None):
         entry["gatewayStartTime"] = start_time
 
     with _locked(folder / PLUGIN_RUNTIME_LOCK):
+        # A late registration from the previous gateway must not replace its successor.
+        if _gateway_main_pid() != pid:
+            raise ValueError("GATEWAY_IDENTITY_UNVERIFIED")
         if target.is_symlink():
             raise ValueError("RUNTIME_FILE_PERMISSIONS")
         existing = _load_existing_runtime_profiles(target)

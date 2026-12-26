@@ -2278,7 +2278,7 @@ spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'
 bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
 home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
 ctx = SimpleNamespace(register_tool=lambda **kw: None, register_command=lambda name, **kw: None)
-with patch.object(bridge, 'EXPECTED_HOME', home), patch.dict(sys.modules, {'hermes_constants': SimpleNamespace(get_hermes_home=lambda: home)}):
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.object(bridge, '_gateway_main_pid', side_effect=lambda: os.getpid()), patch.dict(sys.modules, {'hermes_constants': SimpleNamespace(get_hermes_home=lambda: home)}):
     bridge.register(ctx)
 print(json.dumps({'pid': os.getpid(), 'startTime': bridge._process_start_time(), 'version': bridge.VERSION}))
 `) as { pid: number; startTime: number | null; version: string };
@@ -2481,7 +2481,7 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('bridge', os.environ['PLUGIN_INIT'])
 bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
 home = Path(os.environ['FAKE_PROFILE_HOME']).resolve()
-with patch.object(bridge, 'EXPECTED_HOME', home), patch.object(bridge.os, 'getpid', return_value=int(os.environ['TARGET_PID'])), patch.object(bridge, '_process_start_time', return_value=json.loads(os.environ['TARGET_START'])):
+with patch.object(bridge, 'EXPECTED_HOME', home), patch.object(bridge, '_gateway_main_pid', side_effect=lambda: os.getpid()), patch.object(bridge.os, 'getpid', return_value=int(os.environ['TARGET_PID'])), patch.object(bridge, '_process_start_time', return_value=json.loads(os.environ['TARGET_START'])):
     bridge._record_plugin_runtime_receipt(home, loaded_path='/home/iptech/.hermes/plugins/libetech-ai-os-bridge-0.3.2', version='0.3.2')
 print(json.dumps({'ok': True}))
 `, { TARGET_PID: String(regInfo.pid), TARGET_START: JSON.stringify(regInfo.startTime) });
