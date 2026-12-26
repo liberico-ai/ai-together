@@ -320,7 +320,10 @@ describe('open ballots on the team screen', () => {
     expect(ballot(null)).toBe('');
     expect(ballot(undefined)).toBe('');
     const source = await readFile('src/components/team-accounts.tsx', 'utf8');
-    expect(source).toContain('<OpenBallot change={user.accessChange}');
+    expect(source).toContain('<OpenBallot admin={admin} change={user.accessChange}');
+    const scoped = renderToStaticMarkup(<OpenBallot admin={false} change={change({state:'approved'})} projects={projects} busy={false} />);
+    expect(scoped).toContain('value="apply_frozen"');
+    expect(scoped).not.toContain('value="cancel_access_change"');
     expect(source).not.toContain('dangerouslySetInnerHTML');
   });
 
