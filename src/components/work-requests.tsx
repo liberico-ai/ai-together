@@ -124,7 +124,7 @@ export function WorkRequests({ initial, services, people = [], performers = [], 
   async function reload() { try { setPage(await api<Page>('/api/v1/work-requests')); setError(''); } catch (e) { setError((e as Error).message); } }
   const everyone = [...people, ...performers];
   return <main className="doc-page"><h1>Việc chờ BoM duyệt</h1>
-    <p className="muted">Việc mới do Team Tech tạo được ghi ở trạng thái chờ. Một BoM Tech hoặc một ghế BoM của dự án, không phải người tạo, duyệt hoặc từ chối; khi duyệt có thể đổi người được đề xuất. Đổi người thực hiện của việc đã duyệt cần phiếu BoM 3/3.</p>
+    <p className="muted">BoM tạo việc trực tiếp. Yêu cầu của thành viên khác cần một BoM duyệt. Chỉ một ghế BoM của dự án được quyết định mỗi lần chia lại việc.</p>
     {importEnabled && <p><a href="/work-import">Nhập bảng việc</a></p>}
     {error && <p className="notice error" role="alert">{error}</p>}
     {!page.items.length && <p className="muted">Chưa có yêu cầu nào trong phạm vi của bạn.</p>}

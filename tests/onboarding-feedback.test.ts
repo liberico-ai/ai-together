@@ -1,3 +1,4 @@
+import {legacyRegistration} from './legacy-approval';
 import { beforeEach,afterEach,expect,test } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { embeddedDatabase,type Database } from '../src/server/db';
@@ -25,7 +26,7 @@ beforeEach(async()=>{
 });
 afterEach(async()=>db.close());
 
-test('registration waits for Chairman and one BoM Telegram approval before invitation and pairing',async()=>{
+test('legacy registration waits for a new decision before invitation and pairing',async()=>{
  const claim={username:'new.tech',name:'Thành viên thử',projectInterest:'Xeca và LBRC',note:'Nhóm Tech'};
  expect(await identity.requestRegistration(claim)).toEqual({received:true});
  expect(await identity.requestRegistration(claim)).toEqual({received:true});
@@ -35,7 +36,7 @@ test('registration waits for Chairman and one BoM Telegram approval before invit
   grants:[{projectId:ids.sales,role:'engineer',reportPermissions:[]}],reason:'Xác nhận Team Tech'})).rejects.toMatchObject({code:'ACCOUNT_ADMIN_REQUIRED'});
  await expect(accounts.registrationDecision(admin,{kind:'approve_registration',requestId:pending[0].id,
   grants:[{projectId:ids.transport,role:'engineer',reportPermissions:[]}],reason:'Xác nhận Team Tech'})).rejects.toMatchObject({code:'SCOPE_DENIED'});
- const result=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:pending[0].id,
+ const result=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:pending[0].id,
   grants:[{projectId:ids.sales,role:'engineer',reportPermissions:[]}],reason:'Đã kiểm danh tính nhóm Tech'});
  if(!('approvalId' in result)||!result.approvalId) throw new Error('approval not proposed');
  expect((await accounts.pendingRegistrations(admin))[0]).toMatchObject({approval_state:'pending',approval_agreed:0});
@@ -46,16 +47,12 @@ test('registration waits for Chairman and one BoM Telegram approval before invit
  expect(reviewQueue).toHaveLength(1);
  expect(reviewQueue[0]).toMatchObject({grant_details:[{name:'Cổng bán hàng mẫu',role:'engineer',reportPermissions:[]}]});
  expect((await identity.scope(async tx=>tx.query('SELECT name FROM projects WHERE id=$1',[ids.otherProject]))).rows).toHaveLength(0);
- for(const voter of approvers.slice(1,3)) {
-  const vote=await ballot.vote(voter.telegram,voter.telegram,'private',result.approvalId,'agree');
-  expect(vote.state).toBe('pending');
- }
  await expect(accounts.registrationDecision(admin,{kind:'issue_approved_registration',requestId:pending[0].id,
-  reason:'Chưa có phiếu Chairman'})).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
+  reason:'Chưa có xác nhận'})).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
  await expect(ballot.vote('123456789','123456789','private',result.approvalId,'agree'))
   .rejects.toMatchObject({code:'TELEGRAM_NOT_LINKED'});
  expect(await ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',result.approvalId,'agree'))
-  .toMatchObject({state:'approved',agreed:3,chairmanAgreed:true,bomAgreed:2});
+  .toMatchObject({state:'approved',agreed:1,chairmanAgreed:true,bomAgreed:0});
  const issued=await accounts.registrationDecision(admin,{kind:'issue_approved_registration',requestId:pending[0].id,
   reason:'Đã đủ xác nhận của Chairman và BoM'});
  if(!('invitation' in issued)||!issued.invitation) throw new Error('approval did not issue an invitation');
@@ -111,17 +108,16 @@ test('one-time pilot exception activates only its exact invitation; later regist
  expect((await db.query('SELECT count(*)::integer AS n FROM identity.pilot_onboarding_exceptions')).rows[0].n).toBe(1);
 });
 
-test('BoM rejection permits another BoM; direct invite and legacy invitation cannot bypass approval',async()=>{
+test('One BoM rejection closes a pending ballot; direct invite and legacy invitation cannot bypass approval',async()=>{
  await identity.requestRegistration({username:'candidate',name:'Ứng viên Tech',projectInterest:'LibeTech',note:''});
  const request=(await accounts.pendingRegistrations(admin))[0];
- const proposed=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
+ const proposed=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:request.id,
   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Kiểm danh tính ứng viên'});
  if(!('approvalId' in proposed)||!proposed.approvalId) throw new Error('missing ballot');
  const ballot=new AccountApprovalService(identity);
  expect(await ballot.vote(approvers[1].telegram,approvers[1].telegram,'private',proposed.approvalId,'reject'))
-  .toMatchObject({state:'pending',agreed:0});
- expect(await ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'pending',chairmanAgreed:true,bomAgreed:0});
+  .toMatchObject({state:'rejected',agreed:0});
+ await expect(ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',proposed.approvalId,'agree')).rejects.toMatchObject({code:'APPROVAL_CLOSED'});
  await expect(accounts.registrationDecision(admin,{kind:'issue_approved_registration',requestId:request.id,
   reason:'Thử bỏ qua phiếu'})).rejects.toMatchObject({code:'APPROVAL_NOT_READY'});
  await expect(accounts.command(admin,{kind:'invite',username:'direct-test',name:'Direct Test',
@@ -136,25 +132,22 @@ test('BoM rejection permits another BoM; direct invite and legacy invitation can
   VALUES($1,$2,$3,1,$4,now()+interval '1 hour')`,[ids.tenant,legacyId,admin.id,digest(legacy)]);
  await expect(identity.activate({token:legacy,password:'Passphrase test Tech 2026!'}))
   .rejects.toMatchObject({code:'TELEGRAM_APPROVAL_REQUIRED'});
- expect(await ballot.vote(approvers[2].telegram,approvers[2].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'approved',chairmanAgreed:true,bomAgreed:1});
+ await expect(ballot.vote(approvers[2].telegram,approvers[2].telegram,'private',proposed.approvalId,'agree')).rejects.toMatchObject({code:'APPROVAL_CLOSED'});
 });
 
 test('one verified BoM is sufficient; Chairman rejection closes the ballot',async()=>{
  await db.query("DELETE FROM identity.account_approval_seats WHERE seat IN ('bom_quan','bom_phuong')");
  await identity.requestRegistration({username:'single-bom',name:'Một BoM',projectInterest:'LibeTech',note:''});
  const request=(await accounts.pendingRegistrations(admin))[0];
- const proposed=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
+ const proposed=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:request.id,
   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Xác minh Team Tech'});
  if(!('approvalId' in proposed)||!proposed.approvalId) throw new Error('missing ballot');
  const ballot=new AccountApprovalService(identity);
  expect(await ballot.vote(approvers[1].telegram,approvers[1].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'pending',chairmanAgreed:false,bomAgreed:1});
- expect(await ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'approved',chairmanAgreed:true,bomAgreed:1});
+  .toMatchObject({state:'approved',chairmanAgreed:false,bomAgreed:1});
  await identity.requestRegistration({username:'chair-reject',name:'Chair Reject',projectInterest:'LibeTech',note:''});
  const second=(await accounts.pendingRegistrations(admin)).find(row=>row.username==='chair-reject')!;
- const proposal2=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:second.id,
+ const proposal2=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:second.id,
   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Xác minh Team Tech'});
  if(!('approvalId' in proposal2)||!proposal2.approvalId) throw new Error('missing ballot');
  expect(await ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',proposal2.approvalId,'reject'))
@@ -167,20 +160,18 @@ test('an unavailable BoM seat does not block the other verified BoM',async()=>{
  await db.query('UPDATE identity.users SET active=false WHERE id=$1',[approvers[1].id]);
  await identity.requestRegistration({username:'available-bom',name:'BoM dự phòng',projectInterest:'LibeTech',note:''});
  const request=(await accounts.pendingRegistrations(admin))[0];
- const proposed=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
+ const proposed=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:request.id,
   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Xác minh Team Tech'});
  if(!('approvalId' in proposed)||!proposed.approvalId) throw new Error('missing ballot');
  const ballot=new AccountApprovalService(identity);
- expect(await ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'pending',chairmanAgreed:true});
  expect(await ballot.vote(approvers[2].telegram,approvers[2].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'approved',chairmanAgreed:true,bomAgreed:1});
+  .toMatchObject({state:'approved',chairmanAgreed:false,bomAgreed:1});
 });
 
-test('web Yes/No and Telegram share the same frozen ballot and two-person quorum',async()=>{
+test('web Yes/No and Telegram share the same frozen ballot and one-person quorum',async()=>{
  await identity.requestRegistration({username:'web-vote',name:'Web Vote',projectInterest:'LBRC',note:''});
  const request=(await accounts.pendingRegistrations(admin))[0];
- const proposed=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
+ const proposed=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:request.id,
   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Xác nhận Team Tech'});
  if(!('approvalId' in proposed)||!proposed.approvalId) throw Error('missing ballot');
  const ballot=new AccountApprovalService(identity);
@@ -190,11 +181,10 @@ test('web Yes/No and Telegram share the same frozen ballot and two-person quorum
   .rejects.toMatchObject({code:'APPROVER_REQUIRED'});
  expect(await ballot.pendingForPrincipal(admin)).toHaveLength(1);
  expect(await ballot.voteForPrincipal(admin,proposed.approvalId,'agree'))
-  .toMatchObject({state:'pending',chairmanAgreed:true,bomAgreed:0});
+  .toMatchObject({state:'approved',chairmanAgreed:true,bomAgreed:0});
  await expect(ballot.voteForPrincipal(admin,proposed.approvalId,'reject'))
   .rejects.toMatchObject({code:'VOTE_LOCKED'});
- expect(await ballot.vote(approvers[1].telegram,approvers[1].telegram,'private',proposed.approvalId,'agree'))
-  .toMatchObject({state:'approved',chairmanAgreed:true,bomAgreed:1});
+ await expect(ballot.vote(approvers[1].telegram,approvers[1].telegram,'private',proposed.approvalId,'agree')).rejects.toMatchObject({code:'APPROVAL_CLOSED'});
  expect(await ballot.pendingForPrincipal(admin)).toHaveLength(0);
 });
 
@@ -202,13 +192,12 @@ test('newly linked BoM seat does not invalidate an existing frozen ballot',async
  await db.query("DELETE FROM identity.account_approval_seats WHERE seat='bom_phuong'");
  await identity.requestRegistration({username:'additive-bom',name:'Thêm BoM',projectInterest:'LibeTech',note:''});
  const request=(await accounts.pendingRegistrations(admin))[0];
- const proposed=await accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
+ const proposed=await legacyRegistration(identity,admin,{kind:'approve_registration',requestId:request.id,
   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Xác minh Team Tech'});
  if(!('approvalId' in proposed)||!proposed.approvalId) throw new Error('missing ballot');
  await db.query('INSERT INTO identity.account_approval_seats(tenant_id,seat,user_id) VALUES($1,$2,$3)',
   [ids.tenant,'bom_phuong',approvers[3].id]);
  const ballot=new AccountApprovalService(identity);
- await ballot.vote(approvers[0].telegram,approvers[0].telegram,'private',proposed.approvalId,'agree');
  expect(await ballot.vote(approvers[1].telegram,approvers[1].telegram,'private',proposed.approvalId,'agree'))
   .toMatchObject({state:'approved'});
 });

@@ -1,3 +1,4 @@
+import {legacyAccess} from './legacy-approval';
 import {afterEach,beforeEach,describe,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -30,6 +31,7 @@ beforeEach(async()=>{
  admin={id,tenantId:ids.tenant,name:'Admin',role:'manager',projectIds:[ids.sales,ids.transport],accountAdmin:true,
   grants:[{projectId:ids.sales,role:'manager',reportPermissions:[]},{projectId:ids.transport,role:'manager',reportPermissions:[]}]};
  approvers=await provisionApprovers(h.operator,identity,id,ids.sales);
+ for(const seat of approvers.slice(1)) await h.operator.query("INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role) VALUES($1,$2,$3,'viewer') ON CONFLICT DO NOTHING",[ids.tenant,seat.id,ids.transport]);
  subject.id=randomUUID();
  await h.operator.query(`INSERT INTO identity.users(id,tenant_id,username,name,role,password_hash)
   VALUES($1,$2,$3,$4,'viewer','fixture-hash')`,[subject.id,ids.tenant,subject.username,subject.name]);
@@ -48,7 +50,7 @@ const memberships=()=>rows<{project_id:string;project_role:string;report_permiss
  'SELECT project_id,project_role,report_permissions FROM identity.memberships WHERE user_id=$1 ORDER BY project_id',[subject.id]);
 const command=async(kind:string,extra:R={})=>accounts.command(admin,{kind,userId:subject.id,
  expectedVersion:(await current()).version,reason:'Thay đổi phạm vi Team Tech',...extra});
-const propose=(grants:ProjectGrant[])=>command('propose_access_change',{grants});
+const propose=(grants:ProjectGrant[])=>legacyAccess(identity,admin,subject.id,grants,'Synthetic change');
 const access=(grants:ProjectGrant[])=>command('access',{grants});
 async function proposeId(grants:ProjectGrant[]) {
  const result=await propose(grants);
@@ -282,7 +284,7 @@ test('one BoM agreeing approves the ballot and the admin applies exactly the fro
  const salesOnly:Principal={...pm,projectIds:[ids.sales]};
  const id=await proposeId(docGrants(design));
  expect(await approval(id)).toMatchObject({kind:'access_change',state:'pending',grants:docGrants(design)});
- expect(await say(1,id)).toMatchObject({state:'approved',chairmanAgreed:false,bomAgreed:1,required:'1bom'});
+ expect(await say(1,id)).toMatchObject({state:'approved',chairmanAgreed:false,bomAgreed:1,required:'1'});
  expect((await memberships())[0].report_permissions).toEqual([]);
  expect(await listApprovers(salesOnly,ids.sales)).toEqual([]);
  const start=await current();
@@ -306,9 +308,8 @@ test('one BoM agreeing approves the ballot and the admin applies exactly the fro
 test('Chairman agreement alone does not grant document approval; the subject does not vote on their own ballot',async()=>{
  const salesOnly:Principal={...pm,projectIds:[ids.sales]};
  const id=await proposeId(docGrants(design));
- expect(await say(0,id)).toMatchObject({state:'pending',chairmanAgreed:true,bomAgreed:0,required:'1bom'});
+ expect(await say(0,id)).toMatchObject({state:'approved',chairmanAgreed:true,bomAgreed:0,required:'1'});
  const before=await memberships();
- await expect(access(docGrants(design))).rejects.toMatchObject({code:'TELEGRAM_APPROVAL_REQUIRED'});
  expect(await memberships()).toEqual(before);
  expect(await listApprovers(salesOnly,ids.sales)).toEqual([]);
  // the subject sits on a BoM seat of their own ballot: frozen voters leave them out, and a vote from them is refused
@@ -354,7 +355,7 @@ test('a registration ballot cannot carry document approval',async()=>{
  // control: the same registration without the code goes to a ballot
  await expect(accounts.registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
   grants:[{projectId:ids.sales,role:'engineer',reportPermissions:['people_read']}],reason:'Đã kiểm danh tính Team Tech'}))
-  .resolves.toMatchObject({pendingTelegramApproval:true});
+  .resolves.toMatchObject({invitation:{expiresInHours:24}});
 });
 
 // ---------------------------------------------------------------- Đúng loại

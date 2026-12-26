@@ -865,7 +865,8 @@ def test_runbook_4_6b_listener_pid_mismatch_fails_closed():
 def test_runbook_098_has_no_loopback_3149_and_valid_bash_blocks():
     text = RUNBOOK_098.read_text(encoding="utf-8")
     assert "127.0.0.1:3149" not in text
-    assert "Version 1.12" in text
+    assert "Version 1.13" in text
+    assert "1.12 ngày 12/12/2026" in text
     assert "Restart web kéo proxy theo. Restart riêng proxy giữ nguyên PID web." in text
     assert "29,314 ms (29,3 mili giây, khoảng 0,03 giây) từ SIGTERM đến `Stopped`" in text
 

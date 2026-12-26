@@ -1,3 +1,4 @@
+import {takeOffAbove,putBack} from './migration-stack';
 import {readFile} from 'node:fs/promises';
 import {mapDomain} from './slice3-fixtures';
 import {IdentityService} from '../src/server/identity';
@@ -24,7 +25,9 @@ test('48 synthetic imports across three scopes, the three priority sets overlap,
   try{
     await h.reset();await seedSlice1(h);await seedMembers(h);await seedImport(h);
     const sql=(filename:string)=>readFile('migrations/'+filename+'.sql','utf8');
+    const later=await takeOffAbove(h,34);
     for(const dir of ['rollback/','rollback/','',''])await h.exec(await sql(dir+'034_pm_digest'));
+    await putBack(h,later);
     const seats=[pm,reviewer,approver];
     const projects=Object.entries({LBRC:projectIds.lbrc,XECA:projectIds.xeca,'IBS HI':projectIds.ibs}).map(([buLabel,projectId])=>({buLabel,projectId}));
     const actor={...pm,projectIds:projects.map(p=>p.projectId),grants:projects.map(p=>({projectId:p.projectId,role:'manager' as const,reportPermissions:[]}))};

@@ -1,3 +1,4 @@
+import {legacyAccess} from './legacy-approval';
 import {afterEach,beforeEach,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {openHarness,type Harness} from './slice1-db';
@@ -28,6 +29,7 @@ beforeEach(async()=>{
  admin={id,tenantId:ids.tenant,name:'Admin',role:'manager',projectIds:[ids.sales,ids.transport],accountAdmin:true,
   grants:[{projectId:ids.sales,role:'manager',reportPermissions:[]},{projectId:ids.transport,role:'manager',reportPermissions:[]}]};
  approvers=await provisionApprovers(h.operator,identity,id,ids.sales);
+ for(const seat of approvers.slice(1)) await h.operator.query("INSERT INTO identity.memberships(tenant_id,user_id,project_id,project_role) VALUES($1,$2,$3,'viewer') ON CONFLICT DO NOTHING",[ids.tenant,seat.id,ids.transport]);
  // the person to be granted: an explicit project role the review screens admit (engineer), never the viewer of tests/access-change.test.ts
  subject.id=randomUUID();
  await h.operator.query(`INSERT INTO identity.users(id,tenant_id,username,name,role,password_hash) VALUES($1,$2,$3,$4,'engineer','fixture-hash')`,[subject.id,ids.tenant,subject.username,subject.name]);
@@ -43,7 +45,7 @@ const current=async()=>{const user=(await accounts.list(admin)).find(row=>row.id
 const command=async(kind:string,extra:R={})=>accounts.command(admin,{kind,userId:subject.id,
  expectedVersion:(await current()).version,reason:'Thay đổi phạm vi Team Tech',...extra});
 async function proposeId(g:ProjectGrant[]) {
- const result=await command('propose_access_change',{grants:g});
+ const result=await legacyAccess(identity,admin,subject.id,g,'Synthetic change');
  if(!('approvalId' in result)||!result.approvalId) throw new Error('no ballot');
  return result.approvalId as string;
 }
@@ -80,7 +82,7 @@ test('end to end: proposed by the admin, approved by one BoM, applied by the adm
  const id=await proposeId(grants('engineer',design));
  expect(await failure(decide(person,doc))).toEqual(NOT_AUTHORIZED);
  // one BoM member agrees: the ballot is approved, the right is still not granted until the admin applies it
- expect(await say(1,id)).toMatchObject({state:'approved',bomAgreed:1,required:'1bom'});
+ expect(await say(1,id)).toMatchObject({state:'approved',bomAgreed:1,required:'1'});
  expect(await failure(decide(person,doc))).toEqual(NOT_AUTHORIZED);
  expect((await review.queue(person,{projectId:ids.sales})).items[0]).toMatchObject({approverState:'unassigned',eligibility:{canApprove:false}});
  await untouched(doc);
@@ -107,15 +109,13 @@ test('a pending, rejected or expired ballot grants nothing; Chairman agreement a
   await untouched(doc);
   expect((await memberships())[0].report_permissions).toEqual([]);
  };
- // pending, then Chairman agreeing: neither counts for an access-change ballot
+ // A pending ballot grants nothing. The first refusal closes it.
  const id=await proposeId(grants('engineer',design));
- await nothing();
- expect(await say(0,id)).toMatchObject({state:'pending',chairmanAgreed:true,bomAgreed:0});
  await nothing();
  await expect(apply(grants('engineer',design))).rejects.toMatchObject({code:'TELEGRAM_APPROVAL_REQUIRED'});
  await nothing();
  // rejected: every BoM seat rejects
- for(const seat of [1,2,3]) await say(seat,id,'reject');
+ await say(1,id,'reject');
  expect((await rows<{state:string}>('SELECT state FROM identity.account_approvals WHERE id=$1',[id]))[0].state).toBe('rejected');
  await expect(apply(grants('engineer',design))).rejects.toMatchObject({code:'TELEGRAM_APPROVAL_REQUIRED'});
  await nothing();

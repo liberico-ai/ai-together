@@ -196,7 +196,7 @@ export function Inbox({ projects, projectId, initial, sources: initialSources, f
     try { await api('/api/inbox/' + c.candidateId + '/commands', cmd); }
     catch (e) { if (commandErrorMessage(e) === CONFLICT_COPY) setStale(true); throw e; }
     // the page is read again below, so the trail shows the new step and who it waits for
-    setNotice(cmd.kind === 'file_request' ? 'Đã lập yêu cầu việc từ ' + c.ref + '. Yêu cầu chờ ghế BoM của dự án duyệt; chưa phải việc đã có.'
+    setNotice(cmd.kind === 'file_request' ? 'Đã lập yêu cầu việc từ ' + c.ref + '. Xem trạng thái và mã việc trong liên kết của tin.'
       : cmd.kind === 'link_work' ? 'Đã nối ' + c.ref + ' với việc có sẵn.' : 'Đã ghi thao tác cho ' + c.ref + '. Chưa tạo, giao hay đóng việc nào.');
     await load();
   }

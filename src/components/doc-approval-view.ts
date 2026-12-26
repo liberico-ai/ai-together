@@ -16,12 +16,12 @@ export const PROPOSALS_LOAD_ERROR_COPY = 'Không tải được phiếu anh/ch�
 export const PROPOSALS_DENIED_COPY = 'Chỉ điều phối của dự án này trình được phiếu cấp quyền duyệt bản chuẩn.';
 export const PROPOSALS_FORMER_COPY = 'Anh/chị không còn là điều phối của dự án này nên không trình được phiếu mới. Phiếu đã trình còn chờ thì vẫn rút được ở đây.';
 export const PROPOSALS_EMPTY_COPY = 'Anh/chị chưa có phiếu nào đang mở.';
-export const PROPOSALS_COORDINATOR_COPY = 'Phiếu cần một thành viên BoM đồng ý. Quyền chỉ có hiệu lực sau khi quản trị tài khoản áp.';
+export const PROPOSALS_COORDINATOR_COPY = 'Phiếu cần Chairman hoặc một BoM đồng ý. Quyền chỉ có hiệu lực sau khi người duyệt áp.';
 // decision OQ-48 (b); «kể từ lúc phiếu đóng» is the second decision of 16/11/2026; the last sentence is the cap of T7C-19 item 8
 export const PROPOSALS_WAIT_COPY = 'Phiếu tự rút thì anh/chị trình lại được ngay. Phiếu bị quản trị tài khoản huỷ, bị từ chối hoặc hết hạn thì phải qua 24 giờ kể từ lúc phiếu đóng mới trình lại được cho cùng người; cần sớm hơn thì nhờ quản trị tài khoản trình. Phiếu hết dùng được vì tài khoản của người được cấp vừa đổi thì có thể phải chờ tới 24 giờ sau hạn của phiếu.';
 export const PROPOSALS_APPROVED_NOTE = 'Phiếu đã đủ xác nhận nên không rút được ở đây; muốn dừng thì nhờ quản trị tài khoản huỷ.';
 export const PROPOSALS_CO_MANAGER_COPY = 'Người này cũng là điều phối của dự án. Phiếu sẽ nêu rõ điều đó cho người bỏ phiếu.';
-export const PROPOSED_NOTICE = 'Đã trình phiếu. Quyền chưa đổi cho tới khi một thành viên BoM đồng ý và quản trị tài khoản áp.';
+export const PROPOSED_NOTICE = 'Đã trình phiếu. Quyền chưa đổi cho tới khi Chairman hoặc một BoM đồng ý và người duyệt áp.';
 export const WITHDRAWN_NOTICE = 'Đã rút phiếu. Quyền của người này không đổi.';
 
 export type ProposalPanelState = 'loading' | 'admin' | 'error' | 'denied' | 'former' | 'empty' | 'ready';
@@ -119,7 +119,7 @@ export const proposeBody = (projectId: string, c: { userId: string; docTypes: Do
 /** The ballot id goes in the path only (T7C-31). */
 export const withdrawBody = (c: { reason: string }) => ({ reason: c.reason });
 
-export const proposalStateLabel = (s: 'pending' | 'approved'): string => (s === 'pending' ? 'Đang chờ một thành viên BoM' : 'Đã đủ phiếu, chờ quản trị tài khoản áp');
+export const proposalStateLabel = (s: 'pending' | 'approved'): string => (s === 'pending' ? 'Đang chờ một người có quyền' : 'Đã đủ phiếu, chờ người duyệt áp');
 
 // Codes with one fixed sentence here, and whether the list beside it may be stale. Every other code shows the server's sentence as api() built it,
 // with its « [CODE]» suffix (T7C-35): DOC_APPROVAL_PROPOSAL_INVALID and RATE_LIMITED each carry more than one sentence.

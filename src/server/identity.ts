@@ -3,6 +3,7 @@ import { hash, verify } from '@node-rs/argon2';
 import { z } from 'zod';
 import { pooledDatabase, type Database, type Queryable } from './db';
 import { invariant } from './errors';
+import { bomSeats } from './account-approval';
 import type { GrantPermission, Principal, ProjectGrant, Role } from './types';
 
 export const SESSION_COOKIE='libetech_session';
@@ -63,7 +64,7 @@ export class IdentityService {
   const techBom=(await tx.query('SELECT 1 FROM identity.tech_bom WHERE user_id=$1',[id])).rows.length>0;
   // A Team Tech member given work in a project they are not a member of reads that project (M2, 0.9.2): each such project comes from a traced grant
   // (work_access_grants: who gave it, from which request, ballot or revision) and is read with the viewer role; the work services let the assignee act on their own work.
-  // A grant counts only while the person is on Team Tech and still holds that work: its assignee, or a part owner of the latest applied 3/3 receipt (the parts the
+  // A grant counts only while the person is on Team Tech and still holds that work: its assignee, or a part owner of the latest applied BoM receipt (the parts the
   // work service lets act). A grant whose work went to somebody else stays as history and opens nothing. Anybody else gets exactly their memberships.
   if(techMember||techBom){
    const given=(await tx.query<{project_id:string}>(`SELECT DISTINCT g.project_id FROM public.work_access_grants g JOIN public.work_items w ON w.id=g.work_id
@@ -77,7 +78,12 @@ export class IdentityService {
   invariant(grants.length||techMember||techBom,'NO_PROJECT_ACCESS','Tài khoản chưa được giao dự án. Nhờ người quản trị thêm bạn vào một dự án hoặc vào danh sách Team Tech.',403);
   const roles=new Set(grants.map(grant=>grant.role));
   return {id:u.id,tenantId:u.tenant_id,name:u.name,role:roles.size===1?grants[0].role:'viewer',
-   projectIds:grants.map(grant=>grant.projectId),grants,accountAdmin:id===this.adminId,techMember,techBom};
+   projectIds:grants.map(grant=>grant.projectId),grants,accountAdmin:id===this.adminId,accountOperator:await this.isAccountBom(tx,id),techMember,techBom};
+ }
+ async isAccountBom(tx:Queryable,id:string) {
+  return (await tx.query(`SELECT 1 FROM identity.account_approval_seats s
+    JOIN identity.telegram_links l ON (l.user_id,l.tenant_id)=(s.user_id,s.tenant_id)
+    WHERE s.user_id=$1 AND s.seat=ANY($2::text[]) FOR SHARE OF s`,[id,bomSeats])).rows.length>0;
  }
  private async issue(tx:Queryable,userId:string) {
   const token=secret();
@@ -140,17 +146,15 @@ export class IdentityService {
        WHERE a.id=$1 AND a.kind='registration' AND a.state='issued' AND r.state='approved' AND r.user_id=$2
        AND EXISTS (SELECT 1 FROM identity.account_approval_voters av
          JOIN identity.account_approval_votes v ON v.approval_id=av.approval_id AND v.voter_id=av.user_id
-         WHERE av.approval_id=a.id AND av.seat='chairman' AND av.user_id=$3 AND v.choice='agree')
-       AND EXISTS (SELECT 1 FROM identity.account_approval_voters av
-         JOIN identity.account_approval_votes v ON v.approval_id=av.approval_id AND v.voter_id=av.user_id
-         WHERE av.approval_id=a.id AND av.seat IN ('bom_chu','bom_quan','bom_phuong') AND v.choice='agree')`,
-       [row.account_approval_id,row.user_id,this.adminId])).rows[0];
-     invariant(approved,'TELEGRAM_APPROVAL_REQUIRED','Lời mời cần anh và một thành viên BoM xác nhận.',403);
+         WHERE av.approval_id=a.id AND av.user_id<>r.user_id AND v.choice='agree'
+          AND ((av.seat='chairman' AND av.user_id=$3) OR av.seat=ANY($4::text[])))`,
+       [row.account_approval_id,row.user_id,this.adminId,bomSeats])).rows[0];
+     invariant(approved,'TELEGRAM_APPROVAL_REQUIRED','Lời mời cần một người duyệt.',403);
     }
     const issuer=(await tx.query<{id:string}>('SELECT id FROM identity.users WHERE id=$1 AND active AND password_hash IS NOT NULL',[row.issuer_id])).rows[0];
     const projects=new Set((await this.grants(tx,row.issuer_id)).map(grant=>grant.projectId));
     const invited=await this.grants(tx,row.user_id);
-    invariant(issuer && issuer.id===this.adminId && invited.length && invited.every(grant=>projects.has(grant.projectId)),
+    invariant(issuer && issuer.id!==row.user_id && (issuer.id===this.adminId||await this.isAccountBom(tx,issuer.id)) && invited.length && invited.every(grant=>projects.has(grant.projectId)),
      'INVITATION_INVALID','Lời mời không còn hiệu lực.',403);
    }
    await tx.query('UPDATE identity.users SET password_hash=$1,updated_at=now() WHERE id=$2',[encoded,row.user_id]);

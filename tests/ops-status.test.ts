@@ -1,3 +1,4 @@
+import {takeOffAbove,putBack} from './migration-stack';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
@@ -334,7 +335,8 @@ describe('V2-2 & V2-3: migration 033, immutability, rollback, and single-table o
     await writeOpsObservations(h.operator, ids.tenant, [healthyBundle(nowIso)[0]]);
 
     // Exercise 033 with the real successor off, then restore it at the end.
-    await h.exec(await sqlFile('rollback/034_pm_digest.sql'));
+    const later=await takeOffAbove(h,34);
+        await h.exec(await sqlFile('rollback/034_pm_digest.sql'));
     // Refuses while rows exist
     await expect(h.exec(await sqlFile('rollback/033_ops_observations.sql'))).rejects.toThrow(/ops\.observations|history|rows/i);
     await h.exec('ROLLBACK').catch(() => {});
@@ -361,6 +363,7 @@ describe('V2-2 & V2-3: migration 033, immutability, rollback, and single-table o
     await h.exec(await sqlFile('033_ops_observations.sql'));
     await h.exec(await sqlFile('033_ops_observations.sql'));
     await h.exec(await sqlFile('034_pm_digest.sql'));
+        await putBack(h,later);
     expect((await h.operator.query<{ r: string | null }>("SELECT to_regclass('ops.observations')::text AS r")).rows[0].r).toBe('ops.observations');
   });
 
@@ -1218,8 +1221,10 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
       await h.operator.query(`GRANT SELECT, DELETE ON public.schema_migrations TO ${ownerRole}`);
 
       const ownerDb = pooledDatabase(u.toString());
+      let later:string[]=[];
       try {
         // Otherwise the later-version guard short-circuits the RLS test.
+        later=await takeOffAbove(h,34);
         await h.exec(await sqlFile('rollback/034_pm_digest.sql'));
         const rbSql = await sqlFile('rollback/033_ops_observations.sql');
         await expect(ownerDb.query(rbSql)).rejects.toThrow(/row-level security|history|rows/i);
@@ -1239,6 +1244,7 @@ describe('V2 Round 2: B1–B8 default-deny green & rollback hardening', () => {
           await h.exec(await sqlFile('033_ops_observations.sql'));
         }
         await h.exec(await sqlFile('034_pm_digest.sql'));
+        await putBack(h,later);
       }
     });
   });

@@ -48,8 +48,6 @@ async function liveSource(tx:Queryable,workId:string,lock=false) {
 async function members(tx:Queryable,projectId:string,ids:string[],lock=false) {
   return (await tx.query<Member>('SELECT * FROM bom_eligible_members($1,$2,$3)',[projectId,ids,lock])).rows;
 }
-const seatsReady = (scope:Scope,eligible:Member[]) =>
-  scope.seat_ids.every(id=>eligible.some(member=>member.user_id===id&&member.linked));
 function assertSeat(p:Principal,scope:Scope|undefined):asserts scope is Scope {
   invariant(p.role!=='bot'&&scope?.seat_ids.includes(p.id),'SCOPE_DENIED','Không tìm thấy hồ sơ BoM trong phạm vi được cấp.',404);
 }
@@ -97,7 +95,7 @@ export class BomService {
       const proposals=(await tx.query<Proposal>('SELECT * FROM bom_proposals WHERE work_id=$1 ORDER BY created_at DESC,id LIMIT 30',[id])).rows;
       const cards:Card[]=[];
       for(const proposal of proposals) cards.push(await card(tx,proposal));
-      return {work,allocation:await currentAllocation(tx,work),enabled:scope.enabled&&seatsReady(scope,eligible),
+      return {work,allocation:await currentAllocation(tx,work),enabled:scope.enabled,
         source:await liveSource(tx,id)??null,cards,recipients:[...new Set([...eligible.filter(member=>canReceive(member,scope)).map(member=>member.user_id),...performers])]};
     });
   }
@@ -141,6 +139,7 @@ export class BomService {
   async command(p:Principal,input:unknown,key:string):Promise<Card> {
     const cmd=command.parse(input);
     return scoped(this.db,p,async tx=>{
+      await tx.query("SELECT set_config('app.person_id',$1,true)",[p.id]);
       if(cmd.action==='propose') {
         const work=await workRow(tx,cmd.workId);
         assertSeat(p,await scopeFor(tx,work.project_id));
@@ -161,8 +160,9 @@ export class BomService {
             invariant(!inReview.rows.length,'BOM_REVIEW_PENDING','Trả lại hồ sơ đang nghiệm thu trước khi chia lại việc.',409);
           }
           invariant(current.version===cmd.expectedVersion,'VERSION_CONFLICT','Đầu việc đã đổi. Mở lại hồ sơ trước khi gửi.',409);
-          invariant(live.enabled&&seatsReady(live,eligible),'BOM_UNAVAILABLE','Chưa đủ ba ghế BoM có hiệu lực trong dự án.',409);
-          invariant(validAllocation(current,cmd.allocation,live,eligible,await performersAmong(tx,owners(cmd.allocation),true)),'INVALID_ASSIGNMENT',
+          invariant(live.enabled,'BOM_UNAVAILABLE','Dự án chưa mở phân công BoM.',409);
+          const performers=await performersAmong(tx,owners(cmd.allocation),true);
+          invariant(validAllocation(current,cmd.allocation,live,eligible,performers),'INVALID_ASSIGNMENT',
             'Cần người nhận đủ quyền, tách khỏi người nghiệm thu, trên đầu việc đang có phân công.',422);
           const source=await liveSource(tx,current.id,true);
           invariant(source,'SOURCE_RECONCILE','Cần đọc lại nguồn trước khi gửi phiếu.',409);
@@ -174,7 +174,9 @@ export class BomService {
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,[p.tenantId,current.project_id,current.id,
             cmd.priorId??null,p.id,current.version,live.version,live.seat_ids,source.source_ref,source.fingerprint,
             JSON.stringify(before),JSON.stringify(cmd.allocation),cmd.reason])).rows[0];
-          return card(tx,proposal);
+          await tx.query(`INSERT INTO bom_votes(proposal_id,tenant_id,project_id,voter_id,choice,note)
+            VALUES($1,$2,$3,$4,'agree',$5)`,[proposal.id,p.tenantId,current.project_id,p.id,cmd.reason]);
+          return applyAllocation(tx,p,proposal,current,source,performers,eligible);
         });
       }
       const proposal=(await tx.query<Proposal>('SELECT * FROM bom_proposals WHERE id=$1 FOR UPDATE',[cmd.proposalId])).rows[0];
@@ -203,7 +205,7 @@ export class BomService {
         const source=await liveSource(tx,work.id,true);
         const performers=await performersAmong(tx,owners(proposal.proposed_assignment),true);
         if(!scope.enabled||scope.version!==proposal.scope_version||scope.seat_ids.some((id,i)=>id!==proposal.seat_ids[i])
-          ||!seatsReady(scope,eligible)||work.version!==proposal.work_version||!source||source.source_ref!==proposal.source_ref
+          ||scope.seat_ids.length!==proposal.seat_ids.length||work.version!==proposal.work_version||!source||source.source_ref!==proposal.source_ref
           ||source.fingerprint!==proposal.source_fingerprint||!validAllocation(work,proposal.proposed_assignment,scope,eligible,performers)) {
           return card(tx,await finish(tx,proposal,'reconcile'));
         }
@@ -212,23 +214,27 @@ export class BomService {
         if(cmd.choice!=='agree') {
           return card(tx,await finish(tx,proposal,cmd.choice==='reject'?'rejected':'revise'));
         }
-        if(existing.votes.filter(v=>v.choice==='agree').length!==2) return card(tx,proposal);
-        await tx.query(`INSERT INTO bom_receipts(proposal_id,tenant_id,project_id,work_id,work_version,source_checked_at)
-          VALUES($1,$2,$3,$4,$5,$6)`,[proposal.id,p.tenantId,work.project_id,work.id,work.version+1,source.checked_at]);
-        const next=(await tx.query<Work>(`UPDATE work_items SET assignee_id=$1,version=version+1,updated_at=clock_timestamp()
-          WHERE id=$2 AND version=$3 RETURNING *`,[proposal.proposed_assignment.lead_id,work.id,work.version])).rows[0];
-        invariant(next,'VERSION_CONFLICT','Đầu việc vừa thay đổi. Cần đối soát lại.',409);
-        await append(tx,p,next,'bom_allocation_applied',{proposalId:proposal.id,before:proposal.before_assignment,after:proposal.proposed_assignment});
-        // a Team Tech member the ballot gives work to, with no membership in the project, gets a traced grant: this proposal, granted by the third vote (M2)
-        const granted=owners(proposal.proposed_assignment).filter(owner=>performers.has(owner)&&!eligible.some(member=>member.user_id===owner));
-        // the grant names its granter as the person of the transaction (work_access_grants_guard, migration 028)
-        if(granted.length) await tx.query("SELECT set_config('app.person_id',$1,true)",[p.id]);
-        for(const owner of granted)
-          await tx.query(`INSERT INTO work_access_grants(tenant_id,project_id,work_id,user_id,source_kind,source_id,granted_by) VALUES($1,$2,$3,$4,'bom_allocation',$5,$6)`,
-            [p.tenantId,work.project_id,work.id,owner,proposal.id,p.id]);
-        await projectWorkSummary(tx,p.tenantId,work.project_id);
-        return card(tx,await finish(tx,proposal,'applied'));
+        return applyAllocation(tx,p,proposal,work,source,performers,eligible);
       });
     });
   }
+}
+
+// A fresh proposal and an explicit vote on a legacy pending proposal share one
+// atomic path. A replay of an old vote never reaches this method.
+async function applyAllocation(tx:Queryable,p:Principal,proposal:Proposal,work:Work,source:Source,performers:Set<string>,eligible:Member[]){
+  await tx.query(`INSERT INTO bom_receipts(proposal_id,tenant_id,project_id,work_id,work_version,source_checked_at)
+    SELECT $1,$2,$3,$4,$5,checked_at FROM bom_sources WHERE work_id=$4`,[proposal.id,p.tenantId,work.project_id,work.id,work.version+1]);
+  const next=(await tx.query<Work>(`UPDATE work_items SET assignee_id=$1,version=version+1,updated_at=clock_timestamp()
+    WHERE id=$2 AND version=$3 RETURNING *`,[proposal.proposed_assignment.lead_id,work.id,work.version])).rows[0];
+  invariant(next,'VERSION_CONFLICT','Đầu việc vừa thay đổi. Cần đối soát lại.',409);
+  await append(tx,p,next,'bom_allocation_applied',{proposalId:proposal.id,proposer:proposal.proposer_id,decider:p.id,reason:proposal.reason,before:proposal.before_assignment,after:proposal.proposed_assignment});
+  // a Team Tech member the ballot gives work to, with no membership in the project, gets a traced grant: this proposal, granted by the deciding seat (M2)
+  const granted=owners(proposal.proposed_assignment).filter(owner=>performers.has(owner)&&!eligible.some(member=>member.user_id===owner));
+  // the grant names its granter as the person of the transaction (work_access_grants_guard, migration 028)
+  for(const owner of granted)
+    await tx.query(`INSERT INTO work_access_grants(tenant_id,project_id,work_id,user_id,source_kind,source_id,granted_by) VALUES($1,$2,$3,$4,'bom_allocation',$5,$6)`,
+      [p.tenantId,work.project_id,work.id,owner,proposal.id,p.id]);
+  await projectWorkSummary(tx,p.tenantId,work.project_id);
+  return card(tx,await finish(tx,proposal,'applied'));
 }

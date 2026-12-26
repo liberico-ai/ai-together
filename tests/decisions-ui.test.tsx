@@ -20,7 +20,7 @@ const review = (o: Partial<ReviewCard> = {}): ReviewCard => ({ kind: 'document_r
   revision: { id: U(300), no: 2, hash: 'a'.repeat(64), recordVersion: 7 }, summary: 'Tóm tắt thay đổi', quorum: { needed: 1, have: 0 }, votes: [], actorEligibility: { ...ELIG_OK }, expiresAt: null,
   appliedReceipt: null, state: 'open', ...o });
 const reassign = (o: Partial<ReassignmentCard> = {}): ReassignmentCard => ({ kind: 'reassignment', decisionId: PROPOSAL, projectId: PROJECT, workId: WORK, workCode: 'VT-009', title: 'Chia lại việc',
-  revision: { workVersion: 4 }, summary: 'Lý do chia lại', quorum: { needed: 3, have: 1 }, votes: [{ actorId: ALICE, choice: 'agree', at: '2026-11-14T02:00:00.000Z' }],
+  revision: { workVersion: 4 }, summary: 'Lý do chia lại', quorum: { needed: 1, have: 1 }, votes: [{ actorId: ALICE, choice: 'agree', at: '2026-11-14T02:00:00.000Z' }],
   actorEligibility: { canVote: true, reason: null }, expiresAt: '2026-11-20T02:00:00.000Z', appliedReceipt: null, state: 'pending', ...o });
 
 const STATES: ReassignmentCard['state'][] = ['pending', 'quorum_met', 'applied', 'rejected', 'revise', 'cancelled', 'expired', 'reconcile'];
@@ -73,27 +73,27 @@ describe('decisions UI', () => {
     for (const secret of ['Dự án Bí Mật', 'Tài liệu thiết kế', 'Chia lại việc', 'VT-009', 'TL-001', '1/3']) expect(leak).not.toContain(secret);
   });
 
-  it('DOC-09 a 2/3 card reads Chưa đủ phiếu (2/3) and never Đã áp dụng', () => {
-    expect(reassignmentLabel('pending', 2)).toBe('Chưa đủ phiếu (2/3)');
-    expect(reassignmentLabel('pending', 0)).toBe('Chưa đủ phiếu (0/3)');
-    const out = cardHtml(reassign({ quorum: { needed: 3, have: 2 }, state: 'pending' }));
-    expect(lineOf(out, 'quorum')).toBe('Chưa đủ phiếu (2/3)');
+  it('DOC-09 a 2/3 card reads Chờ quyết định (2 đồng ý) and never Đã áp dụng', () => {
+    expect(reassignmentLabel('pending', 2)).toBe('Chờ quyết định (2 đồng ý)');
+    expect(reassignmentLabel('pending', 0)).toBe('Chờ quyết định (0 đồng ý)');
+    const out = cardHtml(reassign({ quorum: { needed: 1, have: 2 }, state: 'pending' }));
+    expect(lineOf(out, 'quorum')).toBe('Chờ quyết định (2 đồng ý)');
     expect(out).not.toContain('Đã áp dụng');
     expect(lineOf(out, 'applied')).toBe('Chưa áp dụng');
   });
 
   it('quorum met without receipt reads Đủ phiếu, chưa áp dụng', () => {
     expect(reassignmentLabel('quorum_met', 3)).toBe('Đủ phiếu, chưa áp dụng');
-    const out = cardHtml(reassign({ quorum: { needed: 3, have: 3 }, state: 'quorum_met', appliedReceipt: null }));
+    const out = cardHtml(reassign({ quorum: { needed: 1, have: 3 }, state: 'quorum_met', appliedReceipt: null }));
     expect(lineOf(out, 'quorum')).toBe('Đủ phiếu, chưa áp dụng');
     expect(lineOf(out, 'applied')).toBe('Chưa áp dụng');
     expect(out).not.toContain('Đã áp dụng');
   });
 
   it('only a receipt makes a card read Đã áp dụng', () => {
-    const none = cardHtml(reassign({ quorum: { needed: 3, have: 3 }, state: 'quorum_met' }));
+    const none = cardHtml(reassign({ quorum: { needed: 1, have: 3 }, state: 'quorum_met' }));
     expect(none).not.toContain('Đã áp dụng');
-    const withReceipt = cardHtml(reassign({ quorum: { needed: 3, have: 3 }, state: 'applied', appliedReceipt: RECEIPT, actorEligibility: { canVote: false, reason: 'CLOSED' } }));
+    const withReceipt = cardHtml(reassign({ quorum: { needed: 1, have: 3 }, state: 'applied', appliedReceipt: RECEIPT, actorEligibility: { canVote: false, reason: 'CLOSED' } }));
     expect(lineOf(withReceipt, 'quorum')).toBe('Đã áp dụng');
     expect(lineOf(withReceipt, 'applied')).toMatch(/^Đã áp dụng · biên nhận/);
     // review card: the baseline line follows the receipt, nothing else
@@ -103,19 +103,19 @@ describe('decisions UI', () => {
 
   it('a card with a receipt and fewer than three agreeing votes never reads Đã áp dụng on the vote line, whether the state is reconcile (the service) or a hand-built applied', () => {
     for (const state of ['reconcile', 'applied'] as const) for (const have of [0, 1, 2]) {
-      const out = cardHtml(reassign({ state, quorum: { needed: 3, have }, appliedReceipt: RECEIPT, actorEligibility: { canVote: false, reason: 'CLOSED' } }));
+      const out = cardHtml(reassign({ state, quorum: { needed: 1, have }, appliedReceipt: RECEIPT, actorEligibility: { canVote: false, reason: 'CLOSED' } }));
       expect(lineOf(out, 'quorum'), state + have).toBe('Cần đối soát');
       expect(out, state + have).not.toContain('Đã áp dụng');
       expect(lineOf(out, 'applied'), state + have).toBe('Có biên nhận nhưng trạng thái không khớp — cần đối soát.');
     }
     // an applied card (receipt, three agreeing votes) says Đã áp dụng on both lines
-    const ok = cardHtml(reassign({ state: 'applied', quorum: { needed: 3, have: 3 }, appliedReceipt: RECEIPT, actorEligibility: { canVote: false, reason: 'CLOSED' } }));
+    const ok = cardHtml(reassign({ state: 'applied', quorum: { needed: 1, have: 3 }, appliedReceipt: RECEIPT, actorEligibility: { canVote: false, reason: 'CLOSED' } }));
     expect(lineOf(ok, 'quorum')).toBe('Đã áp dụng');
     expect(lineOf(ok, 'applied')).toMatch(/^Đã áp dụng · biên nhận/);
   });
 
   it('the reassignment label never reads Đã áp dụng for any state without a receipt', () => {
-    const wording: Record<ReassignmentCard['state'], string> = { pending: 'Chưa đủ phiếu (1/3)', quorum_met: 'Đủ phiếu, chưa áp dụng', applied: 'Đã áp dụng', rejected: 'Từ chối',
+    const wording: Record<ReassignmentCard['state'], string> = { pending: 'Chờ quyết định (1 đồng ý)', quorum_met: 'Đủ phiếu, chưa áp dụng', applied: 'Đã áp dụng', rejected: 'Từ chối',
       revise: 'Yêu cầu sửa', cancelled: 'Đã hủy', expired: 'Hết hạn', reconcile: 'Cần đối soát' };
     for (const state of STATES) {
       expect(reassignmentLabel(state, 1)).toBe(wording[state]);
@@ -196,9 +196,9 @@ describe('decisions UI', () => {
 
   it('vote buttons follow canVote and nothing else', () => {
     for (const state of STATES) for (const receipt of [null, RECEIPT]) for (const have of [0, 2, 3]) {
-      const on = buttonsOf(view(reassign({ state, appliedReceipt: receipt, quorum: { needed: 3, have }, actorEligibility: { canVote: true, reason: null } }))).sort();
+      const on = buttonsOf(view(reassign({ state, appliedReceipt: receipt, quorum: { needed: 1, have }, actorEligibility: { canVote: true, reason: null } }))).sort();
       expect(on, JSON.stringify({ state, receipt: receipt !== null, have })).toEqual(['Yêu cầu sửa', 'Từ chối', 'Đồng ý'].sort());
-      const off = buttonsOf(view(reassign({ state, appliedReceipt: receipt, quorum: { needed: 3, have }, actorEligibility: { canVote: false, reason: null } })));
+      const off = buttonsOf(view(reassign({ state, appliedReceipt: receipt, quorum: { needed: 1, have }, actorEligibility: { canVote: false, reason: null } })));
       expect(off, JSON.stringify({ state, receipt: receipt !== null, have })).toEqual([]);
     }
     for (const reason of ['ALREADY_VOTED', 'CLOSED', 'EXPIRED'] as const) expect(buttonsOf(view(reassign({ actorEligibility: { canVote: false, reason } })))).toEqual([]);

@@ -29,8 +29,8 @@ export const TRUNCATED_COPY = 'Danh sách dài hơn phần đang hiện.';
 export const NETWORK_COPY = 'Không kết nối được máy chủ. Nội dung đang nhập vẫn được giữ.';
 export const GENERIC_COPY = 'Không xử lý được yêu cầu. Nội dung đang nhập vẫn được giữ.';
 export const NOT_COORDINATOR_COPY = 'Chỉ điều phối của dự án này chỉ định và thu hồi được người nhận xét.';
-export const APPROVAL_NOTE_COPY = 'Quyền duyệt bản chuẩn không chỉ định ở đây: quyền này cấp qua phiếu đổi quyền, cần một thành viên BoM đồng ý, ở trang Quản trị tài khoản.';
-export const APPROVAL_NOTE_WITH_PROPOSALS_COPY = 'Quyền duyệt bản chuẩn cấp qua phiếu đổi quyền: điều phối dự án hoặc quản trị tài khoản trình, một thành viên BoM đồng ý, quản trị tài khoản áp.';
+export const APPROVAL_NOTE_COPY = 'Quyền duyệt bản chuẩn không chỉ định ở đây: quyền này cấp qua phiếu đổi quyền, cần Chairman hoặc một BoM đồng ý, ở trang Quản trị tài khoản.';
+export const APPROVAL_NOTE_WITH_PROPOSALS_COPY = 'Quyền duyệt bản chuẩn cấp qua phiếu đổi quyền: điều phối dự án hoặc quản trị tài khoản trình, Chairman hoặc một BoM đồng ý, người duyệt áp.';
 export const REVOKED_NOTICE = 'Đã thu hồi. Người này không còn nhận xét được từ lệnh kế tiếp; nhận xét và quyết định đã ghi vẫn giữ nguyên.';
 
 const ELIGIBILITY_COPY: Record<EligibilityReason, string> = {

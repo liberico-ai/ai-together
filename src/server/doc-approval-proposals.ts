@@ -113,7 +113,7 @@ export class DocApprovalProposalService {
       const scope=new Set((await this.identity.grants(tx,adminId)).map(grant=>grant.projectId));
       if(!before.every(grant=>scope.has(grant.projectId))||!grantsSchema.safeParse(before).success) throw INELIGIBLE();
       const voters=seats.filter(seat=>seat.user_id!==subject.id);
-      if(!voters.some(seat=>seat.seat==='chairman')||voters.length<2) throw INELIGIBLE();
+      if(!voters.length) throw INELIGIBLE();
       const subjectIsCoordinator=entry.role==='manager';
       // P9, P10
       const held=docApprovalTypes(entry.reportPermissions);

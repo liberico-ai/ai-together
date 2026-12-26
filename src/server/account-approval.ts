@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {IdentityService} from './identity';
+import type {IdentityService} from './identity';
 import {invariant} from './errors';
 import {enqueueDm} from './outbox';
 import type {Queryable} from './db';
@@ -7,6 +7,7 @@ import type {Principal} from './types';
 
 export const approvalChoice=z.enum(['agree','reject']);
 const bomSeats=['bom_chu','bom_quan','bom_phuong'] as const;
+export {bomSeats};
 type Seat={seat:string;user_id:string;telegram_id:string|null;active:boolean;activated:boolean};
 type VerifiedSeat=Seat&{telegram_id:string};
 type Voter={seat:string;user_id:string};
@@ -19,9 +20,8 @@ const APPROVAL_COLS='id,kind,registration_id,subject_user_id,subject_account_ver
 export const ballotDmKey=(approvalId:string,userId:string)=>'account_approval.pending:'+approvalId+':'+userId;
 
 function validSeats(rows:Voter[],adminId:string|undefined) {
- return rows.length>=2&&rows.length<=4&&rows.some(row=>row.seat==='chairman'&&row.user_id===adminId)
-  &&rows.some(row=>bomSeats.some(name=>name===row.seat))
-  &&rows.every(row=>row.seat==='chairman'||bomSeats.some(name=>name===row.seat))
+ return rows.length>=1&&rows.length<=4
+  &&rows.every(row=>row.seat==='chairman'?row.user_id===adminId:bomSeats.some(name=>name===row.seat)&&row.user_id!==adminId)
   &&new Set(rows.map(row=>row.seat)).size===rows.length
   &&new Set(rows.map(row=>row.user_id)).size===rows.length;
 }
@@ -33,10 +33,10 @@ export async function verifiedApprovalSeats(tx:Queryable,identity:IdentityServic
   FROM identity.account_approval_seats s
   JOIN identity.users u ON (u.id,u.tenant_id)=(s.user_id,s.tenant_id)
   LEFT JOIN identity.telegram_links l ON (l.user_id,l.tenant_id)=(u.id,u.tenant_id)
-  ORDER BY s.seat`)).rows;
+  ORDER BY s.seat FOR SHARE OF s`)).rows;
  const eligible=rows.filter((row):row is VerifiedSeat=>row.active&&row.activated&&Boolean(row.telegram_id)&&row.user_id!==excludeUserId);
  invariant(validSeats(eligible,identity.adminId),
-  'APPROVERS_NOT_READY','Cần ghép Telegram cho Chairman và ít nhất một thành viên BoM Tech.',409);
+  'APPROVERS_NOT_READY','Cần một người duyệt đang hoạt động và đã ghép Telegram.',409);
  return eligible;
 }
 
@@ -44,10 +44,9 @@ async function frozenVoters(tx:Queryable,identity:IdentityService,approval:Pick<
  const voters=(await tx.query<Voter>(
   'SELECT seat,user_id FROM identity.account_approval_voters WHERE approval_id=$1',[approval.id])).rows;
  invariant(validSeats(voters,identity.adminId)
-  &&voters.every(v=>seats.some(s=>s.seat===v.seat&&s.user_id===v.user_id))
   &&voters.every(v=>v.user_id!==approval.subject_user_id),
   'APPROVERS_CHANGED','Danh sách người duyệt đã đổi; cần đối soát lại.',409);
- return voters;
+ return voters.filter(v=>seats.some(s=>s.seat===v.seat&&s.user_id===v.user_id));
 }
 
 /** SPEC-007 (a): one DM per frozen voter, written in the caller's identity.scope transaction (E-INT-06). The payload names nobody,
@@ -58,37 +57,30 @@ export async function notifyVoters(tx:Queryable,identity:IdentityService,approva
   template:'account_approval.pending',dedupeKey:ballotDmKey(approvalId,voter.user_id),params:{},traceId,correlationId:traceId,causationId:null});
 }
 
-async function tally(tx:Queryable,approvalId:string,voters:Voter[]) {
+// Existing pending ballots stay pending until an explicit fresh decision.
+// A replay reports the stored state. Historical votes never veto the new click.
+async function tally(tx:Queryable,approvalId:string,voters:Voter[],fresh?:'agree'|'reject') {
  const votes=(await tx.query<Vote>(`SELECT voter_id,choice FROM identity.account_approval_votes
   WHERE approval_id=$1`,[approvalId])).rows;
- const chairman=voters.find(v=>v.seat==='chairman')!;
- const bom=voters.filter(v=>v.seat!=='chairman');
- const choice=(id:string)=>votes.find(v=>v.voter_id===id)?.choice;
- const chairmanAgreed=choice(chairman.user_id)==='agree';
- const bomAgreed=bom.filter(v=>choice(v.user_id)==='agree').length;
- const agreed=votes.filter(v=>v.choice==='agree').length;
- const state=chairmanAgreed&&bomAgreed>=1?'approved':
-  choice(chairman.user_id)==='reject'||bom.every(v=>choice(v.user_id)==='reject')?'rejected':'pending';
- return {state,agreed,chairmanAgreed,bomAgreed,required:'chairman+1bom'};
+ const yes=voters.filter(v=>votes.some(row=>row.voter_id===v.user_id&&row.choice==='agree'));
+ const chairmanAgreed=yes.some(v=>v.seat==='chairman');
+ const bomAgreed=yes.length-Number(chairmanAgreed);
+ const state=fresh==='reject'?'rejected':yes.length?'approved':'pending';
+ return {state,agreed:yes.length,chairmanAgreed,bomAgreed,required:'1'};
 }
 
-/** OQ-29 decided 14/11/2026 ("1 thành viên BOM"): an access-change ballot is approved once one frozen BoM voter agrees. The Chairman's
- * agreement never counts; the Chairman's rejection (ruling S13) or every frozen BoM voter rejecting closes it. */
-async function accessChangeTally(tx:Queryable,approvalId:string,voters:Voter[]) {
- const votes=(await tx.query<Vote>(`SELECT voter_id,choice FROM identity.account_approval_votes
-  WHERE approval_id=$1`,[approvalId])).rows;
- const chairman=voters.find(v=>v.seat==='chairman')!;
- const bom=voters.filter(v=>v.seat!=='chairman');
- const choice=(id:string)=>votes.find(v=>v.voter_id===id)?.choice;
- const chairmanAgreed=choice(chairman.user_id)==='agree';
- const bomAgreed=bom.filter(v=>choice(v.user_id)==='agree').length;
- const agreed=votes.filter(v=>v.choice==='agree').length;
- const state=choice(chairman.user_id)==='reject'||bom.every(v=>choice(v.user_id)==='reject')?'rejected':
-  bomAgreed>=1?'approved':'pending';
- return {state,agreed,chairmanAgreed,bomAgreed,required:'1bom'};
+/** Called inside the same transaction as the version-checked mutation. No outstanding ballot or DM. */
+export async function decideNow(tx:Queryable,p:Principal,id:string) {
+ const vote=await tx.query(`INSERT INTO identity.account_approval_votes(approval_id,tenant_id,voter_id,choice)
+   SELECT a.id,a.tenant_id,v.user_id,'agree' FROM identity.account_approvals a
+    JOIN identity.account_approval_voters v ON v.approval_id=a.id
+    JOIN identity.account_approval_seats s ON (s.tenant_id,s.user_id,s.seat)=(v.tenant_id,v.user_id,v.seat)
+    WHERE a.id=$1 AND v.user_id=$2 AND a.state='pending' AND a.expires_at>clock_timestamp() RETURNING approval_id`,[id,p.id]);
+ invariant(vote.rows.length,'APPROVER_REQUIRED','Ghế duyệt không còn hiệu lực.',403);
+ await tx.query("UPDATE identity.account_approvals SET state='approved',updated_at=clock_timestamp() WHERE id=$1",[id]);
+ await tx.query(`INSERT INTO identity.events(tenant_id,actor_id,kind,detail)
+    VALUES($1,$2,'account_approval_vote',$3)`,[p.tenantId,p.id,JSON.stringify({approvalId:id,choice:'agree',state:'approved',required:'1'})]);
 }
-
-const tallyFor=(kind:ApprovalKind)=>kind==='access_change'?accessChangeTally:tally;
 
 /** An approved, unexpired ballot of exactly `kind` whose frozen voters still hold their seats and still agree.
  * Invitations ask for 'registration' only, so an access-change ballot can never open an invitation. */
@@ -99,9 +91,12 @@ export async function approvalReady(tx:Queryable,identity:IdentityService,approv
   'APPROVAL_NOT_READY','Chưa có đủ xác nhận còn hiệu lực.',409);
  const seats=await verifiedApprovalSeats(tx,identity);
  const voters=await frozenVoters(tx,identity,approval,seats);
- invariant((await tallyFor(kind)(tx,approvalId,voters)).state==='approved',
-  'APPROVAL_NOT_READY',kind==='access_change'?'Cần xác nhận của một thành viên BoM.':'Cần xác nhận của Chairman và một thành viên BoM.',409);
- return approval;
+ // Keep the issuer separate from the actual agreeing voter on pre-existing ballots.
+ const decision=(await tx.query<{voter_id:string}>(`SELECT voter_id FROM identity.account_approval_votes
+  WHERE approval_id=$1 AND choice='agree' AND voter_id=ANY($2::uuid[])
+  ORDER BY created_at DESC,voter_id LIMIT 1`,[approvalId,voters.map(v=>v.user_id)])).rows[0];
+ invariant(decision,'APPROVAL_NOT_READY','Cần một người duyệt hợp lệ.',409);
+ return {...approval,decidedBy:decision.voter_id};
 }
 
 export class AccountApprovalService {
@@ -146,12 +141,16 @@ export class AccountApprovalService {
     JOIN identity.account_approval_voters av ON av.approval_id=a.id AND av.user_id=$1
     LEFT JOIN identity.registration_requests r ON (r.id,r.tenant_id)=(a.registration_id,a.tenant_id)
     LEFT JOIN identity.users su ON (su.id,su.tenant_id)=(a.subject_user_id,a.tenant_id)
-    WHERE a.state='pending' AND a.expires_at>now()
+    WHERE a.state='pending' AND a.expires_at>clock_timestamp()
+      AND av.seat=$2 AND COALESCE(a.subject_user_id,r.user_id) IS DISTINCT FROM $1
+      AND COALESCE(a.subject_user_id,r.user_id) IS DISTINCT FROM $3::uuid
+      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(a.grants||coalesce(a.previous_grants,'[]'::jsonb)) g
+        WHERE NOT EXISTS (SELECT 1 FROM identity.memberships m WHERE m.user_id=$1 AND m.project_id=(g->>'projectId')::uuid))
       AND ((a.kind='registration' AND r.id IS NOT NULL)
         OR (a.kind='access_change' AND su.active AND su.account_version=a.subject_account_version))
       AND NOT EXISTS(SELECT 1 FROM identity.account_approval_votes v
         WHERE v.approval_id=a.id AND v.voter_id=$1)
-    ORDER BY a.created_at LIMIT 20`,[p.id])).rows;
+    ORDER BY a.created_at LIMIT 20`,[p.id,seats.find(s=>s.user_id===p.id)!.seat,this.identity.adminId])).rows;
   });
  }
 
@@ -171,6 +170,12 @@ export class AccountApprovalService {
    const row=(await tx.query<Approval>(`SELECT ${APPROVAL_COLS}
     FROM identity.account_approvals WHERE id=$1 FOR UPDATE`,[approvalId])).rows[0];
    invariant(row,'APPROVAL_NOT_FOUND','Không tìm thấy phiếu duyệt.',404);
+   const allowed=await tx.query(`SELECT 1 FROM identity.account_approvals a LEFT JOIN identity.registration_requests r ON r.id=a.registration_id
+     WHERE a.id=$1 AND COALESCE(a.subject_user_id,r.user_id) IS DISTINCT FROM $2::uuid
+       AND COALESCE(a.subject_user_id,r.user_id) IS DISTINCT FROM $3::uuid
+       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(a.grants||coalesce(a.previous_grants,'[]'::jsonb)) g
+         WHERE NOT EXISTS(SELECT 1 FROM identity.memberships m WHERE m.user_id=$2 AND m.project_id=(g->>'projectId')::uuid))`,[row.id,p.id,this.identity.adminId]);
+   invariant(allowed.rows.length,'APPROVER_REQUIRED','Phiếu ngoài phạm vi được cấp.',403);
    const voters=await frozenVoters(tx,this.identity,row,seats);
    invariant(voters.some(v=>v.user_id===p.id),'APPROVER_REQUIRED','Không có quyền duyệt phiếu này.',403);
    if(row.kind==='access_change'&&['pending','approved'].includes(row.state)) {
@@ -192,7 +197,7 @@ export class AccountApprovalService {
     'SELECT choice FROM identity.account_approval_votes WHERE approval_id=$1 AND voter_id=$2',[approvalId,p.id])).rows[0];
    if(previous) {
     invariant(previous.choice===decision,'VOTE_LOCKED','Phiếu đã ghi lựa chọn khác.',409);
-    return {approvalId,...await tallyFor(row.kind)(tx,approvalId,voters),state:row.state,replayed:true};
+    return {approvalId,...await tally(tx,approvalId,voters),state:row.state,replayed:true};
    }
    invariant(row.state==='pending'&&new Date(row.expires_at).getTime()>Date.now(),
     'APPROVAL_CLOSED','Phiếu đã kết thúc hoặc hết hạn.',409);
@@ -202,7 +207,7 @@ export class AccountApprovalService {
    // a ballot created before the DMs existed has no row, which is not an error.
    await tx.query(`UPDATE outbox_messages SET acknowledged_at=now(),updated_at=now()
     WHERE tenant_id=$1 AND dedupe_key=$2 AND acknowledged_at IS NULL`,[this.identity.tenantId,ballotDmKey(approvalId,p.id)]);
-   const result=await tallyFor(row.kind)(tx,approvalId,voters);
+   const result=await tally(tx,approvalId,voters,decision);
    if(result.state!=='pending') await tx.query(`UPDATE identity.account_approvals SET state=$2,updated_at=now()
     WHERE id=$1`,[approvalId,result.state]);
    await tx.query(`INSERT INTO identity.events(tenant_id,actor_id,kind,detail)

@@ -1,3 +1,4 @@
+import {legacyRegistration} from './legacy-approval';
 import {afterEach,beforeEach,describe,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {native,openHarness,type Harness} from './slice1-db';
@@ -47,8 +48,8 @@ describe.skipIf(!native)('outbox crash and concurrency (native PostgreSQL)',()=>
    queued=(await tx.query<{n:number}>("SELECT count(*)::int n FROM outbox_messages WHERE audience='dm'")).rows[0].n;
    throw new Error('forced failure after the ballot DMs');
   };
-  await expect(new AccountService(approving,dying).registrationDecision(admin,{kind:'approve_registration',requestId:request.id,
-   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Kiểm thử chết giữa chừng'})).rejects.toThrow('forced failure after the ballot DMs');
+  await expect(legacyRegistration(approving,admin,{kind:'approve_registration',requestId:request.id,
+   grants:[{projectId:ids.sales,role:'viewer',reportPermissions:[]}],reason:'Kiểm thử chết giữa chừng'},dying)).rejects.toThrow('forced failure after the ballot DMs');
   expect(queued).toBe(4);
   expect(await count('outbox_messages')).toBe(0);
   expect(await count('identity.account_approvals')).toBe(0);

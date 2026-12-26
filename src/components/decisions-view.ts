@@ -17,10 +17,10 @@ export const UNKNOWN_PERSON = 'Thành viên chưa rõ tên';
 export const NOTE_COPY = 'Ghi chú cần từ 5 đến 2000 ký tự.';
 export const CHOICE_COPY = 'Chọn Đồng ý, Từ chối hoặc Yêu cầu sửa.';
 
-/** The «đủ phiếu» line of a 3/3 card. Reads only the state and the agree count; whether a receipt exists is a separate line. */
+/** The «đủ phiếu» line of an allocation card. Reads only the state and the agree count; whether a receipt exists is a separate line. */
 export function reassignmentLabel(s: ReassignmentCard['state'], have: number): string {
   switch (s) {
-    case 'pending': return 'Chưa đủ phiếu (' + have + '/3)';
+    case 'pending': return 'Chờ quyết định (' + have + ' đồng ý)';
     case 'quorum_met': return 'Đủ phiếu, chưa áp dụng';
     case 'applied': return 'Đã áp dụng';
     case 'rejected': return 'Từ chối';

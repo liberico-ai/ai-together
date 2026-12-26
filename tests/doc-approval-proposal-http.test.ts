@@ -105,7 +105,7 @@ describe('coordinator proposal HTTP',()=>{
     for(let i=0;i<10;i++) await expectErr(await call('POST','',{payload:P({userId:approver.id,expectedTypes:['plan']})}),409,'VERSION_CONFLICT');
     await expectErr(await call('POST','',{payload:P({userId:approver.id,expectedTypes:['plan']})}),429,'RATE_LIMITED','Thử lại sau ít phút.');
     // 409: no BoM seat other than the proposer's can vote
-    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[2].id,w.approvers[3].id]]);
+    await w.h.operator.query('DELETE FROM identity.telegram_links WHERE user_id=ANY($1::uuid[])',[[w.approvers[0].id,w.approvers[2].id,w.approvers[3].id]]);
     await expectErr(await call('POST','',{as:w.seatCoordinator,payload:P({userId:approver.id})}),409,'APPROVERS_NOT_READY');
     // R7: the 422 of an unknown key carries the header too (the shared failure() sets none on that branch)
     const forged=await call('POST','',{payload:P({tenantId:ids.tenant})});

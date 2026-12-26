@@ -279,7 +279,23 @@ describe('T5 commands on the candidate of a project group',()=>{
     expect(await n('intake_work_links')).toBe(0);
   });
 
+  test('a seated manager files directly from an inbox item, once per key, without copying the message',async()=>{
+    const id=await confirmed({text:CANARY});
+    const body=fileCandidate(2,{assigneeId:member.id});
+    await run(pm,id,body);
+    await run(pm,id,body);
+    const requests=await rows<R>('SELECT * FROM work_requests');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({state:'approved',origin:'intake',requester_id:pm.id,decided_by:pm.id});
+    expect(requests[0].work_id).toBeTruthy();
+    expect(JSON.stringify(requests)).not.toContain(CANARY);
+    expect(await n('intake_work_links')).toBe(1);
+    expect(await n('work_items')).toBe(7);
+  });
+
   test('(22) file_request files a pending request; the text of the message is not copied, even for a group that stores text',async()=>{
+    // Keep the manager's project grant but no effective seat, so this request stays pending.
+    await h.operator.query('UPDATE bom_scopes SET enabled=false WHERE project_id=$1',[ids.sales]);
     const id=await confirmed({text:`${CANARY} mô tả sự cố`});
     const stored=(await rows<R>('SELECT text_excerpt FROM source_event_revisions'))[0];
     expect(String(stored.text_excerpt)).toContain(CANARY);          // the group stores text, so the canary is in the revision (and only there)
@@ -348,6 +364,8 @@ describe('T5 commands on the candidate of a project group',()=>{
     expect(await n('intake_work_links')).toBe(2);
   });
   test('(5) an engineer of the project who is not the requester, decider or seat sees no link, no requester name and neutral copy on the candidate',async()=>{
+    // Keep the manager's project grant but no effective seat, so this request stays pending.
+    await h.operator.query('UPDATE bom_scopes SET enabled=false WHERE project_id=$1',[ids.sales]);
     // A (024) reads work_requests only for the requester, the decider and a BoM seat; the engineer is none of them, and the link policy asks work_requests.
     const id=await confirmed();
     await run(pm,id,fileCandidate(2));

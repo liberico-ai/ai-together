@@ -42,15 +42,12 @@ export const expandsAccess=(before:ProjectGrant[],after:ProjectGrant[]):boolean=
 
 /** Widening goes through a ballot; the server still refuses a widening save without an approved ballot. Reducing keeps the direct save. */
 export function AccessActions({expands,busy}:{expands:boolean;busy:boolean}) {
-  return expands?<>
-    <button type="submit" className="primary" disabled={busy} value="propose_access_change">Trình phiếu đổi quyền</button>
-    <button type="submit" className="secondary" disabled={busy} value="access">Áp quyền đã được duyệt</button>
-  </>:<button type="submit" className="primary" disabled={busy} value="access">Lưu quyền</button>;
+  return <button type="submit" className="primary" disabled={busy} value={expands?'propose_access_change':'access'}>{expands?'Duyệt và áp quyền':'Lưu quyền'}</button>;
 }
 
 /** Task 7c (T7C-15, OQ-37 c, OQ-49 a): the open access-change ballot of the selected account, as the server listed it. The screen computes no
  * right: the stage, the proposer's standing and who may cancel all come from `accessChange`; every refusal comes from the server. */
-export function OpenBallot({change,projects,busy}:{change:OpenAccessChange|null|undefined;projects:Project[];busy:boolean}) {
+export function OpenBallot({change,projects,busy,admin=true}:{admin?:boolean;change:OpenAccessChange|null|undefined;projects:Project[];busy:boolean}) {
   if(!change) return null;
   // the shape grantText of /approvals takes; a project that is not in the list is shown by its id (F10)
   const named=(grants:ProjectGrant[])=>grants.map(grant=>({name:projects.find(project=>project.id===grant.projectId)?.name??grant.projectId,
@@ -61,13 +58,13 @@ export function OpenBallot({change,projects,busy}:{change:OpenAccessChange|null|
       <p>Phiếu đổi quyền đã đủ xác nhận.</p>
       <p>Quyền hiện tại: {grantText(named(change.previousGrants),'chưa có quyền nào')}<br/>
         <span aria-hidden="true">→</span> Quyền đề nghị: {grantText(named(change.grants),'chưa có')}</p>
-    </>:<p>Đang có phiếu đổi quyền chờ một thành viên BoM.</p>}
+    </>:<p>Đang có phiếu đổi quyền chờ một người có quyền duyệt.</p>}
     <p className="muted">Căn cứ: <bdi dir="auto">{change.reason}</bdi></p>
     {coordinator&&<p>Phiếu này do điều phối dự án trình. Huỷ phiếu không đổi tài khoản và không thu hồi phiên của thành viên.</p>}
     {coordinator&&change.proposerIsCoordinator===false&&<p role="note">Người trình không còn là điều phối đang hoạt động của dự án này. Phiếu vẫn áp được; cân nhắc trước khi áp.</p>}
-    {(change.state==='approved'||coordinator)&&<div className="team-actions">
+    {(change.state==='approved'||(admin&&coordinator))&&<div className="team-actions">
       {change.state==='approved'&&<button type="submit" className="primary" disabled={busy} value="apply_frozen">Áp đúng bộ quyền đã được duyệt</button>}
-      {coordinator&&<button type="submit" className="secondary" disabled={busy} value="cancel_access_change">Huỷ phiếu của điều phối</button>}
+      {admin&&coordinator&&<button type="submit" className="secondary" disabled={busy} value="cancel_access_change">Huỷ phiếu của điều phối</button>}
     </div>}
   </div>;
 }
@@ -108,22 +105,22 @@ export function readGrants(form:FormData,projects:Project[]):ProjectGrant[] {
  * security review F1): pressing Enter in a text field submits a form through its first submit button, and a disabled one submits nothing, so
  * Enter never applies or cancels the open ballot shown below. Every visible button still submits on click. `reason` is the text the admin typed
  * before a VERSION_CONFLICT (code review M3): the reload remounts this form, which starts from it. */
-export function AccountForm({user,projects,busy,expands,onSubmit,onExpands,reason}:{user:Account;projects:Project[];busy:boolean;expands:boolean;
+export function AccountForm({admin=true,user,projects,busy,expands,onSubmit,onExpands,reason}:{admin?:boolean;user:Account;projects:Project[];busy:boolean;expands:boolean;
   onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onExpands:(expands:boolean)=>void;reason?:string}) {
   const pilot=user.pilotReissue;
   return <form className="action-form" onSubmit={onSubmit}
     onChange={event=>onExpands(expandsAccess(user.grants,readGrants(new FormData(event.currentTarget),projects)))}>
     <button type="submit" disabled hidden/>
     <p>{!user.active?'Đã khóa':user.activated?'Đang hoạt động':'Chờ kích hoạt'}</p>
-    <OpenBallot change={user.accessChange} projects={projects} busy={busy}/>
+    <OpenBallot admin={admin} change={user.accessChange} projects={projects} busy={busy}/>
     {pilot?<div role="status">
       <p>Lời mời thử đã hết hạn. Cấp lại cho chính tài khoản này và giữ nguyên quyền.</p>
       <p>{grantText(user.grants.map(g=>({...g,name:projects.find(p=>p.id===g.projectId)?.name??'Dự án đã cấp'})),'Chưa có quyền')}</p>
-      {pilot.state==='pending'?<p>Chờ duyệt cấp lại. Chairman và một thành viên BoM cần <a href="/approvals">xác nhận</a>. Sau đó tải lại trang này.</p>:
+      {pilot.state==='pending'?<p>Phiếu cũ đang chờ một người <a href="/approvals">xác nhận</a>. Sau đó tải lại trang này.</p>:
         pilot.state==='approved'?<p>Đã đủ xác nhận. Liên kết mới dùng một lần trong 24 giờ.</p>:
-        <p>Cần trình Chairman và một thành viên BoM duyệt trước khi cấp lại.</p>}
+        <p>Duyệt để tạo liên kết dùng một lần trong 24 giờ.</p>}
     </div>:<Grants projects={projects} initial={user.grants} withDocApproval/>}
-    {user.active&&user.activated&&<details><summary>Xác minh tài khoản GitHub</summary>
+    {admin&&user.active&&user.activated&&<details><summary>Xác minh tài khoản GitHub</summary>
       <label>ID GitHub bất biến<input name="githubId" inputMode="numeric" defaultValue={user.githubId??''}/></label>
       <label>Đường dẫn căn cứ đã kiểm<input name="sourceId" type="url"/></label>
       <button type="submit" className="secondary" disabled={busy} value="verify_github">Xác nhận danh tính</button>
@@ -131,18 +128,18 @@ export function AccountForm({user,projects,busy,expands,onSubmit,onExpands,reaso
     </details>}
     <label>Lý do thay đổi<input name="reason" required minLength={5} maxLength={pilot?450:500} defaultValue={reason}/></label>
     <div className="team-actions">
-      {!pilot&&<AccessActions expands={expands} busy={busy}/>}
-      {pilot&&pilot.state===null&&<button className="primary" disabled={busy} value="propose_pilot_reissue">Trình duyệt cấp lại</button>}
+      {!pilot&&user.activated&&!user.accessChange&&<AccessActions expands={expands} busy={busy}/>}
+      {pilot&&pilot.state===null&&<button className="primary" disabled={busy} value="propose_pilot_reissue">Duyệt và cấp lại lời mời</button>}
       {pilot?.state==='approved'&&<button className="primary" disabled={busy} value="issue_pilot_reissue">Cấp lại lời mời đã duyệt</button>}
       {!pilot&&user.active&&!user.activated&&<><button className="secondary" disabled={busy} value="reissue">Cấp lại lời mời</button>
-        <button className="secondary" disabled={busy} value="cancel">Hủy lời mời</button></>}
-      {user.active&&user.activated&&<button className="secondary" disabled={busy} value="revoke_sessions">Thu hồi phiên</button>}
-      <button className="secondary" disabled={busy} value={user.active?'disable':'enable'}>{user.active?'Khóa tài khoản':'Mở khóa'}</button>
+        {admin&&<button className="secondary" disabled={busy} value="cancel">Hủy lời mời</button>}</>}
+      {admin&&user.active&&user.activated&&<button className="secondary" disabled={busy} value="revoke_sessions">Thu hồi phiên</button>}
+      {admin&&<button className="secondary" disabled={busy} value={user.active?'disable':'enable'}>{user.active?'Khóa tài khoản':'Mở khóa'}</button>}
     </div>
   </form>;
 }
 
-export function TeamAccounts({initial,requests:initialRequests,projects}:{initial:Account[];requests:RegistrationRequest[];projects:Project[]}) {
+export function TeamAccounts({admin=true,initial,requests:initialRequests,projects}:{admin?:boolean;initial:Account[];requests:RegistrationRequest[];projects:Project[]}) {
   const [accounts,setAccounts]=useState(initial),[selected,setSelected]=useState(''),[busy,setBusy]=useState(false);
   const [requests,setRequests]=useState(initialRequests);
   const [invitation,setInvitation]=useState(''),[notice,setNotice]=useState(''),[error,setError]=useState('');
@@ -162,8 +159,7 @@ export function TeamAccounts({initial,requests:initialRequests,projects}:{initia
       if(result.invitation) setInvitation(location.origin+'/activate#'+result.invitation.token);
       setRequests(await api<RegistrationRequest[]>('/api/team/registrations'));
       setAccounts(await api<Account[]>('/api/team/accounts'));setExpands(false);
-      setNotice(kind==='approve_registration'?'Đã tạo phiếu. Anh và ít nhất một thành viên BoM chọn Yes trên nền.':
-        kind==='issue_approved_registration'?'Đã có xác nhận của anh và BoM. Gửi riêng liên kết mời cho đúng người.':'Đã từ chối yêu cầu.');
+      setNotice(result.invitation?'Đã tạo lời mời. Liên kết chỉ hiện lần này và dùng một lần trong 24 giờ.':'Đã từ chối yêu cầu.');
     } catch(e) {setError((e as Error).message);} finally {setBusy(false);}
   }
   async function submit(event:FormEvent<HTMLFormElement>,isNew:boolean) {
@@ -192,9 +188,8 @@ export function TeamAccounts({initial,requests:initialRequests,projects}:{initia
       setDraft(null);
       if(result.invitation) setInvitation(location.origin+'/activate#'+result.invitation.token);
       setAccounts(await api<Account[]>('/api/team/accounts'));
-      setNotice(kind==='propose_pilot_reissue'?'Đã trình phiếu cấp lại lời mời. Chưa tạo liên kết mới.':
-        kind==='issue_pilot_reissue'?'Đã cấp lại lời mời. Gửi riêng liên kết cho đúng người.':
-        kind==='propose_access_change'?'Đã trình phiếu đổi quyền. Cần ít nhất một thành viên BoM chọn Yes trên nền; quyền chưa đổi cho tới khi áp quyền đã được duyệt.':
+      setNotice(result.invitation?'Đã cấp lại lời mời. Liên kết chỉ hiện lần này và dùng một lần trong 24 giờ.':
+        kind==='propose_access_change'?'Đã duyệt và áp quyền.':
         kind==='cancel_access_change'?'Đã huỷ phiếu. Phiên bản tài khoản và phiên đăng nhập của thành viên không đổi.':'Đã lưu thay đổi tài khoản.');
       if(isNew) element.reset();
     } catch(error) {
@@ -218,28 +213,28 @@ export function TeamAccounts({initial,requests:initialRequests,projects}:{initia
         {requests.length?requests.map(request=><form key={request.id} className="action-form" onSubmit={e=>review(e,request.id)}>
           <p><strong>{request.name}</strong> · {request.username}<br/><small>Đề nghị: {request.project_interest}</small></p>
           {request.note&&<p className="muted">{request.note}</p>}
-          {request.approval_id&&<p className="muted">Phiếu xác nhận: {request.approval_state} · Anh: {request.chairman_agreed?'đã duyệt':'chưa duyệt'} · BoM: {request.bom_agreed}/1 tối thiểu
+          {request.approval_id&&<p className="muted">Phiếu xác nhận: {request.approval_state} · {request.approval_agreed} xác nhận
             <br/><code>{request.approval_id}</code></p>}
           {request.approval_grants&&<p className="muted">Phạm vi đã trình: {request.approval_grants.map(grant=>
             `${projects.find(project=>project.id===grant.projectId)?.name??grant.projectId} (${roles[grant.role]})`).join(', ')}</p>}
           {(!request.approval_id||['expired','rejected'].includes(request.approval_state??''))&&<Grants projects={projects}/>}
           <label>Căn cứ xác nhận hoặc từ chối<input name="reason" required minLength={5} maxLength={500}/></label>
           <div className="team-actions">{(!request.approval_id||['expired','rejected'].includes(request.approval_state??''))&&
-            <button className="primary" type="submit" value="approve_registration" disabled={busy}>Trình duyệt</button>}
+            <button className="primary" type="submit" value="approve_registration" disabled={busy}>Duyệt và tạo lời mời</button>}
             {request.approval_state==='approved'&&<button className="primary" type="submit"
-              value="issue_approved_registration" disabled={busy}>Đủ anh + 1 BoM · Tạo lời mời</button>}
+              value="issue_approved_registration" disabled={busy}>Tạo lời mời đã duyệt</button>}
             <button className="secondary" type="submit" value="reject_registration" disabled={busy}>Từ chối</button></div>
         </form>):<p className="muted">Chưa có yêu cầu mới.</p>}
       </section>
       <section className="panel team-form"><h2>Thành viên mới</h2><p>Thành viên gửi yêu cầu tại
-        <a href="/register"> /register</a>. Quản trị trình phạm vi; lời mời chỉ được tạo sau xác nhận của anh và ít nhất một thành viên BoM.</p>
+        <a href="/register"> /register</a>. Chairman hoặc một BoM chọn phạm vi và cấp lời mời cho người khác.</p>
         <p><a href="/approvals">Mở phiếu để chọn Yes hoặc No trên nền</a>.</p></section>
       <section className="panel team-form">
         <h2>Tài khoản đã tạo</h2>
         <label>Thành viên<select value={selected} onChange={event=>{setSelected(event.target.value);setExpands(false);}}>
           <option value="">Chọn tài khoản</option>{accounts.map(account=><option key={account.id} value={account.id}>{account.name} · {account.username}</option>)}
         </select></label>
-        {user?<AccountForm key={user.id+':'+user.version} user={user} projects={projects} busy={busy} expands={expands}
+        {user?<AccountForm admin={admin} key={user.id+':'+user.version} user={user} projects={projects} busy={busy} expands={expands}
           onSubmit={event=>submit(event,false)} onExpands={setExpands} reason={draft?.userId===user.id?draft.reason:undefined}/>:<p className="muted">Chọn một thành viên để xem quyền và quản lý phiên.</p>}
       </section>
     </div>

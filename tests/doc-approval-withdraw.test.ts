@@ -1,3 +1,4 @@
+import {legacyRegistration,legacyAdminProposal} from './legacy-approval';
 import {afterEach,beforeEach,describe,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {ZodError} from 'zod';
@@ -60,12 +61,12 @@ async function registrationBallot():Promise<string> {
   await w.identity.requestRegistration({username,name:'Người đăng ký mẫu',projectInterest:'Dự án mẫu',note:''});
   const request=(await w.accounts.pendingRegistrations(w.admin)).find(r=>r.username===username);
   if(!request) throw new Error('registration not found');
-  const made=await w.accounts.registrationDecision(w.admin,{kind:'approve_registration',requestId:request.id,grants:[g(S,'engineer')],reason:'Đã kiểm danh tính người đăng ký mẫu'});
+  const made=await legacyRegistration(w.identity,w.admin,{kind:'approve_registration',requestId:request.id,grants:[g(S,'engineer')],reason:'Đã kiểm danh tính người đăng ký mẫu'});
   return (made as {approvalId:string}).approvalId;
 }
 /** The admin's own access-change ballot for reviewer: a pure doc_approve:design addition, through the admin path. */
 async function adminDocBallot():Promise<string> {
-  const made=await w.accounts.command(w.admin,{kind:'propose_access_change',userId:reviewer.id,expectedVersion:await versionOf(reviewer.id),
+  const made=await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:reviewer.id,expectedVersion:await versionOf(reviewer.id),
     reason:'Quản trị trình phiếu thuần duyệt',grants:[g(S,'technical',dp('design'))]});
   return (made as {approvalId:string}).approvalId;
 }
@@ -423,7 +424,7 @@ describe('cancel_access_change',()=>{
 
   test('OQ-48 after the cancel the admin proposes at once, and the proposer waits 24 hours from the cancel',async()=>{
     const made=await propose(w,w.coordinator);
-    const adminPropose=async()=>w.accounts.command(w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:await versionOf(w.subject.id),
+    const adminPropose=async()=>legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:await versionOf(w.subject.id),
       reason:'Quản trị trình cho thành viên mẫu',grants:[g(S,'engineer','quality_review')]});
     expect(await refusal(adminPropose())).toMatchObject({code:'APPROVAL_PENDING',status:409});
     await cancel(made.approvalId);
@@ -484,7 +485,7 @@ describe('cancel_access_change',()=>{
   test('the version-bump lever of slice 2 still closes a coordinator ballot',async()=>{
     const made=await propose(w,w.coordinator);
     await w.accounts.command(w.admin,{kind:'revoke_sessions',userId:w.subject.id,expectedVersion:await versionOf(w.subject.id),reason:'Thu hồi phiên của thành viên mẫu'});
-    const proposed=await w.accounts.command(w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:await versionOf(w.subject.id),
+    const proposed=await legacyAdminProposal(w.identity,w.admin,{kind:'propose_access_change',userId:w.subject.id,expectedVersion:await versionOf(w.subject.id),
       reason:'Quản trị trình cho thành viên mẫu',grants:[g(S,'engineer','quality_review')]}) as {approvalId:string};
     expect(await stateOf(made.approvalId)).toBe('expired');
     const event=(await rows<{detail:{expiredApprovalIds?:string[]}}>(w,"SELECT detail FROM identity.events WHERE kind='access_change_proposed' AND detail->>'approvalId'=$1",[proposed.approvalId]))[0];

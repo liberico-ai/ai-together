@@ -2,7 +2,7 @@
 
 **AI Together là hệ vận hành, quản lý và sản xuất của LibeTech.** Biên bản P2 ngày 18/12 và biên nhận 19/12 lúc 00:35 ghi web **0.9.8** bổ sung PM `7ce317c8`, migration **034**, cầu nối gửi và nhận **0.3.8**, lịch nhắc riêng **08:30** đã bật. PR đồng bộ đợt 1 lấy `7cefa986` trên `libetech-ai-os` làm gốc, đưa P2 `7ce317c8` và bản vá P3 vào hai commit riêng. Chỉ đóng M02 khi PR được gộp. Lượt 21/12 có biên nhận giao theo M04. Sao lưu ngoài máy chưa bật.
 
-Version **0.1** · lần sửa 5 · 23/12/2026 · giờ Việt Nam · mốc mã nguồn `7cefa986` trên `libetech-ai-os`.
+Version **0.1** · lần sửa 6 · 26/12/2026 · giờ Việt Nam · mốc mã nguồn `b89f6765` trên `libetech-ai-os`.
 
 **Giữ sổ** — Cowork. **Quyết định** — Chairman. **Biên soạn** — Codex. Bản công khai chỉ ghi mã tham chiếu và tóm tắt. Dẫn chứng chi tiết nằm trong hồ sơ nội bộ.
 
@@ -21,7 +21,16 @@ Căn cứ phạm vi và phân công — Chairman 19/12/2026 lúc 07:35 và 07:37
 
 Nhánh `main` giữ ứng dụng AiTogether gốc ở lab, ngoài phạm vi phát triển của sổ. Quan hệ với LBROS, Hermes và BTNET Core tra trong tài liệu kiến trúc nội bộ §8a theo QĐ-20261206-02.
 
-**Thẩm quyền.** Theo chỉ đạo Chairman 18/12 12:23, bỏ vai BoM Tech khỏi các bước duyệt. Dự thảo quy chế BoM Tech chưa ký. M01 giữ câu hỏi về phạm vi áp dụng và người thay thế. Phân biệt duyệt quyền, xác nhận tiến độ, chấp nhận kỹ thuật và nghiệm thu nghiệp vụ.
+**Thẩm quyền ngày 26/12/2026.** M01 thay chỉ đạo 18/12 đối với bốn thao tác dưới đây. Đây là thiết kế trong nhánh thay đổi, chưa triển khai. Quy tắc ký và nghiệm thu tài liệu, công việc và quyền ghi thẻ nghiệp vụ giữ nguyên.
+
+| Thao tác | Ai quyết định | Kết quả |
+|---|---|---|
+| Cấp tài khoản hoặc cấp lại lời mời | Chairman hoặc một ghế BoM duyệt tài khoản còn hoạt động, đã ghép Telegram và đủ phạm vi dự án | Chọn quyền cho người khác rồi cấp ngay. Liên kết dùng một lần trong 24 giờ chỉ hiện cho người phát hành. |
+| Đổi quyền dự án | Một người như trên, trong phạm vi cả trước lẫn sau | Người duyệt tự trình thì áp cùng giao dịch. Quyền duyệt tài liệu chỉ cấp cho tài khoản đã kích hoạt. Giữ quy tắc riêng của điều phối ở OQ-35. |
+| Chuyển người thực hiện | Một ghế BoM của chính dự án, còn hiệu lực và đã ghép Telegram | Áp khi gửi, đối chiếu nguồn và phiên bản, lưu biên nhận. |
+| Tạo việc | BoM Tech hoặc ghế dự án tạo trực tiếp. Thành viên khác gửi yêu cầu | Một BoM duyệt yêu cầu của thành viên khác. Lô nhập vẫn kiểm riêng từng dòng. |
+
+Không tự duyệt tài khoản, tự mở quyền dự án hoặc tự nghiệm thu. BoM không sửa quản trị hệ thống. Một người đủ điều kiện có thể từ chối phiếu còn chờ. Phiếu cũ giữ nguyên trạng thái và lịch sử khi nâng cấp. Phải có quyết định mới trước khi áp. Xem [OQ-29](OPEN-QUESTIONS.md#oq-29) và [OQ-60](OPEN-QUESTIONS.md#duyet-giao-viec).
 
 <a id="yeu-cau"></a>
 ## 2. Yêu cầu hiện hành
@@ -35,7 +44,7 @@ Các mã SPEC, ADR, DELIVERY, DEPLOY và OQ chỉ hồ sơ tương ứng. Nguồ
 | HT-01 | Tách tài khoản tổ chức, phiên đăng nhập, phạm vi dự án và quyền dịch vụ trên PostgreSQL. | SPEC-002, DELIVERY-005 | đã chạy | 0.2.0 → 0.5.0 |
 | HT-02 | Ghép Telegram qua tin riêng, kiểm đúng SHA và từ chối ở nhóm ngoài phạm vi. | Kiểm Telegram 09/11 · ghép, SHA, từ chối chéo nhóm | đã chạy | 0.2.0, ca thử 09/11 |
 | HT-03 | Cho thành viên đề nghị đăng ký, báo lỗi hoặc sáng kiến và theo dõi xử lý theo dự án. | SPEC-006, DELIVERY-005 | đã chạy | 0.5.0 |
-| HT-04 | Xác định lại người có quyền cấp tài khoản, đổi quyền, duyệt và điều chuyển việc sau thay đổi về vai. | Chairman 18/12 12:23, M01 | chờ quyết | sau 0.9.8 |
+| HT-04 | Duyệt tài khoản và quyền theo phạm vi. Tạo và chia lại việc theo ghế hợp lệ. | Chairman 26/12/2026, M01 | đã có trong mã, chưa triển khai | 035 |
 | HT-05 | Tách quyền theo miền báo cáo, dự án, tài khoản và kênh. Thiếu căn cứ thì đóng quyền đọc. | ADR-002, OQ-45–46, OQ-53–56 | đang làm | P1.0–P1.2 |
 | TL-01 | Mỗi dự án có sổ tài liệu, chủ sở hữu, nguồn chính, bản sửa và mẫu T0–T6. | SPEC-009, DELIVERY-010, quyết định về mẫu T0–T6 | đang làm | P1.0, 013–015 |
 | TL-02 | Kiểm đúng bản sửa, tách người trình và người có quyền quyết định, truy lại lịch sử. | DELIVERY-012, OQ-31–35 | đang làm | P1.2, 019–021 |
@@ -125,13 +134,13 @@ Nhật ký từ 13/11 đến 19/12/2026. Các mốc kỹ thuật ghi cách làm 
 | Q01 | 13/11 | Chặn URL nguồn ngoài danh sách theo loại nguồn. Cấu hình nguồn và chứng cứ dùng thật là hai kiểm tra riêng. | OQ-25. PR #8 ghi quyết định, #9 thực hiện. |
 | Q02 | 14/11 | Chỉ đối soát dữ liệu tổng hợp trong lát thử, không tự tạo dự án để xử lý nhóm mơ hồ. | OQ-26–27. PR #10 ghi quyết định và thực hiện. #11 ghi kết quả kiểm sau merge. |
 | Q03 | 14/11 | Chỉ giữ trích đoạn ở kênh bật rõ ràng, xét lại khi sửa và che ngay lúc mất quyền. | OQ-28, OQ-30. PR #10 ghi quy tắc và thực hiện. #38 giao xác nhận phần còn mở của OQ-28. |
-| Q04 | 14/11 | Tách hai loại phiếu. Đổi quyền cần một thành viên BoM đồng ý. Cấp tài khoản lần đầu cần Chairman và một thành viên BoM. Xem Q10 về S13, §5 về ba quy tắc chờ xác nhận theo phân công ngày 22/11 và M01 về thay đổi thẩm quyền. | OQ-29. PR #10 tách hai loại phiếu. #20 ghi xác nhận S13. #38 giao xác nhận ba quy tắc còn mở. |
+| Q04 | 14/11, cập nhật 26/12/2026 | Giữ hai loại phiếu. Ngưỡng cũ được thay bằng một người duyệt cho cả cấp tài khoản và đổi quyền. Người được cấp không tự duyệt. | OQ-29, M01. PR #10, #20 và #38 ghi lịch sử. |
 | Q05 | 15/11 | Tách người nhận xét và người duyệt bản chuẩn, ghi căn cứ cấp và thu hồi. Giữ thẻ quyết định tài liệu trên web. | OQ-31–32. PR #12 ghi quyết định và thực hiện trên web. |
 | Q06 | 15–16/11 | Điều phối dự án được trình phiếu cấp quyền duyệt bản chuẩn cho thành viên dự án mình. Người trình không biểu quyết cho đề xuất của mình. Riêng quyền nhận xét, mọi điều phối của dự án đều có thể thu hồi nếu ghi căn cứ. | OQ-33–35. PR #12 ghi quyết định và thực hiện OQ-34. PR #16 thực hiện Task 7c theo OQ-33 và OQ-35. #13 chỉ là hồ sơ sau merge của #12. |
 | Q07 | 15–16/11 | Khi người chỉ định mất vai điều phối, quyền nhận xét vẫn có hiệu lực. Chỉ điều phối thấy cảnh báo này. Khi người nhận xét mất quyền đọc, hệ thống đánh dấu và tạm ngưng quyền nhận xét cho tới khi họ có quyền đọc trở lại. | OQ-39, OQ-40, OQ-43, DELIVERY-012. PR #12 thực hiện OQ-39 và OQ-40, ghi nhận cách hiển thị sẵn có ở OQ-43. |
 | Q08 | 16/11 | Xếp phiếu còn bỏ phiếu được lên trước, mới tạo trước. Chairman quyết định xếp các phiếu đã đóng theo thời điểm đóng, mới nhất trước. Với phiếu đã hết hạn nhưng vẫn chờ và chưa có giờ đóng, nhóm triển khai chọn dùng giờ hết hạn để xếp thứ tự. Chỉ lấy 30 phiếu sau khi xếp. | OQ-47, DELIVERY-014. PR #14 ghi quyết định và sửa cách xếp. #15 ghi hồ sơ sau merge. |
 | Q09 | 16–18/11 | Chỉ rút khi chưa ai đồng ý. Tự rút thì được trình lại ngay. Người trình xem được giai đoạn của phiếu. | OQ-48–52, DELIVERY-013. PR #16 ghi quyết định và thực hiện. #17 ghi nhận merge, #18 và #19 ghi kết quả kiểm lại và độ phủ. |
-| Q10 | 18/11 | Chairman xác nhận S13 cho phiếu đổi quyền do quản trị tài khoản hoặc điều phối dự án trình. Lá đồng ý của Chairman không tính, lá từ chối đóng phiếu. Ba quy tắc khác của OQ-29 còn chờ xác nhận theo phân công ngày 22/11. | OQ-29. PR #20 ghi xác nhận S13. #38 giao xác nhận phần còn lại. |
+| Q10 | 18/11, cập nhật 26/12/2026 | S13 trước đây chỉ tính quyết định từ chối của Chairman. Nay cả đồng ý và từ chối của một người duyệt hợp lệ đều chốt phiếu đang chờ. | OQ-29, M01. PR #20 và #38 ghi lịch sử. |
 | Q11 | 18/11 | Kiểm quyền đọc nháp và chặn xác nhận trên đầu vào cũ. Áp ranh giới dữ liệu trước khi lưu. | OQ-45–46. PR #21 ghi quyết định, #22 thực hiện. |
 | Q12 | 18/11 | Kiểm cầu nối từ sự kiện Telegram thật, sửa mất người gửi và dấu gọi bot, theo dõi gửi biên nhận riêng. | DEPLOY-004, DELIVERY-020. PR #35 tích hợp bản sửa ngày 18/11 vào nhánh sản phẩm ngày 22/11. |
 | Q13 | 19/11 | Đánh số bản sửa và thứ tự tin trong luồng. Kiểm phiên bản tin được trích và chặn xác nhận nháp khi thiếu mốc đối chiếu. Việc xử lý nháp khi đổi miền hoặc thiếu ánh xạ chờ thiết kế danh tính AI. Quy tắc lọc nội dung tin ở đầu vào chờ thiết kế luồng AI. | OQ-53–56, DELIVERY-016. PR #22 ghi lựa chọn. #24 thực hiện OQ-53. #25 ghi nhận merge, #26 ghi xác nhận bổ sung, #27 cập nhật hồ sơ. |
@@ -167,7 +176,7 @@ OQ-01–21 đã có hướng ngày 12/11, một số điều kiện còn mở. O
 | OQ-09 | Chứng minh cùng một tin nhóm đến cả cầu nối AI OS và plugin priority1 trên đường nhận thật. Đối soát thủ công inbox với sổ ticket thật qua hai bản kê do mỗi bên tự xuất. Giữ nguyên priority1 và dừng chờ Chairman khi chưa đủ bằng chứng. | OQ-09, OQ-26 |
 | OQ-14 · TL-04 | Trước khi bật Z4, mã phải qua các bước kiểm, có thiết kế và migration riêng cho danh tính chạy AI. Chairman phải duyệt bảng phân loại dữ liệu được phép đưa vào từng mô hình và cho phép bật Z4 bằng quyết định riêng. Khi còn thiếu, chỉ thử với đầu ra giả lập, chưa gọi mô hình. | OQ-14, ADR-002, DELIVERY-012 |
 | GV-11 · OQ-18, OQ-19 | Đề 28/11 dành V3 cho sổ phát hành, sao lưu, sự cố và thay đổi, V4 cho quản trị qua giao diện. Gói 0.9.8 dùng V3 cho nguồn số đo và V4 cho sao lưu, phục hồi thử. Chưa đủ bằng chứng nghiệm thu các sổ và màn hình theo đề ban đầu. Xem [phạm vi còn lại](IMPLEMENTATION-ROADMAP.md#gv-11). | GV-11, DELIVERY-028, OQ-18 và OQ-19 |
-| OQ-29 · Q04 | Ba quy tắc trong mã còn chờ xác nhận theo phân công ngày 22/11. Người được đổi quyền không tự bỏ phiếu. Phiếu có hạn 48 giờ. Khi chưa có lá đồng ý hợp lệ và S13 chưa đóng phiếu, một thành viên BoM từ chối vẫn để phiếu chờ nếu còn thành viên BoM chưa biểu quyết. Nếu toàn bộ BoM có quyền biểu quyết đều từ chối thì phiếu đóng. Đối chiếu M01 trước khi áp dụng. | OQ-29, DELIVERY-011, Q10, PR #38 |
+| OQ-29 · Q04 | Ngày 26/12/2026 chốt một người duyệt, cấm tự cấp, đóng phiếu ngay khi từ chối. Giữ hạn phiếu hiện hành. Kiểm riêng UAT sau khi được phép. | OQ-29, DELIVERY-011, Q10, PR #38 |
 | N2 và khóa 023 | N2 cần biên nhận trên gateway thật cho biết tin gặp lỗi khóa được thử lại hay bị mất. Cần mốc lấy và thả khóa của 023 để kiểm ngưỡng giữ khóa dưới 500 ms. Số đo 520 ms là thời gian toàn lệnh. Việc đánh số đủ hai bản tin cũ chưa chứng minh thời gian giữ khóa. | DELIVERY-018, biên nhận 0.9.0 và 0.9.1 |
 | Lát 2–3 | Rà các diễn giải về quyền, xử lý trùng, tài liệu và giao diện theo phân công ngày 22/11. Chưa rõ phạm vi từng đầu mối và kết quả xác nhận từng mục. | OQ-28, OQ-29, PR #38 |
 | OQ-45–46, 53–58 | Trước khi mở Z4, kiểm chính sách lưu, che, miền thiếu hoặc đổi, nguồn thiếu mã, bản sửa và nháp cũ bằng đúng vai. Chưa thấy biên nhận cho phép ghi thật. | OQ-45–46, OQ-53–58 |
@@ -189,7 +198,7 @@ OQ-01–21 đã có hướng ngày 12/11, một số điều kiện còn mở. O
 
 | Mã | Hai ghi nhận | Cần gì để kết luận |
 |---|---|---|
-| M01 | Chỉ đạo Chairman 18/12 12:23 bỏ vai BoM Tech khỏi các bước duyệt. Hồ sơ tiến độ cùng ngày mô tả xác nhận hai bước. | Chairman cần chốt ai được duyệt tài khoản, giao và chia lại việc. Xác nhận tiến độ, ký kỹ thuật và nghiệm thu đầu ra có nằm trong phạm vi thay đổi không? Giữ lịch sử và kiểm cả ca cho phép lẫn từ chối sau khi chốt. |
+| M01 | Ngày 26/12/2026 chốt bốn thao tác ở HT-04. Phân biệt ghế duyệt tài khoản, BoM Tech và ghế dự án. | Không suy rộng sang quyền xem vận hành, nghiệm thu đầu ra hay ký kỹ thuật. Kiểm triển khai và UAT riêng. |
 | M02 | PR đồng bộ đợt 1 lấy `7cefa986` trên `libetech-ai-os` làm gốc, đưa P2 `7ce317c8` và bản vá P3 vào hai commit riêng. Chỉ đóng M02 khi PR được gộp. | Đối chiếu cây phát hành và phần cấu hình riêng, thứ tự migration 001–034 và cầu nối 0.3.8 trước khi dựng lại. |
 | M03 | Quy trình có mô tả tiếp nhận nhóm chung. Quyết định ngày 28/11 giữ tính năng này tắt. | Chốt EV-12, kiểm lại EV-13 và quyết định kênh trước khi đổi cấu hình. |
 | M04 | Lịch nhóm 031 tắt ở mốc 14/12. Lịch PM nhắc riêng 08:30 bật ngày 18/12 theo biên bản P2. | Đã đối chiếu. Lượt 08:30 ngày 21/12 có 5/5 biên nhận `delivered` tới 3 người trước 08:45. Kết quả xác nhận kênh đã nhận tin. Chưa xác nhận người đọc. |

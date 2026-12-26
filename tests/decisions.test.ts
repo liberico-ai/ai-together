@@ -1,3 +1,4 @@
+import {legacyAllocation,historicalVote} from './legacy-allocation';
 import {afterEach,beforeEach,describe,expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {ZodError} from 'zod';
@@ -68,14 +69,14 @@ describe('reassignmentState',()=>{
   const stored=['pending','applied','rejected','revise','cancelled','expired','reconcile','quorum_met','bogus',''];
   const terminal=['rejected','revise','cancelled','expired','reconcile'];
   const expected=(state:string,agree:number,hasReceipt:boolean)=>{
-   if(state==='applied') return hasReceipt&&agree>=3?'applied':'reconcile';
+   if(state==='applied') return hasReceipt&&agree>=1?'applied':'reconcile';
    if(hasReceipt) return 'reconcile';
    if(state==='pending') return agree>=3?'quorum_met':'pending';
    return terminal.includes(state)?state:'reconcile';
   };
   for(const state of stored) for(const agree of [0,1,2,3]) for(const hasReceipt of [false,true])
    expect(reassignmentState({state,agree,hasReceipt}),JSON.stringify({state,agree,hasReceipt})).toBe(expected(state,agree,hasReceipt));
-  expect(reassignmentState({state:'applied',agree:2,hasReceipt:true})).toBe('reconcile');
+  expect(reassignmentState({state:'applied',agree:2,hasReceipt:true})).toBe('applied');
   expect(reassignmentState({state:'applied',agree:3,hasReceipt:true})).toBe('applied');
   expect(reassignmentState({state:'pending',agree:3,hasReceipt:false})).toBe('quorum_met');
   expect(reassignmentState({state:'pending',agree:3,hasReceipt:true})).toBe('reconcile');
@@ -84,20 +85,20 @@ describe('reassignmentState',()=>{
 });
 
 describe('reassignment cards',()=>{
- test('D2 a stored applied proposal with a receipt and only two agreeing votes reads reconcile; the receipt line still follows the receipt',async()=>{
+ test('D2 a stored applied proposal with a receipt and no agreeing votes reads reconcile; the receipt line still follows the receipt',async()=>{
   const s=await seedBom(h);
   const bom=new BomService(h.db);
-  const id=(await bom.command(pm,{action:'propose',workId:s.workId,expectedVersion:1,allocation:s.selection,reason:'Phân công mô phỏng trong bản thử'},k())).proposal.id;
-  for(const voter of [s.roster[0],s.roster[1]]) await bom.command(voter,{action:'vote',proposalId:id,choice:'agree',note:'Xác nhận bằng phiên thử nghiệm'},k());
+  const id=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
+
   await h.operator.query("UPDATE bom_proposals SET state='applied',finished_at=now() WHERE id=$1",[id]);
   await h.operator.query(`INSERT INTO bom_receipts(proposal_id,tenant_id,project_id,work_id,work_version,source_checked_at) SELECT id,tenant_id,project_id,work_id,work_version,now() FROM bom_proposals WHERE id=$1`,[id]);
   const [card]=reassignments(await list(pm));
-  expect(card).toMatchObject({decisionId:id,quorum:{needed:3,have:2},state:'reconcile'});
+  expect(card).toMatchObject({decisionId:id,quorum:{needed:1,have:0},state:'reconcile'});
   expect(card.appliedReceipt).not.toBeNull();
  });
 
  const propose=(bom:BomService,s:Awaited<ReturnType<typeof seedBom>>)=>
-  bom.command(pm,{action:'propose',workId:s.workId,expectedVersion:1,allocation:s.selection,reason:'Phân công mô phỏng trong bản thử'},k());
+  legacyAllocation(h.operator,s.workId,pm,s.selection);
  const agree=(bom:BomService,id:string,p:Principal)=>bom.command(p,{action:'vote',proposalId:id,choice:'agree',note:'Xác nhận bằng phiên thử nghiệm'},k());
 
  test('DOC-09 a 2/3 card reads pending with have 2 and no receipt; after the third vote it reads applied with the receipt',async()=>{
@@ -106,16 +107,16 @@ describe('reassignment cards',()=>{
   const id=(await propose(bom,s)).proposal.id;
   let [card]=reassignments(await list(pm));
   expect(card).toMatchObject({kind:'reassignment',decisionId:id,projectId:ids.sales,workId:s.workId,workCode:'STT-5',title:'Triển khai bot Hermes',revision:{workVersion:1},
-   quorum:{needed:3,have:0},state:'pending',appliedReceipt:null,actorEligibility:{canVote:true,reason:null}});
-  await agree(bom,id,s.roster[0]);await agree(bom,id,s.roster[1]);
+   quorum:{needed:1,have:0},state:'pending',appliedReceipt:null,actorEligibility:{canVote:true,reason:null}});
+  await historicalVote(h.operator,id,s.roster[0]);await historicalVote(h.operator,id,s.roster[1]);
   [card]=reassignments(await list(pm));
-  expect(card).toMatchObject({quorum:{needed:3,have:2},state:'pending',appliedReceipt:null});
+  expect(card).toMatchObject({quorum:{needed:1,have:2},state:'pending',appliedReceipt:null});
   expect(card.votes.map(v=>v.actorId).sort()).toEqual([s.roster[0].id,s.roster[1].id].sort());
   expect(card.votes.every(v=>v.choice==='agree')).toBe(true);
   expect(card.actorEligibility).toEqual({canVote:false,reason:'ALREADY_VOTED'});
   await agree(bom,id,s.roster[2]);
   [card]=reassignments(await list(pm));
-  expect(card).toMatchObject({quorum:{needed:3,have:3},state:'applied',appliedReceipt:{workVersion:2},actorEligibility:{canVote:false,reason:'CLOSED'}});
+  expect(card).toMatchObject({quorum:{needed:1,have:3},state:'applied',appliedReceipt:{workVersion:2},actorEligibility:{canVote:false,reason:'CLOSED'}});
   expect(typeof card.appliedReceipt!.at).toBe('string');
  });
 
@@ -124,7 +125,7 @@ describe('reassignment cards',()=>{
   const bom=new BomService(h.db);
   const id=(await propose(bom,s)).proposal.id;
   const voter=s.roster[0];
-  await agree(bom,id,voter);
+  await historicalVote(h.operator,id,voter);
   expect(reassignments(await list(voter))[0].actorEligibility).toEqual({canVote:false,reason:'ALREADY_VOTED'});
   await h.operator.query("UPDATE bom_proposals SET created_at=now()-interval '2 days',expires_at=now()-interval '1 second' WHERE id=$1",[id]);
   const card=reassignments(await list(voter))[0];
@@ -313,7 +314,7 @@ describe('review cards',()=>{
 
  test('only SCOPE_DENIED from pending is absorbed; any other failure propagates',async()=>{
   const sb=await seedBom(h);
-  await new BomService(h.db).command(pm,{action:'propose',workId:sb.workId,expectedVersion:1,allocation:sb.selection,reason:'Phân công mô phỏng trong bản thử'},k());
+  await legacyAllocation(h.operator,sb.workId,pm,sb.selection);
   await world();
   const boom=new Error('simulated pending failure');
   const db=beforeStatement(h.db,/FROM bom_proposals WHERE project_id/,async()=>{throw boom;});
@@ -358,11 +359,11 @@ describe('review cards',()=>{
  test('a yes on a 3/3 card names the proposal; a closed or unknown card is refused',async()=>{
   const s=await seedBom(h);
   const bom=new BomService(h.db);
-  const id=(await bom.command(pm,{action:'propose',workId:s.workId,expectedVersion:1,allocation:s.selection,reason:'Phân công mô phỏng trong bản thử'},k())).proposal.id;
+  const id=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
   const vote=(p:Principal,choice:string,proposalId:string|undefined=id)=>bom.command(p,{action:'vote',proposalId,choice,note:'Xác nhận bằng phiên thử nghiệm'},k());
   await expect(bom.command(pm,{action:'vote',choice:'agree',note:'Xác nhận bằng phiên thử nghiệm'},k())).rejects.toBeInstanceOf(ZodError);
   await expect(bom.command(pm,'yes',k())).rejects.toBeInstanceOf(ZodError);
-  await vote(s.roster[1],'agree');
+  await historicalVote(h.operator,id,s.roster[1]);
   await vote(s.roster[2],'reject');
   await refused(vote(s.roster[0],'agree'),'PROPOSAL_CLOSED',409);
   await refused(vote(pm,'agree',randomUUID()),'SCOPE_DENIED',404);
@@ -395,7 +396,7 @@ describe('P2 the 3/3 cards keep live ballots ahead of the cap and say when they 
  /** One proposal through the service, moved back in time so that every copy below is newer. */
  async function liveBallot(hoursAgo=2):Promise<string> {
   const s=seats=await seedBom(h);
-  const id=(await new BomService(h.db).command(pm,{action:'propose',workId:s.workId,expectedVersion:1,allocation:s.selection,reason:'Phân công mô phỏng trong bản thử'},k())).proposal.id;
+  const id=(await legacyAllocation(h.operator,s.workId,pm,s.selection)).proposal.id;
   await h.operator.query('UPDATE bom_proposals SET created_at=now()-make_interval(hours=>$2::int) WHERE id=$1',[id,hoursAgo]);
   return id;
  }

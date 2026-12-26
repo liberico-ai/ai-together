@@ -34,10 +34,10 @@ const LOAD_ERROR_COPY = 'Không tải được phiếu anh/chị đã trình. D�
 const DENIED_PANEL_COPY = 'Chỉ điều phối của dự án này trình được phiếu cấp quyền duyệt bản chuẩn.';
 const FORMER_COPY = 'Anh/chị không còn là điều phối của dự án này nên không trình được phiếu mới. Phiếu đã trình còn chờ thì vẫn rút được ở đây.';
 const EMPTY_LIST_COPY = 'Anh/chị chưa có phiếu nào đang mở.';
-const PENDING_LABEL = 'Đang chờ một thành viên BoM';
-const APPROVED_LABEL = 'Đã đủ phiếu, chờ quản trị tài khoản áp';
+const PENDING_LABEL = 'Đang chờ một người có quyền';
+const APPROVED_LABEL = 'Đã đủ phiếu, chờ người duyệt áp';
 const APPROVED_NOTE = 'Phiếu đã đủ xác nhận nên không rút được ở đây; muốn dừng thì nhờ quản trị tài khoản huỷ.';
-const COORDINATOR_NOTE = 'Phiếu cần một thành viên BoM đồng ý. Quyền chỉ có hiệu lực sau khi quản trị tài khoản áp.';
+const COORDINATOR_NOTE = 'Phiếu cần Chairman hoặc một BoM đồng ý. Quyền chỉ có hiệu lực sau khi người duyệt áp.';
 const WAIT_LAST = 'Phiếu hết dùng được vì tài khoản của người được cấp vừa đổi thì có thể phải chờ tới 24 giờ sau hạn của phiếu.';
 const WAIT_NOTE = 'Phiếu tự rút thì anh/chị trình lại được ngay. Phiếu bị quản trị tài khoản huỷ, bị từ chối hoặc hết hạn thì phải qua 24 giờ kể từ lúc phiếu đóng mới trình lại được cho cùng người; cần sớm hơn thì nhờ quản trị tài khoản trình. ' + WAIT_LAST;
 const CO_NOTE = 'Người này cũng là điều phối của dự án. Phiếu sẽ nêu rõ điều đó cho người bỏ phiếu.';
@@ -47,7 +47,7 @@ const LENGTH_300 = 'Căn cứ cần từ 5 đến 300 ký tự.';
 const LENGTH_500 = 'Căn cứ cần từ 5 đến 500 ký tự.';
 const FORBIDDEN_COPY = 'Căn cứ không được chứa ký tự điều khiển hoặc ký tự định dạng ẩn.';
 const APPROVED_REFUSAL = 'Phiếu đã đủ xác nhận, không rút được ở đây.';
-const WITH_PROPOSALS_NOTE = 'Quyền duyệt bản chuẩn cấp qua phiếu đổi quyền: điều phối dự án hoặc quản trị tài khoản trình, một thành viên BoM đồng ý, quản trị tài khoản áp.';
+const WITH_PROPOSALS_NOTE = 'Quyền duyệt bản chuẩn cấp qua phiếu đổi quyền: điều phối dự án hoặc quản trị tài khoản trình, Chairman hoặc một BoM đồng ý, người duyệt áp.';
 const PAIR_WAIT = 'Anh/chị chưa trình lại được cho người này: phiếu trước của anh/chị cho họ không được áp, và khoảng chờ 24 giờ sau phiếu đó chưa hết. Thử lại sau, hoặc nhờ quản trị tài khoản trình.';
 
 // Drives the hook-free view like a browser would: render, find a control, call its handler, render again.
@@ -195,7 +195,7 @@ describe('the proposal block on the Review screen', () => {
     // the types follow the order of DOC_TYPES, whatever order they were ticked in
     expect(proposeCommand({ ...EMPTY_PROPOSAL_DRAFT, userId: ENGINEER, docTypes: ['guide', 'plan', 'design'], basis: 'Căn cứ trình phiếu hợp lệ' }, ['plan', 'design']))
       .toEqual({ ok: true, cmd: { userId: ENGINEER, docTypes: ['guide'], expectedTypes: ['design', 'plan'], reason: 'Căn cứ trình phiếu hợp lệ' } });
-    expect(PROPOSED_NOTICE).toBe('Đã trình phiếu. Quyền chưa đổi cho tới khi một thành viên BoM đồng ý và quản trị tài khoản áp.');
+    expect(PROPOSED_NOTICE).toBe('Đã trình phiếu. Quyền chưa đổi cho tới khi Chairman hoặc một BoM đồng ý và người duyệt áp.');
     expect(driveProposals({ notice: PROPOSED_NOTICE }).html()).toMatch(/role="status"[^>]*>Đã trình phiếu\. Quyền chưa đổi/);
   });
 
