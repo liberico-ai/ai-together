@@ -4,6 +4,7 @@ Use Liberico coding rules at `/Users/huyenleduy/.agents/skills/liberico-coding-r
 This is a new, isolated code repository authorized by Chairman on 2026-11-08.
 Preserve existing AiTogether, Vault, team source and data. Chairman expanded the scope on 2026-11-08 to username/password organization login, verified Telegram pairing, an isolated PostgreSQL server and a read-only LibeTech bridge. The existing priority1 plugin remains independent.
 
+- Đọc và làm theo `docs/LUAT-LAN-DEV.md` (luật làn dev) trước khi nhận việc hoặc mở PR.
 - Stack: TypeScript, Next.js App Router, PostgreSQL SQL; `pg.Pool` for a configured server; PGlite for the local demonstration only.
 - `src/server`: authentication boundary, domain service, scoped repository and analytics projector. API handlers must not perform raw business writes.
 - `migrations`: versioned idempotent schema SQL, UUID keys, timestamptz, tenant/project scope, RLS. Every migration from 013 has a rollback file in `migrations/rollback/`, which the runner does not scan; rollback is never run on a real database without Chairman approval.
