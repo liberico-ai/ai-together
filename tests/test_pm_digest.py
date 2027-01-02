@@ -58,3 +58,53 @@ class PrivatePM(unittest.TestCase):
                         {"watch": "1:DEMO:QA-1:W:L:2:W\n"}, {"more": "3"}):
             with self.assertRaises(ValueError):
                 bridge.render("pm.digest", dm | invalid)
+
+    def test_idle_groups_rendering_and_strict_validation(self):
+        all_three = bridge.render("pm.digest", PARAMS | {
+            "idleDays": "44=6",
+            "idleCard": "17=4,18=5",
+            "idleReported": "15=7",
+        })
+        self.assertIn("Chưa đổi phiên bản · STT 44 · 6 ngày", all_three)
+        self.assertIn("Chưa gắn thẻ LBROS · STT 17 · 4 ngày, 18 · 5 ngày", all_three)
+        self.assertIn("Bảng báo xong, chưa nghiệm thu · STT 15 · 7 ngày", all_three)
+
+        only_card = bridge.render("pm.digest", PARAMS | {"idleCard": "17=4"})
+        self.assertIn("Chưa gắn thẻ LBROS · STT 17 · 4 ngày", only_card)
+        self.assertNotIn("Chưa đổi phiên bản", only_card)
+        self.assertNotIn("Bảng báo xong, chưa nghiệm thu", only_card)
+
+        only_reported = bridge.render("pm.digest", PARAMS | {"idleReported": "15=7"})
+        self.assertIn("Bảng báo xong, chưa nghiệm thu · STT 15 · 7 ngày", only_reported)
+        self.assertNotIn("Chưa đổi phiên bản", only_reported)
+        self.assertNotIn("Chưa gắn thẻ LBROS", only_reported)
+
+        xeca = {"bu": "XECA", "date": "2026-12-18", "stats": "8,0,0,0,0,0,0,0,0,0,0"}
+        dm = {"bu": "LBRC", "date": PARAMS["date"]}
+        bad_cases = [
+            PARAMS | {"idleDays": "44=6", "idleCard": "44=7"},
+            PARAMS | {"idleCard": "17=4", "idleReported": "17=8"},
+            PARAMS | {"idleCard": "17=4,17=5"},
+            PARAMS | {"idleReported": "15=0"},
+            PARAMS | {"idleCard": "0=4"},
+            PARAMS | {"idleReported": "15=4\n"},
+            dm | {"idleCard": "17=4"},
+            dm | {"idleReported": "15=7"},
+            xeca | {"idleDays": "1=4,2=4,3=4", "idleCard": "4=4,5=4,6=4", "idleReported": "7=4,8=4,9=4"},
+        ]
+        for invalid in bad_cases:
+            with self.assertRaisesRegex(ValueError, "TEMPLATE_PARAMS_INVALID"):
+                bridge.render("pm.digest", invalid)
+
+        with profile_home(chats=[GROUP]) as home:
+            import uuid
+            deliveries = [
+                delivery(str(uuid.uuid4()), str(uuid.uuid4()), audience="dm", chat=SENDER, template="pm.digest", params=bad, reply=None)
+                for bad in bad_cases[:4]
+            ]
+            sent = []
+            backend = FakeBackend([{"deliveries": deliveries, "reconcile": []}])
+            with patch.object(bridge, "call_backend", side_effect=backend):
+                bridge.drain_outbox(home, lambda *args: (sent.append(args[0]), 9005)[1], bridge.SendJournal(home))
+            self.assertEqual(sent, [])
+            self.assertEqual([r["outcome"] for batch in backend.reports for r in batch], ["failed_permanent"] * 4)

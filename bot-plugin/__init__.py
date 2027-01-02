@@ -1171,11 +1171,18 @@ _PM_ACTIONS = {
 }
 
 
+_IDLE_GROUPS = (
+    ("idleDays", "Chưa đổi phiên bản"),
+    ("idleCard", "Chưa gắn thẻ LBROS"),
+    ("idleReported", "Bảng báo xong, chưa nghiệm thu"),
+)
+
+
 def _pm_render(params):
     invalid = ValueError("TEMPLATE_PARAMS_INVALID")
     if (not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values())
             or params.get("bu") not in ("LBRC", "XECA", "IBS HI")
-            or set(params) - {"bu", "date", "stats", "idleDays", "watch", "more"} - set(_PM_ACTIONS)
+            or set(params) - {"bu", "date", "stats", "idleDays", "idleCard", "idleReported", "watch", "more"} - set(_PM_ACTIONS)
             or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", params.get("date", ""))):
         raise invalid
     try:
@@ -1206,13 +1213,22 @@ def _pm_render(params):
             raise invalid
         seen.update(ids)
         lines.append(f"• STT {', '.join(ids)} · {label}.")
-    if "idleDays" in params:
-        ages = params["idleDays"].split(",")
-        if ("stats" not in params or len(ages) > size or
-                not all(re.fullmatch(r"[1-9]\d{0,3}=[1-9]\d{0,6}", x, re.ASCII) for x in ages) or
-                len({x.split("=")[0] for x in ages}) != len(ages)):
+    idle_seen = set()
+    for key, label in _IDLE_GROUPS:
+        if key not in params:
+            continue
+        if "stats" not in params:
             raise invalid
-        lines.append("Chưa đổi phiên bản · STT " + ", ".join(x.replace("=", " · ") + " ngày" for x in ages))
+        ages = params[key].split(",")
+        if not all(re.fullmatch(r"[1-9]\d{0,3}=[1-9]\d{0,6}", x, re.ASCII) for x in ages):
+            raise invalid
+        stts = [x.split("=")[0] for x in ages]
+        if len(stts) != len(set(stts)) or idle_seen.intersection(stts):
+            raise invalid
+        idle_seen.update(stts)
+        if len(idle_seen) > size:
+            raise invalid
+        lines.append(f"{label} · STT " + ", ".join(x.replace("=", " · ") + " ngày" for x in ages))
     if "watch" in params:
         entries = params["watch"].split(",")
         if len(entries) > 24:

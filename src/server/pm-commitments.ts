@@ -47,11 +47,17 @@ export function daysSince(date:string,today:string){
   return Math.max(0,Math.floor((Date.parse(today)-Date.parse(date))/86400000));
 }
 export function idleWork(rows:ProgressItem[],today:string,limit:number){
-  return rows.flatMap(r=>{
-    if(r.state==='done'||r.card||r.external||r.route==='lbros'||r.reported==='Hoàn thành')return [];
+  const idleCard:string[]=[],idleReported:string[]=[],idleDays:string[]=[];
+  for(const r of rows){
+    if(r.state==='done'||r.card)continue;
     const days=daysSince(vnParts(new Date(r.updatedAt)).date,today);
-    return days>limit?[r.stt+'='+days]:[];
-  }).join(',');
+    if(days<=limit)continue;
+    const entry=r.stt+'='+days;
+    if(r.external||r.route==='lbros')idleCard.push(entry);
+    else if(r.reported==='Hoàn thành')idleReported.push(entry);
+    else idleDays.push(entry);
+  }
+  return {idleCard:idleCard.join(','),idleReported:idleReported.join(','),idleDays:idleDays.join(',')};
 }
 
 // The project is the stable root of its profile metadata, even before a profile is filled in.

@@ -20,14 +20,20 @@ import type {ProgressItem} from '../src/server/bom-progress';
 import {digest,planSchema} from '../src/server/bom-plan';
 import {Commitments,idleWork,idleThreshold} from '../src/server/pm-commitments';
 
-test('idle age uses local calendar, excludes done/linked, resets and only fires strictly after N',()=>{
+test('idle age uses local calendar, excludes done/linked, classifies three groups and only fires strictly after N',()=>{
   const row={state:'doing',stt:7,updatedAt:'2026-12-16T17:30:00Z'} as ProgressItem;
   expect(idleThreshold('3')).toBe(3);
   expect(()=>idleThreshold('0')).toThrow();
-  expect(idleWork([row],'2026-12-20',3)).toBe('');
-  expect(idleWork([row],'2026-12-21',3)).toBe('7=4');
-  expect(idleWork([{...row,reported:'Hoàn thành'},{...row,route:'lbros'},{...row,external:true}],'2026-12-21',1)).toBe('');
-  expect(idleWork([{...row,state:'done'},{...row,card:'ref'},{...row,updatedAt:'2026-12-21T00:30:00Z'}],'2026-12-21',1)).toBe('');
+  expect(idleWork([row],'2026-12-20',3)).toEqual({idleCard:'',idleReported:'',idleDays:''});
+  expect(idleWork([row],'2026-12-21',3)).toEqual({idleCard:'',idleReported:'',idleDays:'7=4'});
+  expect(idleWork([
+    {...row,stt:8,reported:'Hoàn thành'},
+    {...row,stt:9,route:'lbros'},
+    {...row,stt:10,external:true},
+    {...row,stt:11,route:'lbros',reported:'Hoàn thành'},
+  ],'2026-12-21',1)).toEqual({idleCard:'9=4,10=4,11=4',idleReported:'8=4',idleDays:''});
+  expect(idleWork([{...row,state:'done'},{...row,card:'ref'},{...row,updatedAt:'2026-12-21T00:30:00Z'}],'2026-12-21',1))
+    .toEqual({idleCard:'',idleReported:'',idleDays:''});
 });
 
 async function seedCohort(h:Harness){
@@ -342,4 +348,163 @@ test.skipIf(!native||!process.env.SLICE1_WEB_DATABASE_URL)('A12 preview and queu
     await rm(dir,{recursive:true,force:true});
     await h.reset();await h.close();
   }
+},60000);
+
+test('new idle groups without idleDays or watch repeat daily and survive upgrade/rollback gate rules',async()=>{
+  const h=await openHarness();
+  try{
+    const {plan,basic,at,identity,find}=await seedCohort(h);
+    const nextWorkday=(d:Date)=>{
+      const n=new Date(d.getTime()+86400000);
+      n.setUTCHours(1,30,0,0);
+      while([0,6].includes(n.getUTCDay()))n.setUTCDate(n.getUTCDate()+1);
+      return n;
+    };
+    const fakeSend=async(outbox:OutboxService)=>{
+      const sent:unknown[]=[];
+      const pulled=await outbox.pull({limit:10});
+      for(const d of pulled.deliveries){
+        sent.push(d.envelope);
+        await outbox.report({receipts:[{outboxId:d.outboxId,attemptNo:d.attemptNo,leaseToken:d.leaseToken,phase:'send',outcome:'delivered',telegramMessageId:'901',reportedAt:new Date().toISOString()}]});
+      }
+      return {pulled,sent};
+    };
+    // 1. Each new group alone (no idleDays, no watch) queues, sends, and repeats on next working day.
+    let cursor=new Date(Math.max(Date.now(),at.getTime())+10*86400000);
+    cursor.setUTCHours(1,30,0,0);
+    while([0,6].includes(cursor.getUTCDay()))cursor.setUTCDate(cursor.getUTCDate()+1);
+    for(const mode of ['idleCard','idleReported'] as const){
+      const mutated={...plan,rows:plan.rows.map(r=>{
+        if(r.bu!=='LBRC')return r;
+        if(r.stt!==16)return {...r,card:'IT-TEST-DONE'};
+        if(mode==='idleCard')return {...r,route:'lbros' as const,card:null,reported:'Đang triển khai' as const};
+        return {...r,route:'internal' as const,card:null,reported:'Hoàn thành' as const};
+      })};
+      const runMode=(day:Date)=>planDigests(h.db,identity,day,{plan:mutated,routes:routesSchema.parse(basic)});
+      const d1=cursor;
+      const r1=await runMode(d1);
+      const lbrc1=r1.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+      expect(lbrc1.params.idleDays).toBeUndefined();
+      expect(lbrc1.params.watch).toBeUndefined();
+      expect(lbrc1.params[mode]).toMatch(/^16=\d+$/);
+      expect((await queueDigests(identity,{...r1,notes:[lbrc1]},d1)).queued).toBe(1);
+      expect((await queueDigests(identity,{...r1,notes:[lbrc1]},d1)).queued).toBe(0);
+      const out1=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>d1,()=>runMode(d1));
+      expect((await fakeSend(out1)).sent).toHaveLength(1);
+      const d2=nextWorkday(d1);
+      const r2=await runMode(d2);
+      const lbrc2=r2.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+      expect(lbrc2.revision).not.toBe(lbrc1.revision);
+      expect((await queueDigests(identity,{...r2,notes:[lbrc2]},d2)).queued).toBe(1);
+      const out2=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>d2,()=>runMode(d2));
+      expect((await fakeSend(out2)).sent).toHaveLength(1);
+      cursor=nextWorkday(d2);
+    }
+
+    // 2. Old <-> New upgrade/rollback scenarios with fake data & fake sender.
+    const oldPlan=async(day:Date)=>{
+      const r=await planDigests(h.db,identity,day,{plan,routes:routesSchema.parse(basic)});
+      return {
+        ...r,
+        notes:r.notes.map(n=>{
+          const params={...n.params};
+          delete params.idleCard;
+          delete params.idleReported;
+          const revision=params.idleDays||params.watch
+            ?digest(JSON.stringify([n.bu,params,day]))
+            :digest(JSON.stringify([n.bu,{...params,date:''}]));
+          return {...n,params,revision};
+        })
+      };
+    };
+    const newPlan=(day:Date)=>planDigests(h.db,identity,day,{plan,routes:routesSchema.parse(basic)});
+
+    // 2a. Delivered before upgrade (old -> new): same day queues 0, next working day queues 1 and sends.
+    const dOld1=cursor;
+    const old1=await oldPlan(dOld1);
+    const oldIbs1=old1.notes.find(n=>n.bu==='IBS HI'&&n.recipient===pm.id)!;
+    expect((await queueDigests(identity,{...old1,notes:[oldIbs1]},dOld1)).queued).toBe(1);
+    const outOld1=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dOld1,()=>oldPlan(dOld1));
+    expect((await fakeSend(outOld1)).sent).toHaveLength(1);
+    const newSame=await newPlan(dOld1);
+    expect((await queueDigests(identity,{...newSame,notes:[find(newSame,pm.id)!]},dOld1)).queued).toBe(0);
+    const dNew2=nextWorkday(dOld1);
+    const new2=await newPlan(dNew2);
+    expect((await queueDigests(identity,{...new2,notes:[find(new2,pm.id)!]},dNew2)).queued).toBe(1);
+    const outNew2=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dNew2,()=>newPlan(dNew2));
+    expect((await fakeSend(outNew2)).sent).toHaveLength(1);
+
+    // 2b. Delivered on new -> rollback to old:
+    // If target (old) still qualifies (e.g. LBRC has idleDays), next working day queues 1 and sends.
+    const dRb1=nextWorkday(dNew2);
+    const newRb1=await newPlan(dRb1);
+    const lbrcNewRb=newRb1.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+    expect((await queueDigests(identity,{...newRb1,notes:[lbrcNewRb]},dRb1)).queued).toBe(1);
+    const outRb1=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dRb1,()=>newPlan(dRb1));
+    expect((await fakeSend(outRb1)).sent).toHaveLength(1);
+    const dRb2=nextWorkday(dRb1);
+    const oldRb2=await oldPlan(dRb2);
+    const lbrcOldRb=oldRb2.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+    expect((await queueDigests(identity,{...oldRb2,notes:[lbrcOldRb]},dRb2)).queued).toBe(1);
+    const outRb2=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dRb2,()=>oldPlan(dRb2));
+    expect((await fakeSend(outRb2)).sent).toHaveLength(1);
+
+    // If old web had already delivered the same date-less revision within 7 days (no idleDays/watch),
+    // rolling back to old web yields queued=0 on next working day (expected old-web behavior).
+    const dOldIbsNoIdle=at;
+    const oldNoIdle1=await oldPlan(dOldIbsNoIdle);
+    const ibsNoIdle=oldNoIdle1.notes.find(n=>n.bu==='IBS HI'&&n.recipient===pm.id)!;
+    expect(ibsNoIdle.params.idleDays).toBeUndefined();
+    expect(ibsNoIdle.params.watch).toBeUndefined();
+    expect((await queueDigests(identity,{...oldNoIdle1,notes:[ibsNoIdle]},dOldIbsNoIdle)).queued).toBe(1);
+    const outNoIdle=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dOldIbsNoIdle,()=>oldPlan(dOldIbsNoIdle));
+    expect((await fakeSend(outNoIdle)).sent).toHaveLength(1);
+    const oldNoIdleNext=await oldPlan(nextWorkday(dOldIbsNoIdle));
+    expect((await queueDigests(identity,{...oldNoIdleNext,notes:[oldNoIdleNext.notes.find(n=>n.bu==='IBS HI'&&n.recipient===pm.id)!]},nextWorkday(dOldIbsNoIdle))).queued).toBe(0);
+
+    // 3. Negative test: intentionally bypass gate while pending exists in send window -> PM_RECHECK_FAILED, 0 sender calls.
+    const dBypass=nextWorkday(dRb2);
+    const oldBypass=await oldPlan(dBypass);
+    const oldBypassNote=oldBypass.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+    expect((await queueDigests(identity,{...oldBypass,notes:[oldBypassNote]},dBypass)).queued).toBe(1);
+    const senderCalls:unknown[]=[];
+    const outBypass=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dBypass,()=>newPlan(dBypass));
+    const bypassPull=await outBypass.pull({limit:10});
+    for(const d of bypassPull.deliveries)senderCalls.push(d);
+    expect(senderCalls).toHaveLength(0);
+    expect(bypassPull.deliveries).toHaveLength(0);
+    const deadRows=await h.operator.query<{last_error_code:string}>("SELECT last_error_code FROM outbox_messages WHERE template='pm.digest' AND state='dead'");
+    expect(deadRows.rows.map(r=>r.last_error_code)).toContain('PM_RECHECK_FAILED');
+
+    // 4. Uncertain row blocks new digest queuing and returns in reconcile without resending.
+    const dUnc=nextWorkday(dBypass);
+    const newUnc=await newPlan(dUnc);
+    const newUncNote=newUnc.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!;
+    expect((await queueDigests(identity,{...newUnc,notes:[newUncNote]},dUnc)).queued).toBe(1);
+    const outUncertain=new OutboxService(h.operator,identity,{id:intakePrincipalId,tenantId:ids.tenant,projectIds:[ids.sales]},false,undefined,()=>dUnc,()=>newPlan(dUnc));
+    const leasedUnc=await outUncertain.pull({limit:10});
+    expect(leasedUnc.deliveries).toHaveLength(1);
+    await outUncertain.report({receipts:[{outboxId:leasedUnc.deliveries[0].outboxId,attemptNo:leasedUnc.deliveries[0].attemptNo,leaseToken:leasedUnc.deliveries[0].leaseToken,phase:'send',outcome:'uncertain',reportedAt:new Date().toISOString()}]});
+    const dUncNext=nextWorkday(dUnc);
+    const newUncNext=await newPlan(dUncNext);
+    expect((await queueDigests(identity,{...newUncNext,notes:[newUncNext.notes.find(n=>n.bu==='LBRC'&&n.recipient===pm.id)!]},dUncNext)).queued).toBe(0);
+    const reconcilePull=await outUncertain.pull({limit:10});
+    expect(reconcilePull.deliveries).toHaveLength(0);
+    expect(reconcilePull.reconcile).toHaveLength(1);
+
+    // 5. Queue gate check across ALL days: pending, leased, uncertain all make gate count > 0.
+    const gateCount=async()=>(await h.operator.query<{n:number}>(
+      "SELECT count(*)::int n FROM outbox_messages WHERE template='pm.digest' AND state IN ('pending','leased','uncertain')"
+    )).rows[0].n;
+    expect(await gateCount()).toBeGreaterThan(0); // currently 1 uncertain
+    await h.operator.query(
+      `INSERT INTO outbox_messages(tenant_id,event_id,event_type,trace_id,correlation_id,audience,target_chat_id,recipient_user_id,template,payload,dedupe_key,state,created_at)
+       VALUES($1,$2,'pm.digest',$3,$4,'dm','9110000000',$5,'pm.digest',$6,$7,'pending',now()-interval '30 days'),
+             ($1,$8,'pm.digest',$3,$4,'dm','9110000000',$5,'pm.digest',$9,$10,'leased',now()-interval '30 days')`,
+      [ids.tenant,randomUUID(),randomUUID(),randomUUID(),pm.id,
+       JSON.stringify({params:{bu:'XECA',date:'2026-11-01'},pmRevision:digest('r1')}),`pm.digest:XECA:${pm.id}:2026-11-01`,
+       randomUUID(),JSON.stringify({params:{bu:'XECA',date:'2026-11-02'},pmRevision:digest('r2')}),`pm.digest:XECA:${pm.id}:2026-11-02`]
+    );
+    expect(await gateCount()).toBe(3);
+  }finally{await h.reset();await h.close();}
 },60000);
