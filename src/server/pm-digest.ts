@@ -194,7 +194,9 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
       for(const [recipient,tasks] of targets){
         const params:Record<string,string>={bu,date:day};
         if(recipient===lead){
-          if(idle)params.idleDays=idle;
+          if(idle.idleDays)params.idleDays=idle.idleDays;
+          if(idle.idleCard)params.idleCard=idle.idleCard;
+          if(idle.idleReported)params.idleReported=idle.idleReported;
           const n=insights.count;
           params.stats=[insights.total,n('done'),n('late'),n('today'),n('missing'),n('card'),n('blocked'),n('evidence'),n('review'),n('linked'),n('stale')].join(',');
         }
@@ -209,7 +211,7 @@ export async function planDigests(db:Database,identity:IdentityService,now:Date,
         const relevant=recipient===lead?rows:rows.filter(r=>Array.from(tasks.values()).some(x=>x.includes(r.stt)));
         // No source text, URLs, internal ids or evidence in Telegram. The version vector stays in the outbox only as a hash.
         const vector=relevant.map(r=>[r.id,r.version,r.project,r.domain,r.due,r.sourceDue]).sort();
-        const revision=params.idleDays||params.watch
+        const revision=params.idleDays||params.idleCard||params.idleReported||params.watch
           ?hash([vector,params,versions.get(recipient)])
           :hash([vector,{...params,date:''}]);
         notes.push({recipient,telegram:contacts.get(recipient)!.telegram_id,bu,params,revision,day});
